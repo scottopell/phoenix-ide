@@ -1368,6 +1368,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "managed_direct_turn_edits",
         sql: include_str!("migrations/managed_direct_turn_edits.sql"),
     },
+    Migration {
+        version: 244,
+        name: "managed_single_checkout",
+        sql: include_str!("migrations/managed_single_checkout.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17956,7 +17961,43 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn single_checkout_migration_upgrades_and_reopens_populated_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("single-checkout-upgrade.db");
+        let path = path.to_str().unwrap();
+        let db = crate::Database::open_prefix_for_test(path, 243)
+            .await
+            .unwrap();
+        db.create_conversation("legacy", "legacy", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        drop(db);
+
+        let db = crate::Database::open(path).await.unwrap();
+        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        drop(db);
+        let db = crate::Database::open(path).await.unwrap();
+        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM conversations WHERE id = 'legacy'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+        for query in [
+            "SELECT count(*) FROM valid_project_workspace_custody",
+            "SELECT count(*) FROM valid_project_workspace_bindings",
+        ] {
+            let _: i64 = sqlx::query_scalar(query)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        }
+    }
+
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (244, "managed_single_checkout"),
         (243, "managed_direct_turn_edits"),
         (242, "managed_direct_turn_file_effects"),
         (241, "managed_delivery_claims"),
@@ -24191,13 +24232,13 @@ pub(crate) mod tests {
                 VALUES ('request', 'product', '/workspace', 'objective', 'phoenix-native', 'accepted', 0, 0);
             INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('request', 'project', 'managed');
         ").execute(pool).await.unwrap();
-        assert_eq!(run_pending_migrations(pool).await.unwrap(), 243 - prefix);
+        assert_eq!(run_pending_migrations(pool).await.unwrap(), 244 - prefix);
         let ledger: (i64, String) =
             sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version DESC LIMIT 1")
                 .fetch_one(pool)
                 .await
                 .unwrap();
-        assert_eq!(ledger, (243, "managed_direct_turn_edits".into()));
+        assert_eq!(ledger, (244, "managed_single_checkout".into()));
         let tail: Vec<(i64, String)> = sqlx::query_as("SELECT version, name FROM _migrations WHERE version BETWEEN 239 AND 241 ORDER BY version")
             .fetch_all(pool).await.unwrap();
         assert_eq!(

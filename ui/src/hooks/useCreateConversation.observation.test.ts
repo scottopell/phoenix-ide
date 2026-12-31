@@ -700,6 +700,26 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/selected-checkout' }), 'selected-project', [['git_checkout', '/selected-checkout'], ['git_checkout', '/second'], ['directory', '/shared']]);
   });
 
+  it('submits the captured single-checkout recipe without dummy roots', async () => {
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    act(() => hook.result.current.selectManagedProject({ id: 'single', name: 'Single', checkout_one: '/repo', checkout_two: null, shared_folder: null }));
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/repo' }), 'single', [['git_checkout', '/repo']]);
+  });
+
+  it.each([
+    { checkout_two: '/second', shared_folder: null },
+    { checkout_two: null, shared_folder: '/shared' },
+  ])('does not submit an incomplete Project recipe', async (optionalRoots) => {
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    act(() => hook.result.current.selectManagedProject({ id: 'partial', name: 'Partial', checkout_one: '/repo', ...optionalRoots }));
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    expect(hook.result.current.error).toContain('recipe is incomplete');
+  });
+
   it('pauses a missing-root request across reload and explicitly retries the same intent', async () => {
     apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Git checkout 1 is unavailable', 400, 'managed_root_unavailable'));
     const hook = mountCreation();

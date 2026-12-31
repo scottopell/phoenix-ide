@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 struct NewProject {
     name: String,
     checkout_one: String,
-    checkout_two: String,
-    shared_folder: String,
+    checkout_two: Option<String>,
+    shared_folder: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -17,12 +17,19 @@ struct Project {
     id: String,
     name: String,
     checkout_one: String,
-    checkout_two: String,
-    shared_folder: String,
+    checkout_two: Option<String>,
+    shared_folder: Option<String>,
 }
 
 fn supported(project: ProjectBlueprint) -> Option<Project> {
     match project.roots.as_slice() {
+        [first] if first.kind == ProjectRootKind::GitCheckout => Some(Project {
+            id: project.id,
+            name: project.name,
+            checkout_one: first.location.clone(),
+            checkout_two: None,
+            shared_folder: None,
+        }),
         [first, second, shared]
             if first.kind == ProjectRootKind::GitCheckout
                 && second.kind == ProjectRootKind::GitCheckout
@@ -32,8 +39,8 @@ fn supported(project: ProjectBlueprint) -> Option<Project> {
                 id: project.id,
                 name: project.name,
                 checkout_one: first.location.clone(),
-                checkout_two: second.location.clone(),
-                shared_folder: shared.location.clone(),
+                checkout_two: Some(second.location.clone()),
+                shared_folder: Some(shared.location.clone()),
             })
         }
         _ => None,
@@ -169,23 +176,28 @@ async fn save(
     Json(input): Json<NewProject>,
 ) -> Result<(StatusCode, Json<Project>), StatusCode> {
     enabled()?;
+    let mut roots = vec![ProjectBlueprintRoot {
+        kind: ProjectRootKind::GitCheckout,
+        location: input.checkout_one,
+    }];
+    match (input.checkout_two, input.shared_folder) {
+        (None, None) => {}
+        (Some(checkout), Some(shared)) => {
+            roots.push(ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: checkout,
+            });
+            roots.push(ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: shared,
+            });
+        }
+        _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+    }
     let project = ProjectBlueprint {
         id: uuid::Uuid::new_v4().to_string(),
         name: input.name,
-        roots: vec![
-            ProjectBlueprintRoot {
-                kind: ProjectRootKind::GitCheckout,
-                location: input.checkout_one,
-            },
-            ProjectBlueprintRoot {
-                kind: ProjectRootKind::GitCheckout,
-                location: input.checkout_two,
-            },
-            ProjectBlueprintRoot {
-                kind: ProjectRootKind::Directory,
-                location: input.shared_folder,
-            },
-        ],
+        roots,
     };
     let check = project.clone();
     tokio::task::spawn_blocking(move || {
@@ -228,12 +240,9 @@ async fn create_member(
     use super::AppError;
     let request = input.creation;
     let expected_roots = input.expected_roots;
-    if expected_roots.len() != 3
-        || expected_roots[0].0 != "git_checkout"
-        || expected_roots[1].0 != "git_checkout"
-        || expected_roots[2].0 != "directory"
-        || expected_roots[0].1 != request.cwd
-    {
+    let supported_shape = matches!(expected_roots.as_slice(), [first] if first.0 == "git_checkout")
+        || matches!(expected_roots.as_slice(), [first, second, shared] if first.0 == "git_checkout" && second.0 == "git_checkout" && shared.0 == "directory");
+    if !supported_shape || expected_roots[0].1 != request.cwd {
         return Err(AppError::BadRequest(
             "Invalid expected Project recipe".into(),
         ));

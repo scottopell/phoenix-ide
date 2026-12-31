@@ -116,14 +116,11 @@ impl ManagedProjectPlan {
         &self.roots
     }
 
-    /// # Panics
-    /// Panics if the validated plan does not contain a shared root.
     #[must_use]
-    pub fn shared(&self) -> &ManagedProjectRoot {
+    pub fn shared(&self) -> Option<&ManagedProjectRoot> {
         self.roots
             .iter()
             .find(|root| matches!(root, ManagedProjectRoot::Shared { .. }))
-            .expect("validated managed plan has one shared root")
     }
 }
 
@@ -1988,8 +1985,10 @@ impl Database {
                 .bind(project_id).fetch_one(&mut *tx).await?;
             let saved: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal")
                 .bind(project_id).fetch_all(&mut *tx).await?;
-            if roots.len() != 3 || roots[0].0 != "git_checkout" || roots[1].0 != "git_checkout" || roots[2].0 != "directory" {
-                return Err(DbError::ProductCreationIntentInvalid("managed roots must be two checkouts then a directory".into()));
+            let supported_shape = matches!(roots, [first] if first.0 == "git_checkout")
+                || matches!(roots, [first, second, shared] if first.0 == "git_checkout" && second.0 == "git_checkout" && shared.0 == "directory");
+            if !supported_shape {
+                return Err(DbError::ProductCreationIntentInvalid("managed roots must be one checkout, or two checkouts then a directory".into()));
             }
             if !active || saved != expected_roots || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
                 return Err(DbError::ManagedProjectRecipeChanged);
@@ -3609,7 +3608,9 @@ impl Database {
                          AND p.generation = ?4 AND p.worker_id = ?5 AND p.claim_token = ?6))
                      OR (?7 = 0 AND EXISTS (SELECT 1 FROM project_parent_first_preparations p
                        WHERE p.request_id=?1 AND p.destination=?3 AND p.generation=?4 AND p.worker_id=?5 AND p.claim_token=?6
-                         AND p.directory_identity IS NOT NULL AND p.shared_link_identity IS NOT NULL))
+                         AND p.directory_identity IS NOT NULL
+                         AND ((p.shared_link_identity IS NOT NULL AND EXISTS (SELECT 1 FROM product_creation_projects c WHERE c.request_id=p.request_id AND c.expected_root_count IS NOT 1))
+                           OR (p.shared_link_attempted=0 AND p.shared_link_identity IS NULL AND EXISTS (SELECT 1 FROM product_creation_projects c WHERE c.request_id=p.request_id AND c.expected_root_count=1) AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=p.request_id)=1 AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=p.request_id AND r.ordinal=0 AND r.kind='git_checkout')=1))))
                      OR (?7 = 1 AND EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id=?1 AND u.destination=?3
                        AND u.generation=?4 AND u.worker_id=?5 AND u.claim_token=?6
                        AND u.directory_identity IS NOT NULL AND u.checkout_link_identity IS NOT NULL AND u.shared_link_identity IS NOT NULL)))",
@@ -9680,6 +9681,28 @@ mod product_creation_tests {
                 .is_ok());
             tx.rollback().await.unwrap();
         }
+        {
+            let mut tx = db.pool().begin().await.unwrap();
+            let update = "UPDATE project_parent_first_preparations SET shared_link_identity = NULL WHERE request_id = 'multi-job'";
+            assert!(sqlx::query(update).execute(&mut *tx).await.is_err());
+            let trigger: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'project_parent_first_identity_immutable'").fetch_one(&mut *tx).await.unwrap();
+            sqlx::query("DROP TRIGGER project_parent_first_identity_immutable")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(update).execute(&mut *tx).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(trigger.as_str()))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let custody: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_custody WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+            let binding: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+            assert_eq!((custody, binding), (0, 0));
+            assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .is_err());
+            tx.rollback().await.unwrap();
+        }
         for directory_identity in [None, Some(" ")] {
             let mut tx = db.pool().begin().await.unwrap();
             let update = "UPDATE product_creation_project_roots SET kind = 'directory', checkout_identity = NULL, git_dir_identity = NULL, common_dir_identity = NULL, directory_identity = ?1 WHERE request_id = 'multi-job' AND ordinal = 1";
@@ -10412,6 +10435,193 @@ mod product_creation_tests {
             .established()
             .unwrap()
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn single_checkout_upgrade_preserves_existing_multiroot_capture_on_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("upgrade.db");
+        let checkout_one = temp.path().join("first");
+        let checkout_two = temp.path().join("second");
+        let shared = temp.path().join("shared");
+        for checkout in [&checkout_one, &checkout_two] {
+            std::fs::create_dir(checkout).unwrap();
+            assert!(phoenix_core::git::test_command(&[])
+                .args(["init", "-q"])
+                .arg(checkout)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::create_dir(&shared).unwrap();
+        let db = Database::open_prefix_for_test(path.to_str().unwrap(), 243)
+            .await
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        let db = {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = temp.path().canonicalize().unwrap().join("parent");
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut db = db;
+            db.external_composition_parent =
+                Some(workspace_preparation::ExternalCompositionParent::observe(&parent).unwrap());
+            db
+        };
+        sqlx::query(
+            "INSERT INTO named_projects (id, name, created_at_us) VALUES ('old', 'Old', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        for (ordinal, kind, root) in [
+            (0, "git_checkout", &checkout_one),
+            (1, "git_checkout", &checkout_two),
+            (2, "directory", &shared),
+        ] {
+            sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('old', ?1, ?2, ?3)").bind(ordinal).bind(kind).bind(root.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        }
+        let project = db.get_project_blueprint("old").await.unwrap().unwrap();
+        let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
+        let expected = vec![
+            (
+                "git_checkout".to_string(),
+                checkout_one.to_str().unwrap().to_string(),
+            ),
+            (
+                "git_checkout".to_string(),
+                checkout_two.to_str().unwrap().to_string(),
+            ),
+            (
+                "directory".to_string(),
+                shared.to_str().unwrap().to_string(),
+            ),
+        ];
+        let request = intent("old", "inspect");
+        db.accept_managed_project_member_classified(
+            "old-request",
+            "old",
+            &expected,
+            Some(&capture),
+            |_| Ok(request.clone()),
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        assert!(db
+            .managed_project_plan("old-request")
+            .await
+            .unwrap()
+            .shared()
+            .is_some());
+        db.pool().close().await;
+        drop(db);
+        let db = Database::open_migrated_for_test(path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            db.managed_project_plan("old-request")
+                .await
+                .unwrap()
+                .roots()
+                .len(),
+            3
+        );
+        assert!(db
+            .managed_project_plan("old-request")
+            .await
+            .unwrap()
+            .shared()
+            .is_some());
+        assert!(sqlx::query("UPDATE product_creation_projects SET expected_root_count=1 WHERE request_id='old-request'").execute(db.pool()).await.is_err());
+        assert!(sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id='old-request' AND kind='directory'").execute(db.pool()).await.is_err());
+        db.pool().close().await;
+        drop(db);
+        let reopened = Database::open_migrated_for_test(path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .managed_project_plan("old-request")
+                .await
+                .unwrap()
+                .roots()
+                .len(),
+            3
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn single_checkout_capture_rejects_missing_and_tampered_roots() {
+        let db = Database::open_in_memory().await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        #[cfg(target_os = "macos")]
+        let db = {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = temp.path().canonicalize().unwrap().join("parent");
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut db = db;
+            db.external_composition_parent =
+                Some(workspace_preparation::ExternalCompositionParent::observe(&parent).unwrap());
+            db
+        };
+        sqlx::query(
+            "INSERT INTO named_projects (id, name, created_at_us) VALUES ('single', 'Single', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('single', 0, 'git_checkout', ?1)").bind(checkout.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        let project = db.get_project_blueprint("single").await.unwrap().unwrap();
+        let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
+        let expected = vec![(
+            "git_checkout".to_string(),
+            checkout.to_str().unwrap().to_string(),
+        )];
+        let request = intent("single", "inspect");
+        db.accept_managed_project_member_classified(
+            "single-request",
+            "single",
+            &expected,
+            Some(&capture),
+            |_| Ok(request.clone()),
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        let plan = db.managed_project_plan("single-request").await.unwrap();
+        assert_eq!(plan.roots().len(), 1);
+        assert!(plan.shared().is_none());
+        assert!(sqlx::query("UPDATE product_creation_projects SET expected_root_count=3 WHERE request_id='single-request'").execute(db.pool()).await.is_err());
+        assert!(sqlx::query("UPDATE product_creation_project_roots SET checkout_identity='' WHERE request_id='single-request'").execute(db.pool()).await.is_err());
+        assert!(sqlx::query(
+            "DELETE FROM product_creation_project_roots WHERE request_id='single-request'"
+        )
+        .execute(db.pool())
+        .await
+        .is_err());
+        assert_eq!(
+            db.managed_project_plan("single-request")
+                .await
+                .unwrap()
+                .roots()
+                .len(),
+            1
+        );
     }
 
     #[cfg(unix)]

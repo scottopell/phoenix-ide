@@ -72,7 +72,7 @@ impl Database {
             roots.push(root);
         }
         if checkouts == 0
-            || shared != 1
+            || !(shared == 1 || (expected == Some(1) && checkouts == 1 && shared == 0))
             || (expected.is_none()
                 && !matches!(
                     &roots[..],
@@ -328,15 +328,20 @@ impl Database {
         let plan = self.managed_project_plan(request_id).await?;
         self.verify_managed_plan_children(request_id, &plan, &destination, true)
             .await?;
+        let Some(shared) = plan.shared() else {
+            self.verify_parent_first_workspace(request_id, Some(claim), 0)
+                .await?;
+            return Ok(());
+        };
         let ManagedProjectRoot::Shared {
             source: target,
             identity: expected,
             ..
-        } = plan.shared()
+        } = shared
         else {
             return Err(DbError::Serialization("missing shared root".into()));
         };
-        let exposure = plan.shared().exposure();
+        let exposure = shared.exposure();
         if crate::project_root_observation::directory_identity(target)
             .map_err(DbError::Serialization)?
             != *expected
@@ -407,19 +412,11 @@ impl Database {
         mode: i64,
     ) -> DbResult<String> {
         use std::os::unix::fs::MetadataExt;
-        let facts: (String, String, String, String) = sqlx::query_as(
-            "SELECT destination,parent_identity,directory_identity,shared_link_identity FROM project_parent_first_preparations WHERE request_id=?1 AND directory_identity IS NOT NULL AND shared_link_identity IS NOT NULL",
+        let facts: (String, String, String, i64, Option<String>) = sqlx::query_as(
+            "SELECT destination,parent_identity,directory_identity,shared_link_attempted,shared_link_identity FROM project_parent_first_preparations WHERE request_id=?1 AND directory_identity IS NOT NULL",
         ).bind(request_id).fetch_one(&self.pool).await?;
         let plan = self.managed_project_plan(request_id).await?;
         let destination = PathBuf::from(&facts.0);
-        let ManagedProjectRoot::Shared {
-            source: shared,
-            identity: shared_identity,
-            ..
-        } = plan.shared()
-        else {
-            return Err(DbError::Serialization("missing shared root".into()));
-        };
         let authority = self.external_composition_parent.as_ref().ok_or_else(|| {
             DbError::Serialization("external parent authority unavailable".into())
         })?;
@@ -440,25 +437,43 @@ impl Database {
         )?;
         let dir = open_directory_nofollow(&destination)?;
         require_private_fd(&dir)?;
-        if fd_identity(&parent)? != facts.1
-            || fd_identity(&dir)? != facts.2
-            || crate::project_root_observation::directory_identity(shared)
-                .map_err(DbError::Serialization)?
-                != *shared_identity
-        {
-            return Err(DbError::Serialization(
-                "workspace directory or shared target changed".into(),
-            ));
+        if fd_identity(&parent)? != facts.1 || fd_identity(&dir)? != facts.2 {
+            return Err(DbError::Serialization("workspace directory changed".into()));
         }
-        let link = destination.join(plan.shared().exposure());
-        let meta =
-            std::fs::symlink_metadata(&link).map_err(|e| DbError::Serialization(e.to_string()))?;
-        if !meta.file_type().is_symlink()
-            || format!("{}:{}", meta.dev(), meta.ino()) != facts.3
-            || std::fs::read_link(&link).map_err(|e| DbError::Serialization(e.to_string()))?
-                != *shared
-        {
-            return Err(DbError::Serialization("shared link changed".into()));
+        match (plan.shared(), facts.3, facts.4.as_deref()) {
+            (None, 0, None) => {}
+            (
+                Some(
+                    root @ ManagedProjectRoot::Shared {
+                        source, identity, ..
+                    },
+                ),
+                1,
+                Some(link_identity),
+            ) => {
+                if crate::project_root_observation::directory_identity(source)
+                    .map_err(DbError::Serialization)?
+                    != *identity
+                {
+                    return Err(DbError::Serialization("shared target changed".into()));
+                }
+                let link = destination.join(root.exposure());
+                let meta = std::fs::symlink_metadata(&link)
+                    .map_err(|e| DbError::Serialization(e.to_string()))?;
+                if !meta.file_type().is_symlink()
+                    || format!("{}:{}", meta.dev(), meta.ino()) != link_identity
+                    || std::fs::read_link(&link)
+                        .map_err(|e| DbError::Serialization(e.to_string()))?
+                        != *source
+                {
+                    return Err(DbError::Serialization("shared link changed".into()));
+                }
+            }
+            _ => {
+                return Err(DbError::Serialization(
+                    "shared link proof does not match capture".into(),
+                ))
+            }
         }
         self.verify_managed_plan_children(request_id, &plan, &destination, mode != 2)
             .await?;

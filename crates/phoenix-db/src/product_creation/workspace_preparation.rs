@@ -243,12 +243,12 @@ impl ExternalCompositionParent {
                 ));
             }
         }
-        if (managed_plan && targets.len() < 2)
+        if (managed_plan && targets.is_empty())
             || (!managed_plan
                 && (targets.len() != 3 || targets[0] == targets[1] || targets[1] == targets[2]))
         {
             return Err(DbError::Serialization(
-                "qualification requires at least two Project roots".into(),
+                "qualification requires the configured Project roots".into(),
             ));
         }
         let paths: Vec<&std::path::Path> = std::iter::once(self.path.as_path())
