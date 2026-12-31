@@ -249,6 +249,10 @@ describe('ProductConversation row actions', () => {
     fireEvent.click(view.getByRole('button', { name: 'Copy link' }));
     expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/c/${id}`, undefined, expect.any(HTMLElement));
     expect(await view.findByText('Copied.')).toBeVisible();
+    fireEvent.click(view.getByRole('button', { name: 'Copy Mac deep link' }));
+    expect(copyToClipboard).toHaveBeenNthCalledWith(2,
+      `phoenix://conversation/${id}?origin=${encodeURIComponent(window.location.origin)}`,
+    );
     expect(open).not.toHaveBeenCalled();
     expect(view.queryByRole('button', { name: /Mark as|Rename|Close conversation/ })).not.toBeInTheDocument();
   });

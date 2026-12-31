@@ -42,6 +42,8 @@ THE SYSTEM SHALL keep the permanent ProductConversation UUID as the API, cache, 
 
 WHEN a user copies a conversation link from the ordinary conversation list or header, THE SYSTEM SHALL copy the current server's absolute `/c/<product-uuid>` URL without a transcript selector or message target. The same actions SHALL offer the display title, ProductConversation UUID, and `@conv:<product-uuid>` reference. Copying SHALL NOT change access or create a share token.
 
+WHEN a user copies the Mac deep link, THE SYSTEM SHALL encode the same product UUID and the current server origin. WHEN Phoenix for Mac receives that origin-bound link, it SHALL open the unpinned product conversation only if the configured server's scheme, host, and port match and the authenticated server confirms the product UUID. It SHALL NOT choose another server based on the link.
+
 ### REQ-CID-004 — Continuation and exact evidence
 
 WHEN a conversation continues, THE SYSTEM SHALL retain the aggregate root's name and projection without requiring another naming action.

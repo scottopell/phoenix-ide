@@ -1164,14 +1164,85 @@ final class ConfigurationTests: XCTestCase {
         let id = try XCTUnwrap(UUID(uuidString: "66a063b4-6a90-49f5-8edc-9ffa67cffcf6"))
         XCTAssertEqual(
             PhoenixURLAction(url: URL(string: "phoenix://conversation/\(id.uuidString)")!),
-            .conversation(id: id)
+            .conversation(.legacyTranscript(id))
         )
         XCTAssertEqual(PhoenixURLAction(url: URL(string: "phoenix://status")!), .status)
         XCTAssertEqual(PhoenixURLAction(url: URL(string: "phoenix://open")!), .open)
+        XCTAssertEqual(PhoenixURLAction(url: URL(string: "phoenix://")!), .open)
         XCTAssertNil(PhoenixURLAction(url: URL(string: "phoenix://conversation/not-a-uuid")!))
         XCTAssertNil(PhoenixURLAction(url: URL(string: "phoenix://conversation/\(id)/extra")!))
         XCTAssertNil(PhoenixURLAction(url: URL(string: "phoenix://new?prompt=unsupported")!))
         XCTAssertNil(PhoenixURLAction(url: URL(string: "pa://conversation/\(id)")!))
+    }
+
+    func testPhoenixURLActionsDecodeBoundOriginAndMatchOnlyItsServer() throws {
+        let id = UUID()
+        let prefix = "phoenix://conversation/\(id.uuidString)?origin="
+        let action = try XCTUnwrap(PhoenixURLAction(url: XCTUnwrap(URL(string: prefix + "https%3A%2F%2FPhoenix.example.test%3A8031"))))
+        guard case .conversation(let target) = action else { return XCTFail("expected a bound conversation") }
+        let rightServer = try PhoenixOrigin("https://phoenix.example.test:8031")
+        XCTAssertEqual(target, .productConversation(id, origin: rightServer))
+        XCTAssertNotNil(QueuedConversationNavigation(target: target, liveOrigin: nil, configuredOrigin: rightServer))
+        for wrongServer in ["https://other.example.test:8031", "https://phoenix.example.test", "https://phoenix.example.test:8032", "http://phoenix.example.test:8031"] {
+            let wrongOrigin = try PhoenixOrigin(wrongServer)
+            XCTAssertNil(QueuedConversationNavigation(target: target, liveOrigin: rightServer, configuredOrigin: wrongOrigin), wrongServer)
+        }
+        XCTAssertNil(QueuedConversationNavigation(target: target, liveOrigin: rightServer, configuredOrigin: nil))
+        XCTAssertEqual(
+            PhoenixURLAction(url: try XCTUnwrap(URL(string: prefix + "https%3A%2F%2Fphoenix.example.test%3A443"))),
+            .conversation(.productConversation(id, origin: try PhoenixOrigin("https://phoenix.example.test")))
+        )
+        XCTAssertEqual(
+            PhoenixURLAction(url: try XCTUnwrap(URL(string: prefix + "http%3A%2F%2F%5B%3A%3A1%5D%3A8031"))),
+            .conversation(.productConversation(id, origin: try PhoenixOrigin("http://[::1]:8031")))
+        )
+    }
+
+    func testPhoenixURLActionsRejectMalformedBoundLinksWithoutLegacyFallback() throws {
+        let id = UUID()
+        let prefix = "phoenix://conversation/\(id.uuidString)"
+        let validOrigin = "https%3A%2F%2Fphoenix.example.test"
+        let invalidQueries = [
+            "", "origin", "origin=", "server=\(validOrigin)", "origin=%FF", "origin=%GG",
+            "origin=\(validOrigin)&origin=\(validOrigin)", "origin=\(validOrigin)&other=1",
+            "origin=\(validOrigin)#", "origin=%20\(validOrigin)", "origin=\(validOrigin)%0A",
+            "origin=\(validOrigin)%2F", "origin=\(validOrigin)%2Fpath",
+            "origin=\(validOrigin)%3Ffield%3Dvalue", "origin=\(validOrigin)%23fragment",
+            "origin=https%3A%2F%2Fuser%3Asecret%40phoenix.example.test", "origin=ftp%3A%2F%2Fphoenix.example.test",
+            "origin=https%253A%252F%252Fphoenix.example.test", "origin=https%3A%2F%2F", "origin=%2F%2Fphoenix.example.test",
+            "origin=\(validOrigin)%3A", "origin=\(validOrigin)%3A0", "origin=\(validOrigin)%3A65536",
+            "origin=\(validOrigin)%3A99999999999999999999", "origin=\(validOrigin)%3A-1", "origin=\(validOrigin)%3Aabc",
+            "origin=http%3A%2F%2F%5B%3A%3A%3A%5D",
+        ]
+        let malformedURLs = invalidQueries.map { "\(prefix)?\($0)" } + [
+            "phoenix:/conversation/\(id)?origin=\(validOrigin)",
+            "phoenix:///conversation/\(id)?origin=\(validOrigin)",
+            "phoenix://?origin=\(validOrigin)",
+            "phoenix://#conversation",
+            "phoenix://user:secret@conversation/\(id)?origin=\(validOrigin)",
+            "phoenix://conversation:443/\(id)?origin=\(validOrigin)",
+            "phoenix://conversation:/\(id)?origin=\(validOrigin)",
+            "\(prefix)/?origin=\(validOrigin)", "\(prefix)/extra?origin=\(validOrigin)",
+            "phoenix://conversation/not-a-uuid?origin=\(validOrigin)",
+        ]
+        for raw in malformedURLs {
+            XCTAssertNil(URL(string: raw).flatMap(PhoenixURLAction.init(url:)), raw)
+        }
+    }
+
+    func testConfiguredOriginForColdLaunchUsesSavedConnectionMode() throws {
+        let suite = "PhoenixTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertThrowsError(try ConfigurationStore.configuredOrigin(defaults: defaults))
+        defaults.set("https://phoenix.example.test:8031", forKey: PreferenceKey.attachedOrigin)
+        defaults.set(ServerModeKind.attached.rawValue, forKey: PreferenceKey.serverMode)
+        XCTAssertEqual(try ConfigurationStore.configuredOrigin(defaults: defaults), try ConfigurationStore.load(defaults: defaults).origin)
+        defaults.set(ServerModeKind.bundled.rawValue, forKey: PreferenceKey.serverMode)
+        defaults.set(8421, forKey: PreferenceKey.bundledPort)
+        XCTAssertEqual(try ConfigurationStore.configuredOrigin(defaults: defaults), try PhoenixOrigin("http://127.0.0.1:8421"))
+        defaults.set(0, forKey: PreferenceKey.bundledPort)
+        XCTAssertThrowsError(try ConfigurationStore.configuredOrigin(defaults: defaults))
     }
 
     func testAttachedAndBundledModesExposeOnlyTheirOwnConfiguration() throws {
@@ -1854,21 +1925,16 @@ final class ServerManagerHelpersTests: XCTestCase {
         ))
     }
 
-    func testQueuedDeepLinkAuthorityBindsFirstOriginAndRejectsLaterOriginChanges() throws {
+    func testQueuedDeepLinkAuthorityBindsLegacyLinkToItsFirstSelectedOrigin() throws {
         let first = try PhoenixOrigin("https://first.example.test")
         let second = try PhoenixOrigin("https://second.example.test")
-        XCTAssertTrue(QueuedDeepLinkAuthorityDecision.shouldRetain(pendingOrigin: nil, nextOrigin: first))
-        XCTAssertTrue(QueuedDeepLinkAuthorityDecision.shouldRetain(pendingOrigin: first, nextOrigin: first))
-        XCTAssertFalse(QueuedDeepLinkAuthorityDecision.shouldRetain(pendingOrigin: first, nextOrigin: second))
-        XCTAssertFalse(QueuedDeepLinkAuthorityDecision.shouldRetain(pendingOrigin: nil, nextOrigin: nil))
-        XCTAssertEqual(
-            QueuedDeepLinkAuthorityDecision.bindIfUnbound(pendingOrigin: nil, selectedOrigin: first),
-            first
-        )
-        XCTAssertEqual(
-            QueuedDeepLinkAuthorityDecision.bindIfUnbound(pendingOrigin: first, selectedOrigin: second),
-            first
-        )
+        var queued = try XCTUnwrap(QueuedConversationNavigation(target: .legacyTranscript(UUID()), liveOrigin: nil, configuredOrigin: nil))
+        XCTAssertNil(queued.validationOrigin(liveOrigin: first, configuredOrigin: nil, authenticatedPage: first.url))
+        XCTAssertTrue(queued.reconcile(liveOrigin: first, configuredOrigin: nil))
+        XCTAssertEqual(queued.validationOrigin(liveOrigin: first, configuredOrigin: nil, authenticatedPage: first.url), first)
+        XCTAssertTrue(queued.reconcile(liveOrigin: first, configuredOrigin: nil))
+        XCTAssertFalse(queued.reconcile(liveOrigin: second, configuredOrigin: nil))
+        XCTAssertNil(queued.validationOrigin(liveOrigin: second, configuredOrigin: nil, authenticatedPage: second.url))
     }
 
     func testDeploymentBridgeResponseRequiresExactFinalOrigin() throws {
@@ -1888,36 +1954,30 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertFalse(DeploymentBridgeResponseDecision.accepts(responseURL: nil, expectedOrigin: origin))
     }
 
-    func testDeepLinkNavigationQueueWaitsForAuthenticatedPrimaryWebView() {
+    func testQueuedDeepLinkValidationRejectsStaleResultsEvenForSameUUID() throws {
+        let id = UUID()
+        let origin = try PhoenixOrigin("https://phoenix.example.test:8031")
+        let target = ConversationDeepLink.productConversation(id, origin: origin)
+        let first = try XCTUnwrap(QueuedConversationNavigation(target: target, liveOrigin: origin, configuredOrigin: origin))
+        let latest = try XCTUnwrap(QueuedConversationNavigation(target: target, liveOrigin: origin, configuredOrigin: origin))
+        XCTAssertFalse(first.isCurrent(latest))
+        XCTAssertTrue(latest.isCurrent(latest))
+        XCTAssertFalse(latest.isCurrent(nil))
+    }
 
-        let first = UUID()
-        let latest = UUID()
-        XCTAssertFalse(DeepLinkNavigationDecision.validationResultIsCurrent(validatedID: first, pendingConversationID: latest))
-        XCTAssertTrue(DeepLinkNavigationDecision.validationResultIsCurrent(validatedID: latest, pendingConversationID: latest))
-        XCTAssertFalse(DeepLinkNavigationDecision.shouldValidateQueuedConversation(
-            pendingConversationID: UUID(),
-            hasAuthenticatedPrimaryWebView: false,
-            hasPrimaryWebView: true,
-            hasConfiguredOrigin: true
-        ))
-        XCTAssertFalse(DeepLinkNavigationDecision.shouldValidateQueuedConversation(
-            pendingConversationID: UUID(),
-            hasAuthenticatedPrimaryWebView: true,
-            hasPrimaryWebView: false,
-            hasConfiguredOrigin: true
-        ))
-        XCTAssertFalse(DeepLinkNavigationDecision.shouldValidateQueuedConversation(
-            pendingConversationID: UUID(),
-            hasAuthenticatedPrimaryWebView: true,
-            hasPrimaryWebView: true,
-            hasConfiguredOrigin: false
-        ))
-        XCTAssertTrue(DeepLinkNavigationDecision.shouldValidateQueuedConversation(
-            pendingConversationID: UUID(),
-            hasAuthenticatedPrimaryWebView: true,
-            hasPrimaryWebView: true,
-            hasConfiguredOrigin: true
-        ))
+    func testBoundDeepLinkWaitsForLiveConnectionAndDropsOnConfigurationChange() throws {
+        let old = try PhoenixOrigin("https://old.example.test")
+        let saved = try PhoenixOrigin("https://new.example.test")
+        let target = ConversationDeepLink.productConversation(UUID(), origin: saved)
+        var queued = try XCTUnwrap(QueuedConversationNavigation(target: target, liveOrigin: old, configuredOrigin: saved))
+        XCTAssertTrue(queued.reconcile(liveOrigin: old, configuredOrigin: saved))
+        XCTAssertNil(queued.validationOrigin(liveOrigin: old, configuredOrigin: saved, authenticatedPage: old.url))
+        XCTAssertNil(queued.validationOrigin(liveOrigin: saved, configuredOrigin: saved, authenticatedPage: old.url))
+        XCTAssertNil(queued.validationOrigin(liveOrigin: saved, configuredOrigin: saved, authenticatedPage: nil))
+        XCTAssertEqual(queued.validationOrigin(liveOrigin: saved, configuredOrigin: saved, authenticatedPage: saved.url), saved)
+        // A settings save can invalidate the request before the live connection changes.
+        XCTAssertNil(queued.validationOrigin(liveOrigin: saved, configuredOrigin: old, authenticatedPage: saved.url))
+        XCTAssertFalse(queued.reconcile(liveOrigin: saved, configuredOrigin: old))
     }
 
     func testConnectionReapplySkipsOnlyHealthyMatchingConnection() throws {
@@ -2018,12 +2078,30 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertTrue(redactedValues.contains("core"))
     }
 
-    func testDeepLinkConversationValidationParsesRouteResponse() throws {
+    func testDeepLinkValidationAndNavigationUseTheRightIDNamespace() throws {
         let id = try XCTUnwrap(UUID(uuidString: "66a063b4-6a90-49f5-8edc-9ffa67cffcf6"))
-        let body: [String: Any] = ["id": id.uuidString.lowercased(), "slug": "hello-world"]
-
-        XCTAssertEqual(DeepLinkConversationValidation.extractConversationID(fromRouteBody: body), id)
-        XCTAssertNil(DeepLinkConversationValidation.extractConversationID(fromRouteBody: ["conversation": ["id": id.uuidString.lowercased()]]))
+        let uuid = id.uuidString.lowercased()
+        let origin = try PhoenixOrigin("https://phoenix.example.test:8031")
+        let legacy = ConversationDeepLink.legacyTranscript(id)
+        let product = ConversationDeepLink.productConversation(id, origin: origin)
+        let cases = [
+            (legacy, "/api/conversations/\(uuid)/route", "/c/\(uuid)?source_transcript=\(uuid)", "id", "product_conversation_id"),
+            (product, "/api/product-conversations/\(uuid)?message_limit=1", "/c/\(uuid)", "product_conversation_id", "transcript_row_id"),
+        ]
+        for (target, validationPath, navigationPath, idField, otherField) in cases {
+            let routeURL = target.validationURL(at: origin).absoluteString
+            XCTAssertEqual(routeURL, origin.description + validationPath)
+            XCTAssertEqual(target.navigationURL(at: origin).absoluteString, origin.description + navigationPath)
+            func response(_ body: [String: Any], finalURL: String) -> [String: Any] {
+                ["status": 200, "body": body, "finalURL": finalURL]
+            }
+            let wrongID = UUID().uuidString.lowercased()
+            let body = [idField: uuid, otherField: wrongID]
+            XCTAssertNoThrow(try target.validateResponse(response(body, finalURL: routeURL), at: origin))
+            XCTAssertThrowsError(try target.validateResponse(response([idField: wrongID, otherField: uuid], finalURL: routeURL), at: origin))
+            XCTAssertThrowsError(try target.validateResponse(response([otherField: uuid], finalURL: routeURL), at: origin))
+            XCTAssertThrowsError(try target.validateResponse(response(body, finalURL: "https://other.example.test" + validationPath), at: origin))
+        }
     }
 
     func testLoopbackAddressPolicyAllowsAllLoopbackOrigins() {
