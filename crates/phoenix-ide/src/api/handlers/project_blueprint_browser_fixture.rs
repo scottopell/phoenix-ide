@@ -10134,7 +10134,12 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
         let names = request.tool_availability.callable_names();
         assert_eq!(
             names.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec!["managed_create", "managed_read"]
+            vec![
+                "managed_create",
+                "managed_edit",
+                "managed_read",
+                "managed_recovery"
+            ]
         );
         let results: Vec<_> = turn
             .iter()
@@ -10196,6 +10201,38 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             4 => {
                 assert_eq!(results[3].0, "managed-traversal");
                 assert!(results[3].1);
+                (
+                    "managed_edit",
+                    "managed-stale-edit",
+                    serde_json::json!({"name":"original", "expected":"stale", "content":"wrong"}),
+                )
+            }
+            5 => {
+                assert_eq!(results[4].0, "managed-stale-edit");
+                assert!(results[4].1);
+                assert!(results[4].2.contains("stale managed edit"));
+                (
+                    "managed_edit",
+                    "managed-edit-original",
+                    serde_json::json!({"name":"original", "expected":self.expected_read, "content":"edited managed content"}),
+                )
+            }
+            6 => {
+                assert_eq!(results[5].0, "managed-edit-original");
+                assert!(!results[5].1, "{}", results[5].2);
+                assert!(results[5].2.contains("Prior object retained"));
+                (
+                    "managed_recovery",
+                    "managed-recovery",
+                    serde_json::json!({}),
+                )
+            }
+            7 => {
+                assert_eq!(results[6].0, "managed-recovery");
+                assert!(!results[6].1, "{}", results[6].2);
+                assert!(results[6].2.contains("workspace identity"));
+                assert!(results[6].2.contains("exchanged"));
+                assert!(results[6].2.contains("do not replay or roll back"));
                 return Ok(phoenix_llm::LlmResponse::non_streaming(
                     vec![ContentBlock::Text {
                         text: "Managed follow-up complete; unsafe operations refused.".into(),
@@ -10696,14 +10733,46 @@ async fn managed_project_real_browser_first_response() {
         std::env::var("PHOENIX_MANAGED_PROJECTS").as_deref(),
         Ok("1")
     );
+    {
+        match std::env::var("PHOENIX_EDIT_JOURNEY_PROCESS").as_deref() {
+            Ok("recover") => {
+                managed_edit_journey_restart_recovery().await;
+                return;
+            }
+            Ok("stage") => {}
+            _ => {
+                let temp = tempfile::tempdir().unwrap();
+                for phase in ["stage", "recover"] {
+                    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "api::handlers::project_blueprint_browser_fixture::managed_project_real_browser_first_response", "--nocapture"])
+                        .env("PHOENIX_EDIT_JOURNEY_PROCESS", phase)
+                        .env("PHOENIX_EDIT_JOURNEY_ROOT", temp.path())
+                        .kill_on_drop(true)
+                        .spawn().unwrap();
+                    let status = phoenix_time::timer::timeout(
+                        std::time::Duration::from_secs(900),
+                        child.wait(),
+                    )
+                    .await
+                    .expect("managed journey subprocess timed out")
+                    .unwrap();
+                    assert!(
+                        status.success(),
+                        "managed journey {phase} subprocess failed: {status}"
+                    );
+                }
+                return;
+            }
+        }
+    }
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap();
     eprintln!("managed journey: initialize repositories");
-    let temp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let root =
+        std::fs::canonicalize(std::env::var_os("PHOENIX_EDIT_JOURNEY_ROOT").unwrap()).unwrap();
     let first = root.join("first");
     let second = root.join("second");
     let shared = root.join("shared");
@@ -11059,7 +11128,7 @@ async fn managed_project_real_browser_first_response() {
         reopened_provider
             .calls
             .load(std::sync::atomic::Ordering::SeqCst)
-            >= 5
+            >= 8
     );
     assert_eq!(
         std::fs::read_to_string(
@@ -11094,6 +11163,19 @@ async fn managed_project_real_browser_first_response() {
                 .join("original")
         )
         .unwrap(),
+        "edited managed content"
+    );
+    let edit_outcomes: Vec<(String, String, String)> = sqlx::query_as("SELECT outcome, effect_token, custody_workspace FROM managed_direct_turn_edits WHERE conversation_id=?1 ORDER BY rowid")
+        .bind(runtime_id).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(edit_outcomes.len(), 2);
+    assert_eq!(edit_outcomes[0].0, "refused");
+    assert_eq!(edit_outcomes[1].0, "exchanged");
+    assert_eq!(
+        std::fs::read_to_string(
+            std::path::Path::new(&edit_outcomes[1].2)
+                .join(format!(".phoenix-edit-{}", edit_outcomes[1].1))
+        )
+        .unwrap(),
         "second sentinel"
     );
     assert!(!first.join("created").exists());
@@ -11104,7 +11186,7 @@ async fn managed_project_real_browser_first_response() {
         (second.clone(), ""),
         (
             std::path::Path::new(&managed_root).join(&second_exposure),
-            "?? created\n",
+            " M original\n?? created\n",
         ),
     ] {
         let status = phoenix_core::git::test_command(&[])
@@ -11115,7 +11197,143 @@ async fn managed_project_real_browser_first_response() {
         assert!(status.status.success());
         assert_eq!(String::from_utf8(status.stdout).unwrap(), expected);
     }
+    std::fs::write(root.join("edit-restart.json"), serde_json::to_vec(&serde_json::json!({
+        "conversation": runtime_id,
+        "checkout": std::path::Path::new(&managed_root).join(&second_exposure),
+        "retained": std::path::Path::new(&edit_outcomes[1].2).join(format!(".phoenix-edit-{}", edit_outcomes[1].1)),
+    })).unwrap()).unwrap();
     eprintln!("managed journey: verified, stopping servers");
+    server.abort();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_lines)]
+async fn managed_edit_journey_restart_recovery() {
+    use std::os::unix::fs::MetadataExt;
+    let root =
+        std::fs::canonicalize(std::env::var_os("PHOENIX_EDIT_JOURNEY_ROOT").unwrap()).unwrap();
+    let marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("edit-restart.json")).unwrap()).unwrap();
+    let conversation = marker["conversation"].as_str().unwrap();
+    let checkout = std::path::Path::new(marker["checkout"].as_str().unwrap());
+    let retained = std::path::Path::new(marker["retained"].as_str().unwrap());
+    let db =
+        phoenix_db::Database::open_migrated_for_test(root.join("journey.db").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db
+        .with_qualification_composition_parent(&root.join("compositions"))
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    let provider = std::sync::Arc::new(ManagedJourneyLlm {
+        expected_read: "second sentinel",
+        ..Default::default()
+    });
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let parent = root.join("compositions");
+    #[cfg(target_os = "macos")]
+    let parent = root.join("Developer/Phoenix");
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let url =
+        format!("http://{address}/api/managed-projects/conversations/{conversation}/edit-recovery");
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let response = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let page: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(page["records"].as_array().unwrap().len(), 1);
+    assert_eq!(page["records"][0]["outcome"], "exchanged");
+    assert_eq!(
+        page["records"][0]["candidate_path_on_server"],
+        retained.to_str().unwrap()
+    );
+    assert_eq!(std::fs::read(retained).unwrap(), b"second sentinel");
+    assert_eq!(
+        std::fs::read(checkout.join("original")).unwrap(),
+        b"edited managed content"
+    );
+    let custody_workspace = retained.parent().unwrap();
+    let moved = custody_workspace.with_extension("recovery-restart-moved");
+    assert!(!moved.exists());
+    let original_metadata = std::fs::metadata(custody_workspace).unwrap();
+    let original_identity = format!("{}:{}", original_metadata.dev(), original_metadata.ino());
+    assert_eq!(
+        page["records"][0]["workspace_device_inode"],
+        original_identity
+    );
+    std::fs::rename(custody_workspace, &moved).unwrap();
+    std::fs::create_dir(custody_workspace).unwrap();
+    let replacement_metadata = std::fs::metadata(custody_workspace).unwrap();
+    assert_ne!(
+        (original_metadata.dev(), original_metadata.ino()),
+        (replacement_metadata.dev(), replacement_metadata.ino())
+    );
+    let moved_response = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(moved_response.status(), reqwest::StatusCode::OK);
+    let moved_page: serde_json::Value = moved_response.json().await.unwrap();
+    assert_eq!(moved_page["records"], page["records"]);
+    assert!(moved_page["guidance"]
+        .as_str()
+        .unwrap()
+        .contains("If moved or mismatched"));
+    assert_eq!(
+        std::fs::read(moved.join(retained.file_name().unwrap())).unwrap(),
+        b"second sentinel"
+    );
+    std::fs::remove_dir(custody_workspace).unwrap();
+    std::fs::rename(&moved, custody_workspace).unwrap();
+    let outcomes: Vec<String> = sqlx::query_scalar(
+        "SELECT outcome FROM managed_direct_turn_edits WHERE conversation_id=?1 ORDER BY rowid",
+    )
+    .bind(conversation)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(outcomes, ["refused", "exchanged"]);
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(db
+        .workflow_repository()
+        .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+            conversation.to_owned()
+        ))
+        .await
+        .unwrap()
+        .is_none());
     server.abort();
 }
 

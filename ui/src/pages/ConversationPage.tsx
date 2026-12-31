@@ -1,3 +1,4 @@
+import { ManagedEditRecoveryLink } from '../components/Projects/ManagedEditRecoveryLink';
 import { conversationGroundingContext } from '../components/FileExplorer/groundingContext';
 import { resolveFilePathAgainstRoot } from '../utils/filePathTarget';
 import { defaultAccessPlan, hasPlanChoice, resolvePlanRoute } from '../accessPlans';
@@ -2475,6 +2476,9 @@ function ConversationPageContent({
             {'→'} Open work conversation
           </button>
         </div>
+      )}
+      {(currentChatInputMode === 'managed_literal_text' || currentChatInputMode === 'unavailable') && (
+        <ManagedEditRecoveryLink conversationId={conversation.id} activity={convStateForChildren.type} />
       )}
       {!isArchived && !isCoordinatorHome && <WorkControlBar
         mutationEnabled={canMutateCurrentConversation}

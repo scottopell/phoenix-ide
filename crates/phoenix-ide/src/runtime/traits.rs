@@ -3986,6 +3986,8 @@ fn managed_definitions() -> Vec<phoenix_llm::ToolDefinition> {
     [
         ("managed_read", "Read a UTF-8 root-level file from managed checkout two.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false})),
         ("managed_create", "Create a new UTF-8 root-level file in managed checkout two; existing paths are never overwritten.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"content":{"type":"string"}},"required":["name","content"],"additionalProperties":false})),
+        ("managed_edit", "Edit an existing UTF-8 root-level file in checkout two using its exact previously read content; displaced content is retained privately. The replacement is owner-only (original owner permission bits retained; e.g. 0644 becomes 0600 and 0755 becomes 0700); unsupported ownership, permissions or extended metadata are refused; Darwin OS-managed provenance is allowed, not copied.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"expected":{"type":"string"},"content":{"type":"string"}},"required":["name","expected","content"],"additionalProperties":false})),
+        ("managed_recovery", "List retained or uncertain managed edits, including server-side identity verification guidance. Pass the last sequence to continue.", serde_json::json!({"type":"object","properties":{"after":{"type":"integer","minimum":0}},"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| phoenix_llm::ToolDefinition { name: name.into(), description: description.into(), input_schema, defer_loading: false }).collect()
 }
 
@@ -4002,6 +4004,22 @@ struct ManagedReadInput {
 struct ManagedCreateInput {
     name: String,
     content: String,
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedEditInput {
+    name: String,
+    expected: String,
+    content: String,
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedRecoveryInput {
+    after: Option<i64>,
 }
 
 #[cfg(unix)]
@@ -4324,6 +4342,27 @@ impl PrivateProjectToolExecutor {
             if manager.managed_member_request(&self.conversation_id).await?.as_deref() != Some(request.as_str()) {
                 return Err("managed member is no longer available".into());
             }
+            if name == "managed_recovery" {
+                let args: ManagedRecoveryInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
+                let after = args.after.unwrap_or(0);
+                if after < 0 { return Err("recovery cursor must be nonnegative".into()); }
+                let rows: Vec<(i64, String, String, String, String, String)> = sqlx::query_as("SELECT rowid, effect_token, custody_workspace, custody_workspace_identity, leaf_name, outcome FROM managed_direct_turn_edits WHERE request_id=?1 AND conversation_id=?2 AND rowid>?3 AND outcome != 'refused' ORDER BY rowid LIMIT 100")
+                    .bind(&request).bind(&self.conversation_id).bind(after)
+                    .fetch_all(manager.db().pool()).await.map_err(|error| error.to_string())?;
+                let dispatch = manager.private_followup_dispatch.lock().await;
+                let registration = dispatch.get(&self.conversation_id).ok_or("private Project binding missing")?;
+                if registration.turn_id != turn.0 || !Arc::ptr_eq(&self.identity, &registration.identity)
+                    || !managed_read_authorized(&authority, registration.dispatched_authority.as_ref(), manager.db().workflow_repository().adopted_direct_turn_attempt_is_active(phoenix_workflow::TurnAuthorityId(registration.turn_id), &authority).await.map_err(|error| error.to_string())?) {
+                    return Err("private Project attempt was stopped or reclaimed; recovery result discarded".into());
+                }
+                let mut result = String::from("Recovery candidates are server-side, not verified paths. Verify each workspace device:inode without following links before inspecting. If moved or mismatched, preserve both objects and locate the recorded identity; do not replay or roll back. Also inspect possible .phoenix-observe-<token>-target and .phoenix-observe-<token>-displaced entries in that workspace; never unlink blindly. Admitted or uncertain effects fence the checkout.\n");
+                for (sequence, token, workspace, identity, leaf, outcome) in &rows {
+                    use std::fmt::Write as _;
+                    writeln!(result, "sequence {sequence}: {outcome}, checkout leaf {leaf:?}, workspace identity {identity}, candidate {workspace}/.phoenix-edit-{token}").map_err(|error| error.to_string())?;
+                }
+                if rows.len() == 100 { use std::fmt::Write as _; write!(result, "Continue with after={}", rows.last().unwrap().0).map_err(|error| error.to_string())?; }
+                return Ok(ToolOutput::success(result));
+            }
             let workspace = manager.db().verify_published_managed_project_workspace(&request).await.map_err(|error| error.to_string())?;
             let plan = manager.db().managed_project_plan(&request).await.map_err(|error| error.to_string())?;
             let root = plan.roots().iter().find(|root| matches!(root, phoenix_db::ManagedProjectRoot::Checkout { ordinal: 1, .. })).ok_or("checkout two is unavailable")?;
@@ -4364,9 +4403,13 @@ impl PrivateProjectToolExecutor {
                             let blocker = repository.managed_file_effect_blocker(
                                 &identity, &conversation_id, phoenix_workflow::TurnAuthorityId(turn.0), &tool_use_id, &args.name,
                             ).await.map_err(|error| format!("creation not admitted; unable to inspect prior effect: {error}"))?;
-                            return Err(match blocker {
-                                Some((prior_token, prior_path, prior_name, prior_outcome)) => format!("creation not admitted: prior effect {prior_token} is {prior_outcome}; inspect checkout {prior_path} and file {prior_name}. Admitted or uncertain effects fence the entire checkout; inspection alone does not permit retry."),
-                                None => "creation not admitted: authority changed or a competing effect settled; retry only with a fresh request".into(),
+                            if let Some((prior_token, prior_path, prior_name, prior_outcome)) = blocker {
+                                return Err(format!("creation not admitted: prior effect {prior_token} is {prior_outcome}; inspect checkout {prior_path} and file {prior_name}. Admitted or uncertain effects fence the entire checkout; inspection alone does not permit retry.").into());
+                            }
+                            let edit = repository.managed_edit_blocker(&identity).await.map_err(|error| format!("creation not admitted; unable to inspect edit custody: {error}"))?;
+                            return Err(match edit {
+                                Some((prior_token, prior_workspace, prior_identity, prior_outcome)) => format!("creation not admitted: prior edit {prior_token} is {prior_outcome}. Recovery candidates on the server: {prior_workspace}/.phoenix-edit-{prior_token} and possible .phoenix-observe-{prior_token}-target and .phoenix-observe-{prior_token}-displaced in that workspace; do not unlink blindly; verify workspace device:inode {prior_identity} without following links before inspecting. If moved or mismatched, preserve evidence and locate that identity; do not retry or roll back."),
+                                None => "creation not admitted: authority changed or another managed effect blocks this checkout; inspection alone does not permit retry".into(),
                             }.into());
                         }
                         let inspect = format!("inspect checkout {path} and file {} (effect {token}); uncertain effects fence the checkout and inspection alone does not permit retry", args.name);
@@ -4404,6 +4447,96 @@ impl PrivateProjectToolExecutor {
                         Err(error) => {
                             tracing::error!(%error, "managed file effect owner lost");
                             manager.signal_fatal_local_authority("managed_file_effect_owner_lost");
+                            std::future::pending().await
+                        }
+                    }
+                }
+                "managed_edit" => {
+                    use sha2::{Digest, Sha256};
+                    use std::fmt::Write as _;
+                    use crate::tools::managed_project_files::edit::EditOutcome;
+                    let args: ManagedEditInput = serde_json::from_value(input).map_err(|error| format!("invalid managed edit arguments: {error}"))?;
+                    crate::tools::managed_project_files::validate_leaf(&args.name).map_err(|error| format!("edit refused: {error}"))?;
+                    if args.expected.len() > crate::tools::managed_project_files::MAX_FILE_BYTES || args.content.len() > crate::tools::managed_project_files::MAX_FILE_BYTES {
+                        return Err("edit refused: content exceeds managed file size limit".to_owned());
+                    }
+                    let repository = manager.db().workflow_repository();
+                    let (workspace, workspace_identity) = repository.managed_edit_workspace(&request).await
+                        .map_err(|error| format!("edit refused: workspace unavailable: {error}"))?.ok_or("edit refused: workspace custody unavailable")?;
+                    let digest = |bytes: &[u8]| -> String {
+                        let mut output = String::with_capacity(64);
+                        for byte in Sha256::digest(bytes) { write!(output, "{byte:02x}").expect("writing to a string cannot fail"); }
+                        output
+                    };
+                    let expected_digest = digest(args.expected.as_bytes());
+                    let content_digest = digest(args.content.as_bytes());
+                    let token = uuid::Uuid::new_v4().simple().to_string();
+                    let owner = Arc::new(manager.acquire_local_authority_pass().map_err(|()| "edit refused: local authority is shutting down")?);
+                    let request_id = request;
+                    let conversation_id = self.conversation_id.clone();
+                    let path = path.clone();
+                    let identity = identity.clone();
+                    let tool_use_id = ctx.tool_use_id().ok_or("managed edit requires a tool-use identity")?.to_owned();
+                    let cancel = ctx.cancel.clone();
+                    let custody = ManagedEffectAuthority { fence: Arc::clone(&manager.fatal_local_authority_fence), owner, resolved: false };
+                    let worker = tokio::spawn(async move {
+                      let result = async {
+                        if cancel.is_cancelled() { return Err("edit cancelled before admission".into()); }
+                        let effect = phoenix_db::workflow::ManagedFileEffectAdmission {
+                            token: &token, request_id: &request_id, conversation_id: &conversation_id,
+                            turn_id: phoenix_workflow::TurnAuthorityId(turn.0), authority: &authority, tool_use_id: &tool_use_id,
+                            checkout_path: &path, checkout_identity: &identity, leaf_name: &args.name,
+                            content_sha256: &content_digest, content_length: args.content.len() as u64,
+                        };
+                        let admitted = custody.established(repository.admit_managed_edit_authoritative(&phoenix_db::workflow::ManagedEditAdmission {
+                            effect, custody_workspace: &workspace, custody_workspace_identity: &workspace_identity,
+                            expected_sha256: &expected_digest, expected_length: args.expected.len() as u64,
+                        }).await)?;
+                        if !admitted {
+                            let blocker = repository.managed_edit_blocker(&identity).await.map_err(|error| format!("edit not admitted; cannot inspect custody: {error}"))?;
+                            if let Some((prior_token, prior_workspace, prior_identity, prior_outcome)) = blocker {
+                                return Err(format!("edit not admitted: prior effect {prior_token} is {prior_outcome}. Recovery candidates on the server: {prior_workspace}/.phoenix-edit-{prior_token} and possible .phoenix-observe-{prior_token}-target and .phoenix-observe-{prior_token}-displaced in that workspace; do not unlink blindly; verify workspace device:inode {prior_identity} without following links before inspecting. If moved or mismatched, preserve evidence and locate that identity; do not retry or roll back.").into());
+                            }
+                            let create = repository.managed_file_effect_blocker(&identity, &conversation_id, phoenix_workflow::TurnAuthorityId(turn.0), &tool_use_id, &args.name).await.map_err(|error| format!("edit not admitted; unable to inspect creation custody: {error}"))?;
+                            return Err(match create {
+                                Some((prior_token, prior_path, prior_name, prior_outcome)) => format!("edit not admitted: prior creation {prior_token} is {prior_outcome}; inspect checkout {prior_path} and file {prior_name}. Admitted or uncertain effects fence the entire checkout; inspection alone does not permit retry."),
+                                None => "edit refused: stale authority or another managed effect blocks this checkout".into(),
+                            }.into());
+                        }
+                        if cancel.is_cancelled() {
+                            custody.established(repository.settle_managed_edit_authoritative(&token, phoenix_db::workflow::ManagedEditOutcome::Refused("cancelled before dispatch")).await)?;
+                            return Err("edit cancelled before dispatch; no edit occurred".into());
+                        }
+                        let recovery = format!("{workspace}/.phoenix-edit-{token}, and possible observation links {workspace}/.phoenix-observe-{token}-target and {workspace}/.phoenix-observe-{token}-displaced (workspace device:inode {workspace_identity}; verify identity without following links before inspection; never unlink blindly)");
+                        let work_workspace = workspace.clone();
+                        let work_path = path.clone();
+                        let work_token = token.clone();
+                        let write = managed_create_with_custody(Arc::clone(&custody.owner), guard, cancel, move || {
+                            crate::tools::managed_project_files::edit::exchange_retaining_displaced(
+                                std::path::Path::new(&work_workspace), std::path::Path::new(&work_path), &identity,
+                                &workspace_identity, &work_token, &args.name, args.expected.as_bytes(), args.content.as_bytes())
+                        }).await;
+                        let (outcome, message) = match write {
+                            Ok(None) => (phoenix_db::workflow::ManagedEditOutcome::Refused("cancelled before filesystem dispatch"), Some("edit cancelled before dispatch; no edit occurred".to_owned())),
+                            Ok(Some(EditOutcome::Refused(error))) => (phoenix_db::workflow::ManagedEditOutcome::Refused("filesystem refused before exchange"), Some(format!("edit refused before exchange: {error}"))),
+                            Ok(Some(EditOutcome::Exchanged { conflict: false })) => (phoenix_db::workflow::ManagedEditOutcome::Exchanged, None),
+                            Ok(Some(EditOutcome::Exchanged { conflict: true })) => (phoenix_db::workflow::ManagedEditOutcome::Conflict("displaced object content or owner mode differed from expected"), Some(format!("edit conflict: proposed file is installed with owner-only permissions (original owner permission bits retained); displaced object retained on the server at {recovery}. Do not overwrite either version; inspect safely without following links and reconcile manually."))),
+                            Ok(Some(EditOutcome::Uncertain(error))) => (phoenix_db::workflow::ManagedEditOutcome::Uncertain("filesystem outcome uncertain"), Some(format!("edit outcome uncertain: {error}; recovery candidate: {recovery}. If identity mismatches or the workspace moved, preserve both objects and locate the recorded identity; do not retry or roll back."))),
+                            Err(error) => (phoenix_db::workflow::ManagedEditOutcome::Uncertain("filesystem worker failed"), Some(format!("edit outcome uncertain: {error}; recovery candidate: {recovery}. If identity mismatches or the workspace moved, preserve both objects and locate the recorded identity; do not retry or roll back."))),
+                        };
+                        custody.established(repository.settle_managed_edit_authoritative(&token, outcome).await)?;
+                        if let Some(message) = message { return Err(message.into()); }
+                        Ok(ToolOutput::success(format!("Edited checkout two. Replacement permissions are owner-only (original owner permission bits retained; e.g. 0644 becomes 0600 and 0755 becomes 0700). Prior object retained on the server at {recovery}; success describes the commit observation, not later editor saves.")))
+                      }.await;
+                      custody.finish(result)
+                    });
+                    match worker.await {
+                        Ok(Ok(result)) => Ok(result),
+                        Ok(Err(ManagedEffectError::Ordinary(message))) => Err(message),
+                        Ok(Err(ManagedEffectError::Fatal)) => std::future::pending().await,
+                        Err(error) => {
+                            tracing::error!(%error, "managed edit owner lost");
+                            manager.signal_fatal_local_authority("managed_edit_owner_lost");
                             std::future::pending().await
                         }
                     }

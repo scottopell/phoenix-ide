@@ -3,7 +3,12 @@ use phoenix_workflow::{AttemptId, EffectId, Generation, ProcessIncarnation, Vers
 use sqlx::SqlitePool;
 
 async fn fixture() -> (WorkflowRepository, SqlitePool, LocalAttemptAuthority) {
-    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    fixture_with_pool(SqlitePool::connect("sqlite::memory:").await.unwrap()).await
+}
+
+async fn fixture_with_pool(
+    pool: SqlitePool,
+) -> (WorkflowRepository, SqlitePool, LocalAttemptAuthority) {
     sqlx::raw_sql(r"
         CREATE TABLE durable_turns (turn_id INTEGER, workflow_id INTEGER, conversation_id TEXT, generation INTEGER, owns_conversation INTEGER, terminal_kind TEXT, canonical_message_id TEXT);
         CREATE TABLE conversations (id TEXT, product_conversation_id TEXT);
@@ -11,6 +16,7 @@ async fn fixture() -> (WorkflowRepository, SqlitePool, LocalAttemptAuthority) {
         CREATE TABLE private_project_followup_turns (turn_id INTEGER);
         CREATE TABLE product_creation_jobs (request_id TEXT, published_conversation_id TEXT, status TEXT);
         CREATE TABLE managed_project_members (request_id TEXT);
+        CREATE TABLE project_parent_first_preparations (request_id TEXT, destination TEXT, directory_identity TEXT);
         CREATE TABLE product_creation_project_root_starts (request_id TEXT, ordinal INTEGER, reservation_id TEXT);
         CREATE TABLE product_creation_resource_reservations (id TEXT, request_id TEXT, status TEXT, resource_identity TEXT);
         CREATE TABLE product_creation_project_physical_evidence (reservation_id TEXT, checkout_identity TEXT);
@@ -25,6 +31,7 @@ async fn fixture() -> (WorkflowRepository, SqlitePool, LocalAttemptAuthority) {
         INSERT INTO private_project_followup_turns VALUES (1);
         INSERT INTO product_creation_jobs VALUES ('request', 'conv', 'published');
         INSERT INTO managed_project_members VALUES ('request');
+        INSERT INTO project_parent_first_preparations VALUES ('request', '/workspace', 'workspace-identity');
         INSERT INTO product_creation_project_root_starts VALUES ('request', 1, 'root');
         INSERT INTO product_creation_resource_reservations VALUES ('root', 'request', 'present', '/checkout');
         INSERT INTO product_creation_project_physical_evidence VALUES ('root', 'identity');
@@ -35,6 +42,12 @@ async fn fixture() -> (WorkflowRepository, SqlitePool, LocalAttemptAuthority) {
     ").execute(&pool).await.unwrap();
     sqlx::raw_sql(include_str!(
         "../../migrations/managed_direct_turn_file_effects.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../migrations/managed_direct_turn_edits.sql"
     ))
     .execute(&pool)
     .await
@@ -245,4 +258,163 @@ async fn lost_write_acknowledgements_are_unclassified_and_do_not_enable_replay()
         repo.admit_managed_file_effect_authoritative(&next).await,
         DurableFactEstablished(false)
     );
+}
+
+#[tokio::test]
+async fn edit_and_create_exclude_each_other_until_definite_settlement() {
+    let (repo, _pool, authority) = fixture().await;
+    let mut effect = admission(&authority);
+    effect.token = "edit";
+    effect.tool_use_id = "edit-call";
+    let edit = super::ManagedEditAdmission {
+        effect,
+        custody_workspace: "/workspace",
+        custody_workspace_identity: "workspace-identity",
+        expected_sha256: "expected",
+        expected_length: 3,
+    };
+    assert!(repo.admit_managed_edit(&edit).await.unwrap());
+    assert!(!repo
+        .admit_managed_file_effect(&admission(&authority))
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.settle_managed_edit_authoritative(
+            "edit",
+            super::ManagedEditOutcome::Uncertain("unknown")
+        )
+        .await,
+        crate::workflow::LocalAuthorityResult::DurableFactEstablished(())
+    );
+    assert!(!repo
+        .admit_managed_file_effect(&admission(&authority))
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn uncertain_edit_custody_fences_and_remains_discoverable_after_reopen() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let url = format!("sqlite://{}", file.path().display());
+    let (repo, pool, authority) = fixture_with_pool(SqlitePool::connect(&url).await.unwrap()).await;
+    let mut effect = admission(&authority);
+    effect.token = "edit";
+    effect.tool_use_id = "edit-call";
+    let edit = super::ManagedEditAdmission {
+        effect,
+        custody_workspace: "/workspace",
+        custody_workspace_identity: "workspace-identity",
+        expected_sha256: "expected",
+        expected_length: 3,
+    };
+    assert!(repo.admit_managed_edit(&edit).await.unwrap());
+    assert_eq!(
+        repo.settle_managed_edit_authoritative(
+            "edit",
+            super::ManagedEditOutcome::Uncertain("staging may remain")
+        )
+        .await,
+        crate::workflow::LocalAuthorityResult::DurableFactEstablished(())
+    );
+    drop(repo);
+    pool.close().await;
+    let reopened = SqlitePool::connect(&url).await.unwrap();
+    let repo = WorkflowRepository::new(reopened);
+    assert_eq!(
+        repo.managed_edit_blocker("identity").await.unwrap(),
+        Some((
+            "edit".to_owned(),
+            "/workspace".to_owned(),
+            "workspace-identity".to_owned(),
+            "uncertain".to_owned(),
+        ))
+    );
+    assert!(!repo
+        .admit_managed_file_effect(&admission(&authority))
+        .await
+        .unwrap());
+    let mut next = admission(&authority);
+    next.token = "next-edit";
+    next.tool_use_id = "next-call";
+    assert!(!repo
+        .admit_managed_edit(&super::ManagedEditAdmission {
+            effect: next,
+            custody_workspace: "/workspace",
+            custody_workspace_identity: "workspace-identity",
+            expected_sha256: "expected",
+            expected_length: 3,
+        })
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn definitive_edit_refusal_allows_new_effect_and_checks_workspace() {
+    let (repo, _pool, authority) = fixture().await;
+    let mut effect = admission(&authority);
+    effect.token = "edit";
+    effect.tool_use_id = "edit-call";
+    let mut edit = super::ManagedEditAdmission {
+        effect,
+        custody_workspace: "/workspace",
+        custody_workspace_identity: "wrong",
+        expected_sha256: "expected",
+        expected_length: 3,
+    };
+    assert!(!repo.admit_managed_edit(&edit).await.unwrap());
+    edit.custody_workspace_identity = "workspace-identity";
+    assert!(repo.admit_managed_edit(&edit).await.unwrap());
+    assert_eq!(
+        repo.settle_managed_edit_authoritative("edit", super::ManagedEditOutcome::Refused("stale"))
+            .await,
+        crate::workflow::LocalAuthorityResult::DurableFactEstablished(())
+    );
+    assert!(repo
+        .admit_managed_file_effect(&admission(&authority))
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn settled_effect_cannot_replay_as_other_tool_kind() {
+    let (repo, _, authority) = fixture().await;
+    assert!(repo
+        .admit_managed_file_effect(&admission(&authority))
+        .await
+        .unwrap());
+    assert!(repo
+        .settle_managed_file_effect("effect", ManagedFileEffectOutcome::Refused("cancelled"))
+        .await
+        .unwrap());
+    let mut effect = admission(&authority);
+    effect.token = "edit";
+    let edit = ManagedEditAdmission {
+        effect,
+        custody_workspace: "/workspace",
+        custody_workspace_identity: "workspace-identity",
+        expected_sha256: "expected",
+        expected_length: 3,
+    };
+    assert!(!repo.admit_managed_edit(&edit).await.unwrap());
+
+    let (repo, _, authority) = fixture().await;
+    let mut effect = admission(&authority);
+    effect.token = "edit";
+    let edit = ManagedEditAdmission {
+        effect,
+        custody_workspace: "/workspace",
+        custody_workspace_identity: "workspace-identity",
+        expected_sha256: "expected",
+        expected_length: 3,
+    };
+    assert!(repo.admit_managed_edit(&edit).await.unwrap());
+    assert_eq!(
+        repo.settle_managed_edit_authoritative("edit", ManagedEditOutcome::Refused("stale"))
+            .await,
+        crate::workflow::LocalAuthorityResult::DurableFactEstablished(())
+    );
+    assert!(!repo
+        .admit_managed_file_effect(&admission(&authority))
+        .await
+        .unwrap());
 }

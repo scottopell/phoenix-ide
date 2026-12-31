@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, existsSync, readdirSync, renameSync, mkdirSync, rmdirSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
 
@@ -116,13 +116,46 @@ try {
     throw error;
   }
   assert.equal(readFileSync(join(managedSecond, 'created'), 'utf8'), 'new managed content');
-  for (const [root, original] of [[first, 'first sentinel'], [second, 'second sentinel'], [managedFirst, 'first sentinel'], [managedSecond, 'second sentinel']]) {
+  for (const [root, original] of [[first, 'first sentinel'], [second, 'second sentinel'], [managedFirst, 'first sentinel'], [managedSecond, 'edited managed content']]) {
     assert.equal(readFileSync(join(root, 'original'), 'utf8'), original);
-    assert.equal(status(root), root === managedSecond ? '?? created\n' : '');
+    assert.equal(status(root), root === managedSecond ? ' M original\n?? created\n' : '');
     if (root !== managedSecond) assert.equal(existsSync(join(root, 'created')), false);
   }
   assert.equal(readFileSync(join(shared, 'sentinel'), 'utf8'), 'shared sentinel');
   assert.deepEqual(readdirSync(shared), ['sentinel']);
+  const recovery = page.getByRole('link', { name: 'Managed edit recovery records and guidance' });
+  await recovery.waitFor({ timeout: 120000 });
+  await page.reload();
+  await recovery.waitFor({ timeout: 120000 });
+  const recoveryUrl = await recovery.getAttribute('href');
+  assert.ok(recoveryUrl);
+  const [popup] = await Promise.all([page.waitForEvent('popup'), recovery.click()]);
+  await popup.waitForLoadState('domcontentloaded');
+  const recoveryPage = JSON.parse(await popup.locator('body').innerText());
+  await popup.close();
+  assert.ok(recoveryPage.guidance.includes('unverified server-side candidates'));
+  assert.ok(recoveryPage.records.some(record => record.outcome === 'exchanged' && record.workspace_device_inode && record.candidate_path_on_server.includes('.phoenix-edit-')));
+  const workspace = dirname(managedSecond);
+  const movedWorkspace = `${workspace}-recovery-test-moved`;
+  assert.equal(existsSync(movedWorkspace), false);
+  renameSync(workspace, movedWorkspace);
+  try {
+    mkdirSync(workspace, { mode: 0o700 });
+    await page.reload();
+    const movedLink = page.getByRole('link', { name: 'Managed edit recovery records and guidance' });
+    await movedLink.waitFor({ timeout: 120000 });
+    const movedResponse = await context.request.get(await movedLink.getAttribute('href'), { headers: { origin: baseURL } });
+    assert.equal(movedResponse.status(), 200);
+    const movedPage = await movedResponse.json();
+    assert.deepEqual(movedPage.records, recoveryPage.records);
+    assert.ok(movedPage.guidance.includes('If moved or mismatched'));
+  } finally {
+    rmdirSync(workspace);
+    renameSync(movedWorkspace, workspace);
+  }
+  const anonymousContext = await browser.newContext({ baseURL });
+  assert.equal((await anonymousContext.request.get(recoveryUrl)).status(), 401);
+  await anonymousContext.close();
   console.log(JSON.stringify({ phase: 'managed-cold-followup', requestId: body.request_id }));
   await context.close();
 } finally {
