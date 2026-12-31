@@ -14,8 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let serverManager = ServerManager()
     private let persistence = SettingsPersistence()
     private var cancellables = Set<AnyCancellable>()
-    private var pendingConversationID: UUID?
-    private var pendingConversationOrigin: PhoenixOrigin?
+    private var pendingConversation: QueuedConversationNavigation?
     private var pendingConversationValidationTask: Task<Void, Never>?
     private var isPrimaryWebViewAuthenticated = false
     private var hotkeyError: HotkeyError?
@@ -167,40 +166,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let window else { return }
         let currentOperation = serverManager.currentOperationToken
         let staleBrowserOperation = browserOperation != nil && browserOperation != currentOperation
-        if pendingConversationID != nil, let selectedOrigin = serverManager.webOrigin {
-            if pendingConversationOrigin == nil {
-                pendingConversationOrigin = QueuedDeepLinkAuthorityDecision.bindIfUnbound(
-                    pendingOrigin: pendingConversationOrigin,
-                    selectedOrigin: selectedOrigin
-                )
-            } else if pendingConversationOrigin != selectedOrigin {
-                pendingConversationValidationTask?.cancel()
-                pendingConversationID = nil
-                pendingConversationOrigin = nil
-            }
+        if pendingConversation?.reconcile(
+            liveOrigin: serverManager.webOrigin,
+            configuredOrigin: try? ConfigurationStore.configuredOrigin()
+        ) == false {
+            pendingConversationValidationTask?.cancel()
+            pendingConversation = nil
         }
         if state.canDisplayWebView, let origin = serverManager.webOrigin, let mode = serverManager.mode {
-            if !QueuedDeepLinkAuthorityDecision.shouldRetain(
-                pendingOrigin: pendingConversationOrigin,
-                nextOrigin: origin
-            ) {
-                pendingConversationValidationTask?.cancel()
-                pendingConversationID = nil
-                pendingConversationOrigin = nil
-            }
             let operation = currentOperation
             if staleBrowserOperation, let browserOperation {
                 browserEnvironment.closeOperationOwnedSurfaces(for: browserOperation)
                 self.browserOperation = nil
                 webView = nil
                 pendingConversationValidationTask?.cancel()
-                if !QueuedDeepLinkAuthorityDecision.shouldRetain(
-                    pendingOrigin: pendingConversationOrigin,
-                    nextOrigin: origin
-                ) {
-                    pendingConversationID = nil
-                    pendingConversationOrigin = nil
-                }
                 isPrimaryWebViewAuthenticated = false
             }
             if webView != nil { return }
@@ -253,13 +232,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingConversationValidationTask?.cancel()
             browserEnvironment.closeOperationOwnedSurfaces(for: browserOperation)
             self.browserOperation = nil
-            if !QueuedDeepLinkAuthorityDecision.shouldRetain(
-                pendingOrigin: pendingConversationOrigin,
-                nextOrigin: serverManager.webOrigin
-            ) {
-                pendingConversationID = nil
-                pendingConversationOrigin = nil
-            }
         }
         if let current = webView {
             current.navigationDelegate = nil
@@ -297,9 +269,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .status:
             showServerStatusWindow()
             NSApp.activate(ignoringOtherApps: true)
-        case .conversation(let id):
+        case .conversation(let target):
+            guard let queued = QueuedConversationNavigation(
+                target: target,
+                liveOrigin: serverManager.webOrigin,
+                configuredOrigin: try? ConfigurationStore.configuredOrigin()
+            ) else { return }
+            pendingConversationValidationTask?.cancel()
+            pendingConversation = queued
             showWindow()
-            validateAndQueueConversationNavigation(id)
+            validateQueuedConversationNavigationIfPossible()
         case .open:
             showWindow()
         }
@@ -341,71 +320,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return deployment
     }
 
-    private func openPendingConversation() {
-        guard isPrimaryWebViewAuthenticated,
-              let webView,
-              let id = pendingConversationID,
-              let origin = serverManager.webOrigin else { return }
-        pendingConversationID = nil
-        var target = URLComponents(url: origin.url(path: "/c/\(id.uuidString.lowercased())"), resolvingAgainstBaseURL: false)!
-        target.queryItems = [URLQueryItem(name: "source_transcript", value: id.uuidString.lowercased())]
-        webView.load(URLRequest(url: target.url!))
-    }
-
-    private func validateAndQueueConversationNavigation(_ id: UUID) {
-        pendingConversationID = id
-        pendingConversationOrigin = serverManager.webOrigin
-        validateQueuedConversationNavigationIfPossible()
-    }
-
     private func validateQueuedConversationNavigationIfPossible() {
-        guard DeepLinkNavigationDecision.shouldValidateQueuedConversation(
-            pendingConversationID: pendingConversationID,
-            hasAuthenticatedPrimaryWebView: isPrimaryWebViewAuthenticated,
-            hasPrimaryWebView: webView != nil,
-            hasConfiguredOrigin: serverManager.webOrigin != nil
-        ), let queued = pendingConversationID else { return }
         let operation = serverManager.currentOperationToken
-        guard let validationWebView = webView, let validationOrigin = serverManager.webOrigin,
+        guard isPrimaryWebViewAuthenticated, isCurrentBrowserOperation(operation),
+              let queued = pendingConversation, let validationWebView = webView,
+              let validationOrigin = queued.validationOrigin(
+                  liveOrigin: serverManager.webOrigin,
+                  configuredOrigin: try? ConfigurationStore.configuredOrigin(),
+                  authenticatedPage: validationWebView.url
+              ),
               let coordinator = validationWebView.navigationDelegate as? WebViewWrapper.Coordinator,
               let document = coordinator.document else { return }
         pendingConversationValidationTask?.cancel()
         pendingConversationValidationTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            @MainActor func isCurrent() -> Bool {
+                !Task.isCancelled
+                    && self.isCurrentBrowserOperation(operation)
+                    && self.serverManager.state.canDisplayWebView
+                    && queued.isCurrent(self.pendingConversation)
+                    && self.isPrimaryWebViewAuthenticated
+                    && self.webView === validationWebView
+                    && coordinator.document === document
+                    && queued.validationOrigin(
+                        liveOrigin: self.serverManager.webOrigin,
+                        configuredOrigin: try? ConfigurationStore.configuredOrigin(),
+                        authenticatedPage: validationWebView.url
+                    ) == validationOrigin
+            }
+            guard isCurrent() else { return }
             do {
-                let conversationID = try await self.validatedConversationIDForNavigation(
-                    queued,
-                    webView: validationWebView,
-                    origin: validationOrigin
-                )
-                guard !Task.isCancelled,
-                      coordinator.document === document,
-                      self.isCurrentBrowserOperation(operation),
-                      self.browserOperation == operation,
-                      self.serverManager.webOrigin == validationOrigin else { return }
-                guard DeepLinkNavigationDecision.validationResultIsCurrent(
-                    validatedID: queued,
-                    pendingConversationID: self.pendingConversationID
-                ) else { return }
-                self.pendingConversationID = conversationID
-                self.openPendingConversation()
+                try await self.validateConversationForNavigation(queued.target, webView: validationWebView, origin: validationOrigin)
+                guard isCurrent() else { return }
+                self.pendingConversation = nil
+                validationWebView.load(URLRequest(url: queued.target.navigationURL(at: validationOrigin)))
             } catch {
-                guard !Task.isCancelled,
-                      coordinator.document === document,
-                      self.isCurrentBrowserOperation(operation),
-                      self.browserOperation == operation,
-                      self.serverManager.webOrigin == validationOrigin else { return }
-                guard DeepLinkNavigationDecision.validationResultIsCurrent(
-                    validatedID: queued,
-                    pendingConversationID: self.pendingConversationID
-                ) else { return }
+                guard isCurrent() else { return }
                 let decision = DeepLinkValidationOutcome.evaluate(error as? DeepLinkValidationError ?? .decoding(error.localizedDescription))
-                if !DeepLinkNavigationDecision.validationResultIsCurrent(
-                    validatedID: queued,
-                    pendingConversationID: self.pendingConversationID
-                ) {
-                    return
-                }
                 if decision.shouldClearAuthenticationGate {
                     coordinator.retireDocument()
                     self.isPrimaryWebViewAuthenticated = false
@@ -415,10 +366,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     validationWebView.load(URLRequest(url: validationOrigin.url(path: "/")))
                 }
                 if !decision.shouldRetainPendingConversation {
-                    self.pendingConversationID = nil
+                    self.pendingConversation = nil
                 }
                 let message = error.localizedDescription
-                NSLog("Phoenix deep link rejected for %@: %@", queued.uuidString.lowercased(), message)
+                NSLog("Phoenix deep link rejected for %@: %@", queued.target.id.uuidString.lowercased(), message)
                 if !decision.shouldRetainPendingConversation {
                     self.presentDeepLinkError(message)
                 }
@@ -434,49 +385,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.runModal()
     }
 
-    private func validatedConversationIDForNavigation(
-        _ id: UUID,
+    private func validateConversationForNavigation(
+        _ target: ConversationDeepLink,
         webView: WKWebView,
         origin: PhoenixOrigin
-    ) async throws -> UUID {
-        let script = Self.conversationRouteValidationScript(uuid: id.uuidString.lowercased())
-        let result = try await webView.evaluateJavaScript(script)
-        guard let payload = result as? [String: Any],
-              let status = payload["status"] as? Int else {
-            throw DeepLinkValidationError.decoding("missing status payload")
-        }
-        if status == 401 {
-            throw DeepLinkValidationError.authenticationRequired
-        }
-        if status == 404 {
-            throw DeepLinkValidationError.conversationMissing(id)
-        }
-        guard status == 200 else {
-            throw DeepLinkValidationError.invalidHTTPStatus(status)
-        }
-        guard let body = payload["body"],
-              let validated = DeepLinkConversationValidation.extractConversationID(fromRouteBody: body),
-              validated.uuidString.lowercased() == id.uuidString.lowercased() else {
-            throw DeepLinkValidationError.decoding("conversation response did not contain the requested UUID")
-        }
-        guard let finalURLString = payload["finalURL"] as? String,
-              let finalURL = URL(string: finalURLString),
-              origin.exactlyMatches(finalURL) else {
-            throw DeepLinkValidationError.decoding("validation escaped the configured origin")
-        }
-        return validated
-    }
-
-    private static func conversationRouteValidationScript(uuid: String) -> String {
-        let path = "/api/conversations/\(uuid)/route"
-        return """
-        (async () => {
-          const response = await window.fetch(\"\(path)\", { credentials: 'same-origin' });
-          let body = null;
-          try { body = await response.json(); } catch (_) {}
-          return { status: response.status, body, finalURL: response.url };
-        })();
-        """
+    ) async throws {
+        let routeURL = target.validationURL(at: origin)
+        let result = try await webView.callAsyncJavaScript("""
+            const response = await window.fetch(routeURL, {
+                mode: 'same-origin', credentials: 'same-origin', redirect: 'error'
+            });
+            let body = null;
+            try { body = await response.json(); } catch (_) {}
+            return { status: response.status, body, finalURL: response.url };
+            """, arguments: ["routeURL": routeURL.absoluteString], in: nil, contentWorld: .defaultClient)
+        try target.validateResponse(result, at: origin)
     }
 }
 

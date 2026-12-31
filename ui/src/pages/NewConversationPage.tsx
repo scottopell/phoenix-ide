@@ -180,7 +180,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Inline reference autocomplete (./path, /skill). The composer renders
+  // Inline reference autocomplete (@conversation, ./path, /skill). The composer renders
   // both a desktop and a mobile textarea (one hidden by CSS);
   // `inlineRefTextarea` tracks whichever is focused so trigger detection reads
   // the right caret.
@@ -398,7 +398,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (ir.onKeyDown(e)) return;
+    if (e.nativeEvent.isComposing || ir.onKeyDown(e)) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -511,7 +511,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
   );
   const visibleRecoveryRows = recoveryRows.filter((row) => row.request_id !== exactObservation?.request_id);
 
-  const inputPlaceholder = 'What would you like to work on?';
+  const inputPlaceholder = 'What would you like to work on? (@ to link a conversation)';
 
   return (
     <div

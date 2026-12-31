@@ -50,7 +50,39 @@ try {
   await page.goto(fixture.href);
   await page.getByRole('heading', { name: 'Renamed conversation' }).waitFor();
   assert.ok(!new URL(page.url()).hash.includes('source_transcript'));
+  const composer = page.locator('textarea:visible');
+  await composer.fill('See @Renamed');
+  await page.getByRole('option', { name: /Renamed conversation/ }).waitFor();
+  await composer.press('Enter');
+  assert.equal(await composer.inputValue(), `See [Renamed conversation](@conv:${id}) `);
+  await composer.fill(`@${id}`);
+  await page.getByRole('option', { name: /Renamed conversation/ }).waitFor();
+  await composer.press('Escape');
+  assert.equal(await composer.inputValue(), `@${id}`, 'Escape keeps the literal draft');
+  console.log('Composer picks a stable conversation reference by title; UUID matching and Escape work.');
   console.log('Sidebar and keyboard header copy the same unpinned UUID URL; it reopens the renamed, multi-transcript conversation.');
+
+  const ember = new URL(buildLadleStoryUrl(base, 'conversation-copy--ember-references', { fixtureBrowserHistory: '1' }));
+  await page.goto(ember.href);
+  const emberComposer = page.locator('textarea:visible');
+  const otherId = 'fedcba98-7654-4321-8321-fedcba987654';
+  await emberComposer.fill('Please give @Release readiness');
+  await page.getByRole('option', { name: new RegExp(id) }).waitFor();
+  await page.getByRole('option', { name: new RegExp(otherId) }).waitFor();
+  await page.getByRole('option', { name: new RegExp(id) }).click();
+  await emberComposer.press('End');
+  await emberComposer.pressSequentially('the latest guidance from @conv:Release readiness /rollout');
+  await page.getByRole('option', { name: new RegExp(otherId) }).waitFor();
+  await emberComposer.press('Enter');
+  await emberComposer.pressSequentially('without duplicating work.');
+  const request = `Please give [Release readiness](@conv:${id}) the latest guidance from [Release readiness \\/rollout](@conv:${otherId}) without duplicating work.`;
+  assert.equal(await emberComposer.inputValue(), request);
+  const html = page.locator('html');
+  assert.equal(await html.getAttribute('data-product-conversation-fixture-send-count'), null, 'selection did not send');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await page.waitForFunction(() => document.documentElement.dataset.productConversationFixtureSendCount === '1');
+  assert.equal(await html.getAttribute('data-product-conversation-fixture-last-sent-text'), request);
+  console.log('Ember: two similarly named conversations in one draft, no send on selection, exactly one request with both stable references.');
 
   const assertMenuCopies = async (layout) => {
     const header = page.getByTestId('product-conversation-page').locator('header.product-conversation-page__header');
@@ -71,6 +103,7 @@ try {
     await panel.getByText('Copied.', { exact: true }).waitFor();
     assert.equal(await readClipboard(), title);
     console.log(`${layout}: copy menu fits and copies.`);
+    return panel;
   };
 
   fixture.searchParams.delete('renamed');
@@ -79,7 +112,12 @@ try {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(fixture.href);
     await page.getByRole('heading', { name: 'A', exact: true }).waitFor();
-    await assertMenuCopies(`Short title at ${width}px`);
+    const panel = await assertMenuCopies(`Short title at ${width}px`);
+    if (width === 390) {
+      const macLink = 'phoenix://conversation/' + id + '?origin=' + encodeURIComponent(fixture.origin);
+      await panel.getByRole('button', { name: 'Copy Mac deep link', exact: true }).click();
+      await page.waitForFunction(async expected => (await navigator.clipboard.readText()) === expected, macLink);
+    }
   }
 
   await page.setViewportSize({ width: 1280, height: 900 });
