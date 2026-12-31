@@ -44,6 +44,7 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
   const [projects, setProjects] = useState<ManagedProject[] | null>(null);
   const [selected, setSelected] = useState('');
   const [selectionStale, setSelectionStale] = useState(false);
+  const [conflictedIds, setConflictedIds] = useState<Set<string>>(() => new Set());
   const [name, setName] = useState('');
   const [checkoutOne, setCheckoutOne] = useState('');
   const [checkoutTwo, setCheckoutTwo] = useState('');
@@ -115,7 +116,7 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expected, replacement }),
       });
       if (response.status === 409) {
-        if (mounted.current) { setCurrentReview(null); setSelectionStale(true); setConfirmArchive(null); onInvalidate(); }
+        if (mounted.current) { setConflictedIds(previous => new Set(previous).add(id)); setCurrentReview(null); setSelectionStale(true); setConfirmArchive(null); onInvalidate(); }
         throw new Error('Project changed or was archived. Your draft was not saved; review the current Project before trying again.');
       }
       if (!response.ok) throw new Error('Project could not be saved. Check the name and roots.');
@@ -141,6 +142,7 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
       if (!mounted.current) return;
       const current = list.find(project => project.id === editing.id);
       setProjects(list);
+      setConflictedIds(new Set());
       setCurrentReview(current ?? 'unavailable');
       if (!current || current.name !== editing.name || current.checkout_one !== editing.checkout_one || current.checkout_two !== editing.checkout_two || current.shared_folder !== editing.shared_folder) {
         setSelectionStale(true);
@@ -161,7 +163,7 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
       const expected = { name: project.name, checkout_one: project.checkout_one, checkout_two: project.checkout_two, shared_folder: project.shared_folder };
       const response = await fetch(`/api/managed-projects/${encodeURIComponent(selected)}/archive`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(expected) });
       if (response.status === 409) {
-        if (mounted.current) { setSelectionStale(true); setConfirmArchive(null); onInvalidate(); }
+        if (mounted.current) { setConflictedIds(previous => new Set(previous).add(selected)); setSelectionStale(true); setConfirmArchive(null); onInvalidate(); }
         throw new Error('Project changed or was archived. Review the current Project before archiving.');
       }
       if (!response.ok) throw new Error('Project could not be archived; refresh the Project list.');
@@ -182,13 +184,13 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
           <label>Project <select value={selectionStale ? '' : selected} disabled={busy} onChange={(event) => {
             if (operationPending.current) return;
             const id = event.target.value;
-            if (!id && selectionStale) return;
+            if ((!id && selectionStale) || conflictedIds.has(id)) return;
             setSelected(id); setSelectionStale(false); setEditing(null); setConfirmArchive(null); setCurrentReview(null);
             const project = projects.find((entry) => entry.id === id);
             onSelect(project ?? null);
           }}>
             <option value="">Select a Project</option>
-            {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+            {projects.map((project) => <option key={project.id} value={project.id} disabled={conflictedIds.has(project.id)}>{project.name}</option>)}
           </select></label>
           {selectionStale && <div><p role="status">Project changed or is unavailable. Select a current Project or choose ordinary creation before sending.</p>
             <button type="button" disabled={busy} onClick={() => {

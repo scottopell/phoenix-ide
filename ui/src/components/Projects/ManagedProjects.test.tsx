@@ -101,6 +101,41 @@ describe('managed Project lifecycle', () => {
     }
   });
 
+  it.each(['edit', 'archive'])('does not reselect a conflicted %s snapshot until the list is refreshed', async (operation) => {
+    const a = { id: 'a', name: 'A', checkout_one: '/a', checkout_two: null, shared_folder: null };
+    const updated = { ...a, checkout_one: '/new' };
+    const b = { ...a, id: 'b', name: 'B', checkout_one: '/b' };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [a, b] })
+      .mockResolvedValueOnce({ ok: false, status: 409 })
+      .mockResolvedValueOnce({ ok: true, json: async () => [updated, b] }));
+    const onSelect = vi.fn();
+    render(<ManagedProjects onSelect={onSelect} onInvalidate={() => {}} />);
+    const selector = await screen.findByRole('combobox');
+    fireEvent.change(selector, { target: { value: 'a' } });
+    if (operation === 'edit') {
+      fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+      fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: 'Draft' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: 'Archive Project' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm archive' }));
+    }
+    await screen.findByRole('alert');
+    if (operation === 'edit') expect(screen.getByDisplayValue('Draft')).toBeInTheDocument();
+    expect(within(selector).getByRole('option', { name: 'A' })).toBeDisabled();
+    fireEvent.change(selector, { target: { value: 'a' } });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    fireEvent.change(selector, { target: { value: 'b' } });
+    expect(onSelect).toHaveBeenLastCalledWith(b);
+    fireEvent.change(selector, { target: { value: 'a' } });
+    expect(onSelect).toHaveBeenLastCalledWith(b);
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Review current Project' }));
+    await screen.findByText(/Current: B/);
+    fireEvent.change(selector, { target: { value: 'a' } });
+    expect(onSelect).toHaveBeenLastCalledWith(updated);
+  });
+
   it('locks edit inputs during PUT and announces successful updates even after unmount', async () => {
     const project = { id: 'p', name: 'P', checkout_one: '/p', checkout_two: null, shared_folder: null };
     let resolveSave!: (value: unknown) => void;

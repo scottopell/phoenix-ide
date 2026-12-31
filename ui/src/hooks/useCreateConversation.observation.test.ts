@@ -660,6 +660,7 @@ describe('exact-request creation observation', () => {
     const hook = mountCreation();
     await prepareCreation(hook);
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => hook.result.current.invalidateManagedProject());
     act(() => hook.result.current.startOverFromCreation('request-1', {
       cwd: '/repo', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
     }));

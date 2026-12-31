@@ -702,6 +702,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setRequestId(generateUUID());
         replayIntentRef.current = null;
         setManagedProject(null);
+        setManagedSelectionStale(false);
         setRecoverySelectionRequired(destination === 'managed');
         setRecoverySelectionVersion((version) => version + 1);
         setCwd(creation.cwd);

@@ -11647,7 +11647,9 @@ async fn managed_project_real_browser_first_response() {
         "project": project_id,
         "roots": captured,
         "managed_root": managed_root,
-        "parent_entry_count": initial_parent_entries.len() + 1,
+        "parent_entry_count": initial_parent_entries.len() + 2,
+        "reordered_request": new_request,
+        "reordered_workspace": new_workspace,
         "checkout": std::path::Path::new(&managed_root).join(&second_exposure),
         "first_checkout": std::path::Path::new(&managed_root).join(&first_exposure),
         "retained": std::path::Path::new(&edit_outcomes[1].2).join(format!(".phoenix-edit-{}", edit_outcomes[1].1)),
@@ -12110,6 +12112,13 @@ async fn managed_edit_journey_restart_recovery() {
         usize::try_from(marker["parent_entry_count"].as_u64().unwrap()).unwrap()
     );
     assert!(std::path::Path::new(&managed_root).is_dir());
+    let reordered = db
+        .verify_published_managed_project_workspace(marker["reordered_request"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reordered, marker["reordered_workspace"].as_str().unwrap());
+    assert_ne!(reordered, managed_root);
+    assert!(std::path::Path::new(&reordered).is_dir());
     eprintln!("managed journey: fresh-process acceptance, captured roots and workspace verified");
     let provider = std::sync::Arc::new(ManagedJourneyLlm {
         expected_read: "second sentinel",
