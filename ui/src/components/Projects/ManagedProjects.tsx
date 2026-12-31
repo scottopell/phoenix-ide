@@ -158,7 +158,7 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
     try {
       const project = confirmArchive;
       if (!project || project.id !== selected || selectionStale) throw new Error('Select a current Project before archiving.');
-      const { id: _id, ...expected } = project;
+      const expected = { name: project.name, checkout_one: project.checkout_one, checkout_two: project.checkout_two, shared_folder: project.shared_folder };
       const response = await fetch(`/api/managed-projects/${encodeURIComponent(selected)}/archive`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(expected) });
       if (response.status === 409) {
         if (mounted.current) { setSelectionStale(true); setConfirmArchive(null); onInvalidate(); }
@@ -190,7 +190,11 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
             <option value="">Select a Project</option>
             {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select></label>
-          {selectionStale && <p role="status">Project changed or is unavailable. Select a current Project before sending.</p>}
+          {selectionStale && <div><p role="status">Project changed or is unavailable. Select a current Project or choose ordinary creation before sending.</p>
+            <button type="button" disabled={busy} onClick={() => {
+              setSelected(''); setSelectionStale(false); setEditing(null); setConfirmArchive(null); setCurrentReview(null); setError('');
+              onSelect(null);
+            }}>Use ordinary creation</button></div>}
           {selected && <>
             <p>Enter an objective below and send it to create a managed Project conversation.</p>
             {!editing && <button type="button" disabled={busy} onClick={() => setEditing(projects.find(item => item.id === selected) ?? null)}>Edit Project</button>}

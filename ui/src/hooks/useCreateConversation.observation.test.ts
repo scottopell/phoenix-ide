@@ -692,6 +692,11 @@ describe('exact-request creation observation', () => {
     await prepareCreation(reloaded);
     expect(reloaded.result.current.recoverySelectionRequired).toBe(true);
     expect(reloaded.result.current.canSend).toBe(false);
+    act(() => reloaded.result.current.selectManagedProject(null));
+    expect(reloaded.result.current.recoverySelectionRequired).toBe(true);
+    await act(async () => { await reloaded.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    expect(readManagedRecoveryDraft()?.requestId).toBe('request-1');
     // An unrelated tab's publication cannot clear the recovered draft association.
     clearNewConversationDraft();
     expect(readManagedRecoveryDraft()?.requestId).toBe('request-1');

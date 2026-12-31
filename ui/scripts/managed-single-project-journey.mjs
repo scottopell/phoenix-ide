@@ -150,6 +150,11 @@ try {
   await editForm.getByRole('button', { name: 'Save changes' }).click();
   assert.equal((await successfulEdit).status(), 200);
   await page.locator('textarea.new-conv-textarea:visible').fill('Analyze the changed Project journey.');
+  assert.equal(await page.locator('button.new-conv-send:visible').isDisabled(), true);
+  await panel.getByRole('combobox').selectOption(project.id);
+  await panel.getByRole('button', { name: 'Edit Project' }).click();
+  assert.equal(await editForm.getByLabel('Git checkout 1', { exact: true }).inputValue(), alternate);
+  await panel.getByRole('button', { name: 'Cancel edit' }).click();
   const updatedLaunch = nextMember();
   await page.locator('button.new-conv-send:visible').click();
   const newMember = await updatedLaunch;
@@ -177,6 +182,11 @@ try {
   await panel.getByRole('button', { name: 'Confirm archive' }).click();
   assert.equal((await archived).status(), 204);
   assert.equal(await panel.getByRole('combobox').locator(`option[value="${project.id}"]`).count(), 0);
+  await page.locator('textarea.new-conv-textarea:visible').fill('Ordinary draft remains available.');
+  assert.equal(await page.locator('button.new-conv-send:visible').isDisabled(), true);
+  await panel.getByRole('button', { name: 'Use ordinary creation' }).click();
+  await page.waitForFunction(() => !!document.querySelector('button.new-conv-send:not([disabled])'));
+  assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), 'Ordinary draft remains available.');
   const staleAfterArchive = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: newerRecipe, replacement: originalRecipe }, headers: { origin: baseURL } });
   assert.equal(staleAfterArchive.status(), 409);
   const replay = await context.request.post(memberPath, { data: original, headers: { origin: baseURL } });

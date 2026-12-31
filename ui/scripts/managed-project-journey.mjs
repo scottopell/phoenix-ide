@@ -230,13 +230,24 @@ try {
   assert.equal((await updated).status(), 200);
   await page.locator('textarea.new-conv-textarea:visible').fill('Analyze the reordered Project journey.');
   const nextLaunch = memberResponse();
+  const published = page.waitForResponse(async r => {
+    if (r.request().method() !== 'GET' || !new URL(r.url()).pathname.startsWith('/api/product-conversations/creation/') || !r.ok()) return false;
+    const result = await r.json();
+    return result.kind === 'published' && result.request_id === nextRequestId;
+  }, { timeout: 120000 });
+  let nextRequestId;
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === memberPath && request.method() === 'POST') nextRequestId = request.postDataJSON().creation.request_id;
+  });
   await page.locator('button.new-conv-send:visible').click();
   const launched = await nextLaunch;
   assert.equal(launched.status(), 202, await launched.text());
   const nextPayload = launched.request().postDataJSON();
   const nextBody = await launched.json();
   assert.deepEqual(nextPayload.expected_roots, [['git_checkout', second], ['git_checkout', first], ['directory', shared]]);
-  await page.waitForURL(`**/conversations/${nextBody.product_conversation_id}`, { timeout: 120000 });
+  const publishedBody = await (await published).json();
+  assert.equal(publishedBody.product_conversation_id, nextBody.product_conversation_id);
+  await page.waitForURL(new URL(publishedBody.canonical_route, baseURL).href, { timeout: 120000 });
   await page.locator('#message-input').waitFor({ state: 'visible', timeout: 120000 });
   await page.locator('#messages').getByText('Analyze the reordered Project journey.', { exact: true }).waitFor({ timeout: 120000 });
   await page.locator('#messages').getByText('Reordered member ready.', { exact: true }).waitFor({ timeout: 120000 });

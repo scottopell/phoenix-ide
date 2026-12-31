@@ -94,6 +94,10 @@ describe('managed Project lifecycle', () => {
     if (kind === 'changed') {
       fireEvent.change(screen.getByRole('combobox'), { target: { value: 'p' } });
       expect(onSelect).toHaveBeenLastCalledWith(current);
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: 'Use ordinary creation' }));
+      expect(onSelect).toHaveBeenLastCalledWith(null);
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
     }
   });
 
