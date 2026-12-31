@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, readdirSync, renameSync, mkdirSync, rmdirSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, renameSync, mkdirSync, rmdirSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
@@ -103,7 +103,7 @@ try {
   await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor({ timeout: 120000 });
   await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).waitFor({ timeout: 120000 });
   assert.equal(await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).count(), 1);
-  await page.locator('#message-input').fill('Read and create in checkout two.');
+  await page.locator('#message-input').fill('Read and edit in the named first and second checkouts.');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   try {
     await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor({ timeout: 120000 });
@@ -111,15 +111,16 @@ try {
     console.error('managed journey follow-up diagnostics:', JSON.stringify({
       recentResponses, recentPosts, chatErrors, latestSnapshot, browserErrors: browserErrors.slice(-10),
       inputCount: await page.locator('#message-input').count(),
-      followupVisible: await page.getByText('Read and create in checkout two.', { exact: false }).count(),
+      followupVisible: await page.getByText('Read and edit in the named first and second checkouts.', { exact: false }).count(),
     }));
     throw error;
   }
   assert.equal(readFileSync(join(managedSecond, 'created'), 'utf8'), 'new managed content');
-  for (const [root, original] of [[first, 'first sentinel'], [second, 'second sentinel'], [managedFirst, 'first sentinel'], [managedSecond, 'edited managed content']]) {
+  assert.equal(readFileSync(join(managedFirst, 'created'), 'utf8'), 'first new content');
+  for (const [root, original] of [[first, 'first sentinel'], [second, 'second sentinel'], [managedFirst, 'edited first content'], [managedSecond, 'edited managed content']]) {
     assert.equal(readFileSync(join(root, 'original'), 'utf8'), original);
-    assert.equal(status(root), root === managedSecond ? ' M original\n?? created\n' : '');
-    if (root !== managedSecond) assert.equal(existsSync(join(root, 'created')), false);
+    assert.equal(status(root), root === managedSecond || root === managedFirst ? ' M original\n?? created\n' : '');
+    if (root !== managedSecond && root !== managedFirst) assert.equal(existsSync(join(root, 'created')), false);
   }
   assert.equal(readFileSync(join(shared, 'sentinel'), 'utf8'), 'shared sentinel');
   assert.deepEqual(readdirSync(shared), ['sentinel']);
@@ -135,6 +136,13 @@ try {
   await popup.close();
   assert.ok(recoveryPage.guidance.includes('unverified server-side candidates'));
   assert.ok(recoveryPage.records.some(record => record.outcome === 'exchanged' && record.workspace_device_inode && record.candidate_path_on_server.includes('.phoenix-edit-')));
+  assert.deepEqual(new Set(recoveryPage.records.map(record => record.checkout_path_on_server)), new Set([managedFirst, managedSecond]));
+  for (const checkout of [managedFirst, managedSecond]) {
+    const record = recoveryPage.records.find(item => item.checkout_path_on_server === checkout);
+    const metadata = statSync(checkout, { bigint: true });
+    assert.equal(record.outcome, 'exchanged');
+    assert.equal(record.checkout_device_inode, `${metadata.dev}:${metadata.ino}`);
+  }
   const workspace = dirname(managedSecond);
   const movedWorkspace = `${workspace}-recovery-test-moved`;
   assert.equal(existsSync(movedWorkspace), false);

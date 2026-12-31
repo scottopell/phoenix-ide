@@ -10119,7 +10119,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             })
             .expect("user turn");
         let turn = &request.messages[start..];
-        let followup = turn[0].content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Read and create in checkout two."));
+        let followup = turn[0].content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Read and create in checkout two." || text == "Read and edit in the named first and second checkouts."));
         if !followup {
             assert!(request.tool_availability.declarations().is_empty());
             return phoenix_llm::LlmService::complete(
@@ -10141,6 +10141,28 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 "managed_recovery"
             ]
         );
+        if self.expected_read == "second sentinel" {
+            for name in ["managed_read", "managed_create", "managed_edit"] {
+                let tool = request
+                    .tool_availability
+                    .declarations()
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .unwrap();
+                assert!(
+                    tool.description
+                        .contains("Available checkout names: [\"first\",\"second\"]"),
+                    "{}",
+                    tool.description
+                );
+                assert!(!tool.description.contains("shared"));
+                assert!(tool.input_schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field == "checkout"));
+            }
+        }
         let results: Vec<_> = turn
             .iter()
             .flat_map(|message| &message.content)
@@ -10162,7 +10184,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             0 => (
                 "managed_read",
                 "managed-read",
-                serde_json::json!({"name":"original"}),
+                serde_json::json!({"checkout":"second", "name":"original"}),
             ),
             1 => {
                 assert_eq!(results[0].0, "managed-read");
@@ -10171,7 +10193,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_create",
                     "managed-create",
-                    serde_json::json!({"name":"created", "content":"new managed content"}),
+                    serde_json::json!({"checkout":"second", "name":"created", "content":"new managed content"}),
                 )
             }
             2 => {
@@ -10181,7 +10203,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_create",
                     "managed-no-clobber",
-                    serde_json::json!({"name":"original", "content":"overwrite"}),
+                    serde_json::json!({"checkout":"second", "name":"original", "content":"overwrite"}),
                 )
             }
             3 => {
@@ -10195,7 +10217,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_read",
                     "managed-traversal",
-                    serde_json::json!({"name":"../original"}),
+                    serde_json::json!({"checkout":"second", "name":"../original"}),
                 )
             }
             4 => {
@@ -10204,7 +10226,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_edit",
                     "managed-stale-edit",
-                    serde_json::json!({"name":"original", "expected":"stale", "content":"wrong"}),
+                    serde_json::json!({"checkout":"second", "name":"original", "expected":"stale", "content":"wrong"}),
                 )
             }
             5 => {
@@ -10214,7 +10236,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_edit",
                     "managed-edit-original",
-                    serde_json::json!({"name":"original", "expected":self.expected_read, "content":"edited managed content"}),
+                    serde_json::json!({"checkout":"second", "name":"original", "expected":self.expected_read, "content":"edited managed content"}),
                 )
             }
             6 => {
@@ -10233,6 +10255,91 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 assert!(results[6].2.contains("workspace identity"));
                 assert!(results[6].2.contains("exchanged"));
                 assert!(results[6].2.contains("do not replay or roll back"));
+                if self.expected_read != "second sentinel" {
+                    return Ok(phoenix_llm::LlmResponse::non_streaming(
+                        vec![ContentBlock::Text {
+                            text: "Managed follow-up complete; unsafe operations refused.".into(),
+                        }],
+                        true,
+                        Usage::default(),
+                    ));
+                }
+                (
+                    "managed_read",
+                    "read-first",
+                    serde_json::json!({"checkout":"first", "name":"original"}),
+                )
+            }
+            8 => {
+                assert!(!results[7].1);
+                assert_eq!(results[7].2, "first sentinel");
+                (
+                    "managed_edit",
+                    "edit-first",
+                    serde_json::json!({"checkout":"first", "name":"original", "expected":"first sentinel", "content":"edited first content"}),
+                )
+            }
+            9 => {
+                assert!(!results[8].1, "{}", results[8].2);
+                (
+                    "managed_read",
+                    "read-second-after-first",
+                    serde_json::json!({"checkout":"second", "name":"original"}),
+                )
+            }
+            10 => {
+                assert!(!results[9].1, "{}", results[9].2);
+                assert_eq!(results[9].2, "edited managed content");
+                (
+                    "managed_create",
+                    "create-first",
+                    serde_json::json!({"checkout":"first", "name":"created", "content":"first new content"}),
+                )
+            }
+            11 => {
+                assert!(!results[10].1, "{}", results[10].2);
+                (
+                    "managed_read",
+                    "missing-checkout",
+                    serde_json::json!({"name":"original"}),
+                )
+            }
+            12 => {
+                assert!(results[11].1);
+                (
+                    "managed_edit",
+                    "unknown-checkout",
+                    serde_json::json!({"checkout":"unknown", "name":"original", "expected":"edited first content", "content":"bad"}),
+                )
+            }
+            13 => {
+                assert!(results[12].1);
+                assert!(
+                    results[12].2.contains("unknown checkout name"),
+                    "{}",
+                    results[12].2
+                );
+                (
+                    "managed_create",
+                    "shared-checkout",
+                    serde_json::json!({"checkout":"shared", "name":"refused-unique", "content":"bad"}),
+                )
+            }
+            14 => {
+                assert!(results[13].1);
+                assert!(
+                    results[13]
+                        .2
+                        .contains("shared folder is not a managed checkout"),
+                    "{}",
+                    results[13].2
+                );
+                ("managed_recovery", "both-recovery", serde_json::json!({}))
+            }
+            15 => {
+                assert!(!results[14].1, "{}", results[14].2);
+                assert!(results[14].2.contains("0-managed"));
+                assert!(results[14].2.contains("1-managed"));
                 return Ok(phoenix_llm::LlmResponse::non_streaming(
                     vec![ContentBlock::Text {
                         text: "Managed follow-up complete; unsafe operations refused.".into(),
@@ -11145,7 +11252,8 @@ async fn managed_project_real_browser_first_response() {
         outcomes,
         vec![
             ("created".into(), "created".into()),
-            ("original".into(), "refused".into())
+            ("original".into(), "refused".into()),
+            ("created".into(), "created".into())
         ]
     );
     assert_eq!(
@@ -11167,7 +11275,8 @@ async fn managed_project_real_browser_first_response() {
     );
     let edit_outcomes: Vec<(String, String, String)> = sqlx::query_as("SELECT outcome, effect_token, custody_workspace FROM managed_direct_turn_edits WHERE conversation_id=?1 ORDER BY rowid")
         .bind(runtime_id).fetch_all(db.pool()).await.unwrap();
-    assert_eq!(edit_outcomes.len(), 2);
+    assert_eq!(edit_outcomes.len(), 3);
+    assert_eq!(edit_outcomes[2].0, "exchanged");
     assert_eq!(edit_outcomes[0].0, "refused");
     assert_eq!(edit_outcomes[1].0, "exchanged");
     assert_eq!(
@@ -11181,9 +11290,22 @@ async fn managed_project_real_browser_first_response() {
     assert!(!first.join("created").exists());
     assert!(!second.join("created").exists());
     assert!(!shared.join("created").exists());
+    for root in [&first, &second, &shared] {
+        assert!(!root.join("refused-unique").exists());
+    }
+    for exposure in [&first_exposure, &second_exposure] {
+        assert!(!std::path::Path::new(&managed_root)
+            .join(exposure)
+            .join("refused-unique")
+            .exists());
+    }
     for (checkout, expected) in [
         (first.clone(), ""),
         (second.clone(), ""),
+        (
+            std::path::Path::new(&managed_root).join(&first_exposure),
+            " M original\n?? created\n",
+        ),
         (
             std::path::Path::new(&managed_root).join(&second_exposure),
             " M original\n?? created\n",
@@ -11200,6 +11322,7 @@ async fn managed_project_real_browser_first_response() {
     std::fs::write(root.join("edit-restart.json"), serde_json::to_vec(&serde_json::json!({
         "conversation": runtime_id,
         "checkout": std::path::Path::new(&managed_root).join(&second_exposure),
+        "first_checkout": std::path::Path::new(&managed_root).join(&first_exposure),
         "retained": std::path::Path::new(&edit_outcomes[1].2).join(format!(".phoenix-edit-{}", edit_outcomes[1].1)),
     })).unwrap()).unwrap();
     eprintln!("managed journey: verified, stopping servers");
@@ -11271,10 +11394,37 @@ async fn managed_edit_journey_restart_recovery() {
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let page: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(page["records"].as_array().unwrap().len(), 1);
-    assert_eq!(page["records"][0]["outcome"], "exchanged");
+    assert_eq!(page["records"].as_array().unwrap().len(), 2);
     assert_eq!(
-        page["records"][0]["candidate_path_on_server"],
+        page["records"][0]["checkout_path_on_server"],
+        marker["first_checkout"]
+    );
+    assert_eq!(
+        page["records"][1]["checkout_path_on_server"],
+        marker["checkout"]
+    );
+    for (record, path) in page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([&marker["first_checkout"], &marker["checkout"]])
+    {
+        let metadata = std::fs::metadata(path.as_str().unwrap()).unwrap();
+        assert_eq!(
+            record["checkout_device_inode"],
+            format!("{}:{}", metadata.dev(), metadata.ino())
+        );
+        assert_eq!(record["outcome"], "exchanged");
+    }
+    assert_eq!(page["records"][0]["outcome"], "exchanged");
+    let first_retained = std::path::Path::new(
+        page["records"][0]["candidate_path_on_server"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_eq!(std::fs::read(first_retained).unwrap(), b"first sentinel");
+    assert_eq!(
+        page["records"][1]["candidate_path_on_server"],
         retained.to_str().unwrap()
     );
     assert_eq!(std::fs::read(retained).unwrap(), b"second sentinel");
@@ -11315,6 +11465,10 @@ async fn managed_edit_journey_restart_recovery() {
         std::fs::read(moved.join(retained.file_name().unwrap())).unwrap(),
         b"second sentinel"
     );
+    assert_eq!(
+        std::fs::read(moved.join(first_retained.file_name().unwrap())).unwrap(),
+        b"first sentinel"
+    );
     std::fs::remove_dir(custody_workspace).unwrap();
     std::fs::rename(&moved, custody_workspace).unwrap();
     let outcomes: Vec<String> = sqlx::query_scalar(
@@ -11324,7 +11478,7 @@ async fn managed_edit_journey_restart_recovery() {
     .fetch_all(db.pool())
     .await
     .unwrap();
-    assert_eq!(outcomes, ["refused", "exchanged"]);
+    assert_eq!(outcomes, ["refused", "exchanged", "exchanged"]);
     assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(db
         .workflow_repository()
