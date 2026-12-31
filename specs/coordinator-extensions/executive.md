@@ -244,7 +244,7 @@ The flag does not activate Ember, grant scopes or validate a tool's effects.
 
 ## Follow the user MCP catalog (REQ-CEXT-011)
 
-In the operator-owned `coordinators.toml`, opt one enabled name in and restart:
+Set `mcp_catalog` in the effective [named Coordinator entry](../named-coordinators/executive.md#choose-where-to-define-a-name-req-nco-001), then restart. A user `coordinators.toml` entry does not inherit the setting from the system entry. Named config precedence does not change extension activation or precedence.
 
 ```toml
 version = 1

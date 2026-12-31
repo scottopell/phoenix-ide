@@ -2228,3 +2228,6 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
 
 #[path = "user_catalog_tests.rs"]
 mod user_catalog_tests;
+
+#[path = "user_named_config_tests.rs"]
+mod user_named_config_tests;
