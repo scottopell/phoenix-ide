@@ -11209,6 +11209,7 @@ async fn managed_project_real_browser_first_response() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_lines)]
 async fn managed_edit_journey_restart_recovery() {
+    use std::os::unix::fs::MetadataExt;
     let root = std::path::PathBuf::from(std::env::var_os("PHOENIX_EDIT_JOURNEY_ROOT").unwrap());
     let marker: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("edit-restart.json")).unwrap()).unwrap();
@@ -11280,7 +11281,6 @@ async fn managed_edit_journey_restart_recovery() {
         std::fs::read(checkout.join("original")).unwrap(),
         b"edited managed content"
     );
-    use std::os::unix::fs::MetadataExt;
     let custody_workspace = retained.parent().unwrap();
     let moved = custody_workspace.with_extension("recovery-restart-moved");
     assert!(!moved.exists());
