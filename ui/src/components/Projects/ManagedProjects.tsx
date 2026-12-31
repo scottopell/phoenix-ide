@@ -6,8 +6,8 @@ export type ManagedProject = {
   id: string;
   name: string;
   checkout_one: string;
-  checkout_two: string;
-  shared_folder: string;
+  checkout_two: string | null;
+  shared_folder: string | null;
 };
 
 export function ManagedProjectRecoveryReview({ projectId, expectedRoots }: { projectId: string; expectedRoots: [string, string][] }) {
@@ -71,9 +71,9 @@ export function ManagedProjects({ onSelect }: { onSelect: (project: ManagedProje
       const response = await fetch('/api/managed-projects', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, checkout_one: checkoutOne, checkout_two: checkoutTwo, shared_folder: sharedFolder }),
+        body: JSON.stringify({ name, checkout_one: checkoutOne, checkout_two: checkoutTwo || null, shared_folder: sharedFolder || null }),
       });
-      if (!response.ok) throw new Error('Project could not be saved. Check that both checkouts and the shared folder are valid and distinct.');
+      if (!response.ok) throw new Error('Project could not be saved. Supply one Git checkout, or two distinct Git checkouts and a shared folder.');
       const project = await response.json() as ManagedProject;
       setProjects((previous) => [...(previous ?? []), project]);
       setSelected(project.id);
@@ -107,8 +107,8 @@ export function ManagedProjects({ onSelect }: { onSelect: (project: ManagedProje
             <form onSubmit={(event) => void save(event)}>
               <label>Name <input required value={name} onChange={(event) => setName(event.target.value)} /></label>
               <label>Git checkout 1 <input required value={checkoutOne} onChange={(event) => setCheckoutOne(event.target.value)} /></label>
-              <label>Git checkout 2 <input required value={checkoutTwo} onChange={(event) => setCheckoutTwo(event.target.value)} /></label>
-              <label>Shared folder <input required value={sharedFolder} onChange={(event) => setSharedFolder(event.target.value)} /></label>
+              <label>Git checkout 2 (optional) <input aria-label="Git checkout 2" required={!!sharedFolder} value={checkoutTwo} onChange={(event) => setCheckoutTwo(event.target.value)} /></label>
+              <label>Shared folder (required with checkout 2) <input aria-label="Shared folder" required={!!checkoutTwo} value={sharedFolder} onChange={(event) => setSharedFolder(event.target.value)} /></label>
               <button type="submit" disabled={busy}>Save Project</button>
             </form>
           </details>

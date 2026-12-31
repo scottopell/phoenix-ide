@@ -8332,7 +8332,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     let checkout = workspace.join(target_root.exposure());
     let target_leaf = std::path::Path::new("keep");
     let target_path = format!("{}/{}", target_root.exposure(), target_leaf.display());
-    let shared_exposure = workspace.join(plan.shared().exposure());
+    let shared_exposure = workspace.join(plan.shared().expect("captured shared root").exposure());
     assert!(std::fs::symlink_metadata(&shared_exposure)
         .unwrap()
         .file_type()
@@ -8345,7 +8345,8 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     );
     assert_eq!(
         std::fs::canonicalize(
-            std::path::Path::new(&conversation.cwd).join(plan.shared().exposure())
+            std::path::Path::new(&conversation.cwd)
+                .join(plan.shared().expect("captured shared root").exposure())
         )
         .unwrap(),
         shared
@@ -11565,6 +11566,246 @@ async fn managed_project_real_browser_first_response() {
         "retained": std::path::Path::new(&edit_outcomes[1].2).join(format!(".phoenix-edit-{}", edit_outcomes[1].1)),
     })).unwrap()).unwrap();
     eprintln!("managed journey: verified, stopping servers");
+    server.abort();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn managed_single_project_real_browser() {
+    use std::os::unix::fs::DirBuilderExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    if std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let source = root.join("second");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("original"), "original content").unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["add", "original"],
+        vec![
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ],
+    ] {
+        assert!(phoenix_core::git::test_command(&[])
+            .args(args)
+            .current_dir(&source)
+            .status()
+            .unwrap()
+            .success());
+    }
+    #[cfg(target_os = "linux")]
+    let parent = root.join("compositions");
+    #[cfg(target_os = "macos")]
+    let parent = root.join("Developer/Phoenix");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let db_path = root.join("single-journey.db");
+    let db = phoenix_db::Database::open_migrated_for_test(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db.with_qualification_composition_parent(&parent).unwrap();
+    #[cfg(target_os = "macos")]
+    let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
+    let mut state =
+        super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    state.runtime.start_creation_worker().await.unwrap();
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let mut child = tokio::process::Command::new("node")
+        .arg(workspace.join("ui/scripts/managed-single-project-journey.mjs"))
+        .current_dir(workspace.join("ui"))
+        .env("PHOENIX_PROJECT_BASE_URL", format!("http://{address}"))
+        .env(
+            "PHOENIX_PROJECT_PASSWORD",
+            crate::api::federation::gate::TEST_OWNER_PASSWORD,
+        )
+        .env("PHOENIX_PROJECT_GIT_ROOT", &source)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        output.read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let marker: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(marker["phase"], "single-rejected");
+    assert!(db
+        .get_product_creation_job(marker["requestId"].as_str().unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    input.write_all(b"continue\n").await.unwrap();
+    line.clear();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        output.read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let marker: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(marker["phase"], "single-created");
+    let mut checkouts = Vec::new();
+    for key in ["first", "second"] {
+        let request = marker[key]["request_id"].as_str().unwrap();
+        let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+        let runtime_id = job.published_conversation_id.as_deref().unwrap();
+        let handle = state
+            .runtime
+            .private_project_test_handle(runtime_id)
+            .await
+            .unwrap();
+        let mut phases = handle.state_rx.clone();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                if phases.borrow_and_update().phase == crate::state_machine::ConvState::Idle {
+                    break;
+                }
+                phases.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let destination = db
+            .verify_published_managed_project_workspace(request)
+            .await
+            .unwrap();
+        let plan = db.managed_project_plan(request).await.unwrap();
+        assert_eq!(plan.roots().len(), 1);
+        assert!(plan.shared().is_none());
+        checkouts.push(std::path::Path::new(&destination).join(plan.roots()[0].exposure()));
+        state
+            .runtime
+            .evict_runtime(
+                runtime_id,
+                crate::runtime::EvictionReason::SteeringReconciliation,
+            )
+            .await;
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+            .await
+            .unwrap();
+    }
+    assert_ne!(checkouts[0], checkouts[1]);
+    let request = marker["second"]["request_id"].as_str().unwrap();
+    let displaced = checkouts[1].with_extension("displaced");
+    std::fs::rename(&checkouts[1], &displaced).unwrap();
+    assert!(db
+        .verify_published_managed_project_workspace(request)
+        .await
+        .is_err());
+    std::fs::rename(&displaced, &checkouts[1]).unwrap();
+    db.verify_published_managed_project_workspace(request)
+        .await
+        .unwrap();
+    assert!(sqlx::query(
+        "UPDATE project_parent_first_preparations SET shared_link_attempted=1 WHERE request_id=?1"
+    )
+    .bind(request)
+    .execute(db.pool())
+    .await
+    .is_err());
+    state.runtime.external_effect_shutdown().cancel();
+    state
+        .runtime
+        .signal_fatal_local_authority("single_journey_cold_reopen");
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    db.pool().close().await;
+    drop(db);
+    let db = phoenix_db::Database::open_migrated_for_test(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db.with_qualification_composition_parent(&parent).unwrap();
+    #[cfg(target_os = "macos")]
+    let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    for key in ["first", "second"] {
+        db.verify_published_managed_project_workspace(marker[key]["request_id"].as_str().unwrap())
+            .await
+            .unwrap();
+    }
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ManagedJourneyLlm::default()),
+    );
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent);
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    input
+        .write_all(
+            format!(
+                "{}\n",
+                serde_json::json!({"firstCheckout": checkouts[0], "secondCheckout": checkouts[1]})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut remaining = String::new();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        output.read_to_string(&mut remaining),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let status = child.wait().await.unwrap();
+    assert!(
+        status.success(),
+        "single browser failed: {status}; {remaining}"
+    );
+    assert!(remaining.contains("single-cold-followup"));
     server.abort();
 }
 

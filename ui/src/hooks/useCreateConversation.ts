@@ -594,8 +594,19 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setCreating(false);
         return;
       }
+      if (managedProject && !((managedProject.checkout_two === null && managedProject.shared_folder === null)
+        || (typeof managedProject.checkout_two === 'string' && typeof managedProject.shared_folder === 'string'))) {
+        setError('The Project recipe is incomplete. Reselect or repair the Project before creating a conversation.');
+        setCreating(false);
+        return;
+      }
       const managedProjectId = managedProject?.id;
-      const expectedRoots: [string, string][] | undefined = managedProject ? [['git_checkout', managedProject.checkout_one], ['git_checkout', managedProject.checkout_two], ['directory', managedProject.shared_folder]] : undefined;
+      const expectedRoots: [string, string][] | undefined = managedProject ? [
+        ['git_checkout', managedProject.checkout_one],
+        ...(managedProject.checkout_two !== null && managedProject.shared_folder !== null
+          ? [['git_checkout', managedProject.checkout_two], ['directory', managedProject.shared_folder]] as [string, string][]
+          : []),
+      ] : undefined;
       const immutableIntent = JSON.stringify([managedProjectId, expectedRoots, immutableCreationIntent({
         cwd,
         objective: trimmed,

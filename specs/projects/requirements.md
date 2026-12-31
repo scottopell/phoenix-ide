@@ -62,7 +62,7 @@ THE SYSTEM SHALL NOT assign behavior to REQ-PROJ-037
 
 ### REQ-PROJ-061: Default-off managed journey
 
-THE SYSTEM SHALL keep the managed Project journey disabled by default. WHILE the journey is enabled, THE SYSTEM SHALL accept its supported shape only when the named Project has two managed Git checkouts and one explicitly supplied shared folder, and SHALL report unsupported shapes as unavailable without substituting another workspace policy or creating a shared folder.
+THE SYSTEM SHALL keep the managed Project journey disabled by default. WHILE the journey is enabled, THE SYSTEM SHALL accept a named Project with either one managed Git checkout and no shared folder, or two managed Git checkouts and one explicitly supplied shared folder. THE SYSTEM SHALL report unsupported shapes as unavailable without substituting another workspace policy or creating a shared folder. THE SYSTEM SHALL preserve the captured shape throughout publication, cancellation, binding, and restart, and SHALL NOT treat an absent required shared-link proof as a captured no-shared recipe.
 
 ### REQ-PROJ-062: Managed file authority
 
