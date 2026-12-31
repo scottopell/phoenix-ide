@@ -7,7 +7,7 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/rea
 import { MemoryRouter } from 'react-router-dom';
 import { FileExplorerPanel } from './FileExplorerPanel';
 import { FileExplorerProvider } from './FileExplorerContext';
-import { ViewerSlotProvider } from '../../contexts/ViewerSlotContext';
+import { ViewerSlotProvider, useViewerSlotData } from '../../contexts/ViewerSlotContext';
 import { ConversationProvider } from '../../conversation';
 import { api } from '../../api';
 import type { SkillEntry, TaskEntry } from '../../api';
@@ -70,11 +70,17 @@ function skill(name: string, source: string, path: string): SkillEntry {
   return { name, description: `${name} description`, source, path };
 }
 
+function ViewerProbe() {
+  const slot = useViewerSlotData();
+  return slot.kind === 'diff' ? <div>{`${slot.target} diff (${slot.presentation})`}</div> : null;
+}
+
 function renderPanel(conversationId = 'conv-1', canOpenWorkspaceDiff = true, collapsed = false, executionCapable?: boolean, coordinatorHome = false) {
   return render(
     <MemoryRouter initialEntries={['/c/slug']}>
       <ConversationProvider>
         <ViewerSlotProvider scopeKey={conversationId} browserSessionActive={false}>
+          <ViewerProbe />
           <FileExplorerProvider>
             <FileExplorerPanel
               collapsed={collapsed}
@@ -125,125 +131,19 @@ describe('FileExplorerPanel load capability forwarding', () => {
 });
 
 describe('FileExplorerPanel grounding detail navigation', () => {
-  it('renders only non-empty git status groups', async () => {
-    vi.mocked(api.getConversationGitStatus).mockResolvedValue({
-      kind: 'snapshot',
-      checkout_status: { kind: 'named_branch', branch_name: 'feature', head_oid: 'abc123', remote_status: { kind: 'no_known' } },
-      counts: { changed_paths: 2, staged_paths: 0, unstaged_paths: 1, untracked_paths: 1, conflicted_paths: 0 },
-      changed_paths: [],
-    });
+  it('browses files without requesting Git status and keeps the standalone diff action', async () => {
     renderPanel();
-
-    expect(await screen.findByText('Changes not staged for commit')).toBeInTheDocument();
-    expect(screen.getByText('feature')).toBeInTheDocument();
-    expect(screen.queryByText('On branch feature')).not.toBeInTheDocument();
-    expect(screen.getByText('Untracked files')).toBeInTheDocument();
-    expect(screen.queryByText('Changes to be committed')).not.toBeInTheDocument();
-    expect(screen.queryByText('Unmerged paths')).not.toBeInTheDocument();
-    const gitHeader = screen.getByText('Git').closest('button');
-    expect(gitHeader).not.toHaveTextContent('changed');
-    expect(screen.getByRole('button', { name: 'Open Git diff' })).toBeInTheDocument();
+    await waitFor(() => expect(api.getConversationTaskCount).toHaveBeenCalled());
+    expect(screen.getByTestId('file-tree')).toBeInTheDocument();
+    expect(screen.queryByText('Git')).not.toBeInTheDocument();
+    expect(api.getConversationGitStatus).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Workspace Diff' }));
+    expect(await screen.findByText('workspace diff (fullscreen)')).toBeInTheDocument();
   });
 
-  it('shows checkout and dirty state in the collapsed Git header only', async () => {
-    vi.mocked(api.getConversationGitStatus).mockResolvedValue({
-      kind: 'snapshot',
-      checkout_status: { kind: 'named_branch', branch_name: 'feature', head_oid: 'abc123', remote_status: { kind: 'no_known' } },
-      counts: { changed_paths: 2, staged_paths: 0, unstaged_paths: 1, untracked_paths: 1, conflicted_paths: 0 },
-      changed_paths: [],
-    });
-    renderPanel();
-    await screen.findByText('Changes not staged for commit');
-
-    expect(screen.getByText('Git').closest('button')).not.toHaveTextContent('feature · 2 changed');
-    fireEvent.click(screen.getByText('Git').closest('button')!);
-    expect(screen.getByText('Git').closest('button')).toHaveTextContent('feature · 2 changed · 1 unstaged · 1 untracked');
-  });
-
-  it('shows the locally known upstream relationship', async () => {
-    vi.mocked(api.getConversationGitStatus).mockResolvedValue({
-      kind: 'snapshot',
-      checkout_status: {
-        kind: 'named_branch',
-        branch_name: 'feature',
-        head_oid: 'abc123',
-        remote_status: { kind: 'tracked', remote_ref: 'origin/feature', ahead: 2, behind: 1 },
-      },
-      counts: { changed_paths: 0, staged_paths: 0, unstaged_paths: 0, untracked_paths: 0, conflicted_paths: 0 },
-      changed_paths: [],
-    });
-    renderPanel();
-
-    expect(await screen.findByText('feature · origin/feature · ↑2 ↓1')).toBeInTheDocument();
-  });
-
-  it('hides Workspace Diff when the conversation mode is not diffable', async () => {
-    vi.mocked(api.getConversationGitStatus).mockResolvedValue({
-      kind: 'snapshot',
-      checkout_status: { kind: 'named_branch', branch_name: 'feature', head_oid: 'abc123', remote_status: { kind: 'no_known' } },
-      counts: { changed_paths: 1, staged_paths: 0, unstaged_paths: 1, untracked_paths: 0, conflicted_paths: 0 },
-      changed_paths: [],
-    });
+  it('does not offer diff without the existing workspace capability', () => {
     renderPanel('conv-1', false);
-
-    expect(await screen.findByText('Changes not staged for commit')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Open Git diff' })).not.toBeInTheDocument();
-  });
-
-  it('renders detached live checkout identity without crowding the header', async () => {
-    vi.mocked(api.getConversationGitStatus).mockResolvedValue({
-      kind: 'snapshot',
-      checkout_status: { kind: 'detached', head_oid: 'abcdef1234567890', pointing_refs: [] },
-      counts: { changed_paths: 0, staged_paths: 0, unstaged_paths: 0, untracked_paths: 0, conflicted_paths: 0 },
-      changed_paths: [],
-    });
-    renderPanel();
-
-    expect(await screen.findByText('detached @ abcdef1')).toBeInTheDocument();
-    expect(screen.getByText('Git').closest('button')).not.toHaveTextContent('detached');
-  });
-
-  it('renders the standard clean working tree message', async () => {
-    vi.mocked(api.getConversationGitStatus).mockResolvedValue({
-      kind: 'snapshot',
-      checkout_status: { kind: 'named_branch', branch_name: 'main', head_oid: 'abc123', remote_status: { kind: 'no_known' } },
-      counts: { changed_paths: 0, staged_paths: 0, unstaged_paths: 0, untracked_paths: 0, conflicted_paths: 0 },
-      changed_paths: [],
-    });
-    renderPanel();
-
-    expect(await screen.findByText('nothing to commit, working tree clean')).toBeInTheDocument();
-    expect(screen.queryByText('Untracked files')).not.toBeInTheDocument();
-  });
-
-  it('reloads Git status when the desktop panel expands', async () => {
-    vi.mocked(api.getConversationGitStatus).mockResolvedValue({ kind: 'non_git' });
-    const view = renderPanel('conv-1', true, true);
-    await waitFor(() => expect(api.getConversationGitStatus).toHaveBeenCalledTimes(1));
-
-    view.rerender(
-      <MemoryRouter initialEntries={['/c/slug']}>
-        <ConversationProvider>
-          <ViewerSlotProvider scopeKey="conv-1" browserSessionActive={false}>
-            <FileExplorerProvider>
-              <FileExplorerPanel
-                collapsed={false}
-                onToggle={() => {}}
-                rootPath="/repo"
-                conversationId="conv-1"
-                showToast={() => {}}
-                showError={() => {}}
-                branchName="main"
-                activeSlug="slug"
-                canOpenWorkspaceDiff
-              />
-            </FileExplorerProvider>
-          </ViewerSlotProvider>
-        </ConversationProvider>
-      </MemoryRouter>,
-    );
-
-    await waitFor(() => expect(api.getConversationGitStatus).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('button', { name: 'Open Workspace Diff' })).not.toBeInTheDocument();
   });
 
   it('advances the file-tree refresh signal when Refresh is clicked', async () => {
@@ -261,6 +161,7 @@ describe('FileExplorerPanel grounding detail navigation', () => {
     await waitFor(() => {
       expect(tree).toHaveAttribute('data-refresh-key', String(initialRefreshKey + 1));
     });
+    expect(api.getConversationGitStatus).not.toHaveBeenCalled();
   });
 
   it('keeps Tasks expanded and preserves task group state after Back', async () => {
