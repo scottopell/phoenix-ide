@@ -1,0 +1,88 @@
+name: Projects macOS browser and restart (1800)
+on:
+  push:
+    branches: [qualification/projects-mac-1800-5d1f6df5ba]
+permissions:
+  contents: read
+jobs:
+  journey:
+    if: >-
+      github.repository_id == '1152151096' && github.actor_id == '996472' &&
+      github.event.created && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+      SOURCE: 5d1f6df5ba1cb4e7791d8e7efc831255f40794bf
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 5d1f6df5ba1cb4e7791d8e7efc831255f40794bf
+          persist-credentials: false
+      - name: Verify public PR source and native tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          cmake --version
+          git show -s --format='%H %T' HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 877ed6513909197a79e2672b56b70a755a453dca
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1800/head | cut -f1)" = "$SOURCE"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          rustc +1.95.0 -Vv
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v5
+        with:
+          package_json_file: ui/package.json
+      - name: Build the reviewed UI and install matching Chromium
+        working-directory: ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install chromium
+          pnpm build
+      - name: Build the exact test library without shared caches
+        run: |
+          git diff --exit-code HEAD --
+          cargo +1.95.0 test --locked -p phoenix_ide --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/built.jsonl"
+          git diff --exit-code HEAD --
+      - name: Require enabled Chromium, cold reopen and separate fresh recovery
+        timeout-minutes: 8
+        env:
+          PHOENIX_MANAGED_PROJECTS: '1'
+          PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1800/head | cut -f1)" = "$SOURCE"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          with (root/'built.jsonl').open() as f:
+              bins = [a['executable'] for a in map(json.loads, f) if a.get('executable') and a['target']['name'] == 'phoenix_ide' and 'lib' in a['target']['kind'] and a['profile']['test']]
+          binary, = bins
+          def digest():
+              with open(binary, 'rb') as f:
+                  h = hashlib.sha256()
+                  for block in iter(lambda: f.read(1048576), b''):
+                      h.update(block)
+                  return h.hexdigest()
+          sha = digest()
+          print('libtest sha256:', sha, flush=True)
+          test = 'api::handlers::project_blueprint_browser_fixture::managed_project_real_browser_first_response'
+          for key in ('PHOENIX_EDIT_JOURNEY_PROCESS', 'PHOENIX_EDIT_JOURNEY_ROOT'):
+              os.environ.pop(key, None)
+          p = subprocess.run([binary, '--exact', test, '--nocapture'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=420, text=True)
+          print(p.stdout, flush=True)
+          p.check_returncode()
+          markers = [line for line in p.stdout.splitlines() if line.startswith('managed journey: ')]
+          expected = ['initialize repositories', 'open database', 'start creation worker', 'start direct-turn worker', 'launch browser', 'first response received', 'await settled first turn', 'evict and restart runtime', 'resume browser after cold restart', 'verified, stopping servers']
+          if markers != ['managed journey: '+s for s in expected] or p.stdout.splitlines().count('test '+test+' ... ok') != 3 or sha != digest():
+              sys.exit('missing or inconsistent journey evidence')
+          PY
+          git diff --exit-code HEAD --
