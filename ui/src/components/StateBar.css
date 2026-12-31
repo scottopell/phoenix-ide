@@ -1140,10 +1140,6 @@
 }
 
 /* Marks a conversation Ember is monitoring; links to Ember. */
-.statebar-mobile-section .statebar-monitored {
-  align-self: flex-start;
-}
-
 .statebar-monitored {
   flex: none;
   padding: 1px 8px;
@@ -1158,6 +1154,10 @@
 .statebar-monitored:hover,
 .statebar-monitored:focus-visible {
   color: var(--text-primary);
+}
+
+.statebar-mobile-section .statebar-monitored {
+  align-self: flex-start;
 }
 
 .conv-model-plan {
