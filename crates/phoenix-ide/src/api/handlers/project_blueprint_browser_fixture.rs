@@ -11687,7 +11687,8 @@ async fn managed_single_project_real_browser() {
     .unwrap()
     .unwrap();
     let marker: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(marker["phase"], "single-rejected");
+    assert_eq!(marker["phase"], "single-paused-reloaded");
+    println!("{marker}");
     assert!(db
         .get_product_creation_job(marker["requestId"].as_str().unwrap())
         .await
@@ -11704,6 +11705,9 @@ async fn managed_single_project_real_browser() {
     .unwrap();
     let marker: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(marker["phase"], "single-created");
+    assert_eq!(marker["identicalRetry"], true);
+    assert_eq!(marker["twoLaunches"], true);
+    println!("{marker}");
     let mut checkouts = Vec::new();
     let mut checkout_names = Vec::new();
     for key in ["first", "second"] {
@@ -11819,6 +11823,7 @@ async fn managed_single_project_real_browser() {
         .await
         .unwrap();
     input.shutdown().await.unwrap();
+    drop(input);
     let mut remaining = String::new();
     phoenix_time::timer::timeout(
         std::time::Duration::from_secs(180),
@@ -11827,7 +11832,11 @@ async fn managed_single_project_real_browser() {
     .await
     .unwrap()
     .unwrap();
-    let status = child.wait().await.unwrap();
+    let status = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), child.wait())
+        .await
+        .expect("single browser did not exit after closing stdout")
+        .unwrap();
+    println!("{remaining}");
     assert!(
         status.success(),
         "single browser failed: {status}; {remaining}"

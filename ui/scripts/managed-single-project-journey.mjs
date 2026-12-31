@@ -65,7 +65,7 @@ try {
     await page.getByRole('button', { name: 'Retry original request' }).waitFor();
     assert.deepEqual(await readSaved(), paused);
     assert.equal(memberPosts, 1, 'reload must not silently submit the request');
-    console.log(JSON.stringify({ phase: 'single-rejected', requestId: original.creation.request_id }));
+    console.log(JSON.stringify({ phase: 'single-paused-reloaded', requestId: original.creation.request_id }));
     await waitForHarness();
   } finally { renameSync(`${source}.unavailable`, source); }
   const accepted = nextMember();
@@ -85,11 +85,11 @@ try {
   const secondBody = await second.json();
   assert.notEqual(firstBody.request_id, secondBody.request_id);
   await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor();
-  console.log(JSON.stringify({ phase: 'single-created', first: firstBody, second: secondBody }));
+  console.log(JSON.stringify({ phase: 'single-created', identicalRetry: true, twoLaunches: true, first: firstBody, second: secondBody }));
   const { firstCheckout, secondCheckout } = JSON.parse((await waitForHarness()).toString());
   assert.notEqual(firstCheckout, secondCheckout);
   await page.reload();
-  await page.locator('#message-input').fill('Read and create in checkout two.');
+  await page.locator('#message-input').fill('Read and create in the available checkout.');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
   assert.equal(readFileSync(`${secondCheckout}/created`, 'utf8'), 'new managed content');
