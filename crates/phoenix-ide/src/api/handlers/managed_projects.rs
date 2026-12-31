@@ -63,7 +63,7 @@ pub(super) fn routes() -> RecordedRouter<AppState> {
 
 #[derive(Deserialize)]
 struct RecoveryPage {
-    after: Option<i64>,
+    before: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -79,7 +79,7 @@ struct EditRecoveryRecord {
 struct EditRecoveryPage {
     guidance: &'static str,
     records: Vec<EditRecoveryRecord>,
-    next_after: Option<i64>,
+    next_before: Option<i64>,
 }
 
 async fn edit_recovery(
@@ -89,16 +89,28 @@ async fn edit_recovery(
     axum::extract::Query(page): axum::extract::Query<RecoveryPage>,
 ) -> Result<Json<EditRecoveryPage>, StatusCode> {
     enabled()?;
-    let after = page.after.unwrap_or(0);
-    if after < 0 {
+    let before = page.before.unwrap_or(i64::MAX);
+    if before <= 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
     let request_id: Option<String> = sqlx::query_scalar("SELECT member.request_id FROM conversations conversation JOIN work_scopes scope ON scope.id=conversation.work_scope_id JOIN managed_project_members member ON member.request_id=scope.project_mapping_request_id JOIN product_creation_jobs job ON job.request_id=member.request_id WHERE conversation.id=?1 AND job.status='published'")
         .bind(&conversation_id).fetch_optional(state.db.pool()).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let request_id = request_id.ok_or(StatusCode::NOT_FOUND)?;
-    let rows: Vec<(i64, String, String, String, String, String)> = sqlx::query_as("SELECT rowid, effect_token, custody_workspace, custody_workspace_identity, leaf_name, outcome FROM managed_direct_turn_edits WHERE request_id=?1 AND rowid>?2 AND outcome != 'refused' ORDER BY rowid LIMIT 100")
-        .bind(&request_id).bind(after).fetch_all(state.db.pool()).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let next_after = if rows.len() == 100 {
+    recovery_page(state.db.pool(), &request_id, before)
+        .await
+        .map(Json)
+}
+
+async fn recovery_page(
+    pool: &sqlx::SqlitePool,
+    request_id: &str,
+    before: i64,
+) -> Result<EditRecoveryPage, StatusCode> {
+    let mut rows: Vec<(i64, String, String, String, String, String)> = sqlx::query_as("SELECT rowid, effect_token, custody_workspace, custody_workspace_identity, leaf_name, outcome FROM managed_direct_turn_edits WHERE request_id=?1 AND rowid<?2 AND outcome != 'refused' ORDER BY rowid DESC LIMIT 101")
+        .bind(request_id).bind(before).fetch_all(pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let has_older = rows.len() > 100;
+    rows.truncate(100);
+    let next_before = if has_older {
         rows.last().map(|row| row.0)
     } else {
         None
@@ -117,10 +129,10 @@ async fn edit_recovery(
             },
         )
         .collect();
-    Ok(Json(EditRecoveryPage {
-        guidance: "These are unverified server-side candidates. Verify the workspace device:inode without following links before inspecting. If moved or mismatched, preserve both objects and locate the recorded identity. For each token also inspect possible .phoenix-observe-{token}-target and .phoenix-observe-{token}-displaced entries in that workspace; these may be retained observation links. Never unlink, replay or roll back blindly. Admitted or uncertain effects fence the checkout.",
-        records, next_after,
-    }))
+    Ok(EditRecoveryPage {
+        guidance: "These are unverified server-side candidates. Verify the workspace device:inode without following links before inspecting. If moved or mismatched, preserve both objects and locate the recorded identity. For each token also inspect possible .phoenix-observe-{token}-target and .phoenix-observe-{token}-displaced entries in that workspace; these may be retained observation links. Never unlink, replay or roll back blindly. Admitted or uncertain effects fence the checkout. Records are newest first; if next_before is present, append ?before=<next_before> to this report URL to view older records.",
+        records, next_before,
+    })
 }
 
 async fn list(
@@ -258,6 +270,41 @@ async fn create_member() -> StatusCode {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_page_shows_newest_fence_and_paginates_older_records() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../../phoenix-db/src/migrations/managed_direct_turn_edits.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        for index in 0..102 {
+            sqlx::query("INSERT INTO managed_direct_turn_edits (request_id, effect_token, conversation_id, turn_id, workflow_id, workflow_version, generation, effect_id, attempt_id, process_incarnation, tool_use_id, checkout_path, checkout_identity, leaf_name, custody_workspace, custody_workspace_identity, expected_sha256, expected_length, replacement_sha256, replacement_length, outcome, detail) VALUES (?1, ?2, 'conversation', ?3, 1, 1, 1, 1, 1, 1, ?2, '/checkout', ?2, 'target', '/workspace', 'identity', 'old', 1, 'new', 1, ?4, ?5)")
+                .bind("request").bind(format!("token-{index}")).bind(index).bind(match index { 100 => "uncertain", 101 => "refused", _ => "exchanged" }).bind(if index >= 100 { Some("detail") } else { None })
+                .execute(&pool).await.unwrap();
+        }
+        let newest = recovery_page(&pool, "request", i64::MAX).await.unwrap();
+        assert_eq!(newest.records.len(), 100);
+        assert_eq!(newest.records[0].outcome, "uncertain");
+        assert!(newest.records[0]
+            .candidate_path_on_server
+            .ends_with("token-100"));
+        let older = recovery_page(&pool, "request", newest.next_before.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(older.records.len(), 1);
+        assert!(newest
+            .records
+            .iter()
+            .all(|record| record.sequence != older.records[0].sequence));
+        assert!(older.records[0]
+            .candidate_path_on_server
+            .ends_with("token-0"));
+        assert!(older.next_before.is_none());
+        assert!(newest.guidance.contains("?before=<next_before>"));
+    }
 
     #[tokio::test]
     async fn unavailable_placement_rejects_before_acceptance() {

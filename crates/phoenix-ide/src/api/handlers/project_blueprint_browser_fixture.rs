@@ -11280,6 +11280,42 @@ async fn managed_edit_journey_restart_recovery() {
         std::fs::read(checkout.join("original")).unwrap(),
         b"edited managed content"
     );
+    use std::os::unix::fs::MetadataExt;
+    let custody_workspace = retained.parent().unwrap();
+    let moved = custody_workspace.with_extension("recovery-restart-moved");
+    assert!(!moved.exists());
+    let original_metadata = std::fs::metadata(custody_workspace).unwrap();
+    let original_identity = format!("{}:{}", original_metadata.dev(), original_metadata.ino());
+    assert_eq!(
+        page["records"][0]["workspace_device_inode"],
+        original_identity
+    );
+    std::fs::rename(custody_workspace, &moved).unwrap();
+    std::fs::create_dir(custody_workspace).unwrap();
+    let replacement_metadata = std::fs::metadata(custody_workspace).unwrap();
+    assert_ne!(
+        (original_metadata.dev(), original_metadata.ino()),
+        (replacement_metadata.dev(), replacement_metadata.ino())
+    );
+    let moved_response = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(moved_response.status(), reqwest::StatusCode::OK);
+    let moved_page: serde_json::Value = moved_response.json().await.unwrap();
+    assert_eq!(moved_page["records"], page["records"]);
+    assert!(moved_page["guidance"]
+        .as_str()
+        .unwrap()
+        .contains("If moved or mismatched"));
+    assert_eq!(
+        std::fs::read(moved.join(retained.file_name().unwrap())).unwrap(),
+        b"second sentinel"
+    );
+    std::fs::remove_dir(custody_workspace).unwrap();
+    std::fs::rename(&moved, custody_workspace).unwrap();
     let outcomes: Vec<String> = sqlx::query_scalar(
         "SELECT outcome FROM managed_direct_turn_edits WHERE conversation_id=?1 ORDER BY rowid",
     )
