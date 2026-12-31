@@ -15,7 +15,8 @@ import { CONVERSATION_MARKDOWN_URL_TRANSFORM, remarkConversationTranscriptLinks,
 import { FileExplorerContext } from '../FileExplorer/fileExplorerTypes';
 import { resolveFilePathAgainstRoot } from '../../utils/filePathTarget';
 import { MarkdownMath } from '../MarkdownMath';
-import { MarkdownStaticSvg, remarkStaticSvg } from '../MarkdownStaticSvg';
+import { MarkdownStaticSvg } from '../MarkdownStaticSvg';
+import { remarkStaticSvg } from '../remarkStaticSvg';
 import { markdownMathProperties } from '../markdownMathPresentation';
 import { remarkMathSyntax } from '../markdownMathSyntax';
 import { useScopedFootnoteProps } from '../../utils/footnoteScope';

@@ -102,6 +102,15 @@ describe.each([['message', makeMessage], ['viewer', makeFile]] as const)('static
     expect(fetchSvg).toHaveBeenCalledOnce();
   });
 
+  it.each([['<!--', '-->'], ['<![CDATA[', ']]>']])('ignores an apparent closing tag inside unfinished %s', (open, close) => {
+    const prefix = `${svg.slice(0, -6)}${open} mentions </svg>`;
+    const { container, rerender } = render(<MemoryRouter>{surface(prefix)}</MemoryRouter>);
+    expect(container.textContent).toContain(prefix);
+    expect(fetchSvg).not.toHaveBeenCalled();
+    rerender(<MemoryRouter>{surface(`${prefix}${close}\n</svg>`)}</MemoryRouter>);
+    expect(fetchSvg).toHaveBeenCalledOnce();
+  });
+
   it('offers source for rejected SVG without interpreting it as markup', async () => {
     const rejected = svg.replace('</svg>', '  <script>not an illustration</script>\n</svg>');
     fetchSvg.mockImplementationOnce(async () => new Response('Rejected', { status: 400 }));
