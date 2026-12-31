@@ -295,13 +295,8 @@ async fn create_member(
                 if let Some(error) = unavailable() { return Err(error); }
                 crate::project_root_observation::validate_project_capture(&project)
                     .map_err(|error| {
-                        unavailable().or_else(|| missing_checkout_index(&project).map(|index| {
-                            let role = ["Git checkout 1", "Git checkout 2", "shared folder"][index];
-                            AppError::TypedBadRequest {
-                                message: format!("{role} is unavailable on the server. Restore {} and retry this same request.", project.roots[index].location),
-                                error_type: "managed_root_unavailable".into(),
-                            }
-                        })).unwrap_or(AppError::BadRequest(error))
+                        unavailable().or_else(|| missing_checkout_error(&project))
+                            .unwrap_or(AppError::BadRequest(error))
                     })
             })
             .await
@@ -327,6 +322,20 @@ async fn create_member(
             },
         ),
     ))
+}
+
+#[cfg(unix)]
+fn missing_checkout_error(project: &ProjectBlueprint) -> Option<AppError> {
+    missing_checkout_index(project).map(|index| {
+        let role = ["Git checkout 1", "Git checkout 2", "shared folder"][index];
+        AppError::TypedBadRequest {
+            message: format!(
+                "{role} is unavailable on the server. Restore {} and retry this same request.",
+                project.roots[index].location
+            ),
+            error_type: "managed_root_unavailable".into(),
+        }
+    })
 }
 
 #[cfg(unix)]

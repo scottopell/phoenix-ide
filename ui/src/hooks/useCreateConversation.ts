@@ -634,6 +634,9 @@ export function useCreateConversation(navigate: (path: string) => void) {
       }
       activateProductCreationRequest(activeRequestId);
       activeRequestRef.current = uncertain;
+      if (managedProjectId && !recovery && readNewConversationDraft() === draft) {
+        clearNewConversationDraft();
+      }
       if (recovery) {
         // The exact managed request is now durable; its objective must not become a standalone draft.
         suppressEmptyDraftWrite.current = true;

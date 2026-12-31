@@ -705,7 +705,9 @@ describe('exact-request creation observation', () => {
     const hook = mountCreation();
     await prepareCreation(hook);
     act(() => hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: '/second', shared_folder: '/shared' }));
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Create the original objective');
     await act(async () => { await hook.result.current.handleSend(); });
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBeNull();
     expect(storedCreation()).toMatchObject({ kind: 'paused', managedProjectId: 'selected-project', request: { request_id: 'request-1', objective: 'Create the original objective' } });
     expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
     hook.unmount();
@@ -719,6 +721,26 @@ describe('exact-request creation observation', () => {
     await act(async () => { await reloaded.result.current.retryMissingRoot(); });
     expect(apiMock.createProductConversation).toHaveBeenCalledTimes(2);
     expect(apiMock.createProductConversation.mock.calls[1]?.[0]).toEqual(apiMock.createProductConversation.mock.calls[0]?.[0]);
+  });
+
+  it('preserves another tab’s intervening draft when a fresh Project request becomes durable and publishes', async () => {
+    const persistence = deferred<void>();
+    creationStoreMock.storeProductCreationRequest.mockImplementationOnce(async (stored: { request: { request_id: string } }) => {
+      await persistence.promise;
+      creationStoreState.records.set(stored.request.request_id, stored);
+    });
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    act(() => hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: '/second', shared_folder: '/shared' }));
+    let submit!: Promise<void>;
+    act(() => { submit = hook.result.current.handleSend(); });
+    localStorage.setItem('phoenix-new-conversation-draft', 'Another tab draft');
+    await act(async () => { persistence.resolve(); await submit; });
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Another tab draft');
+    apiMock.getProductConversationCreation.mockResolvedValue(published);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(hook.navigate).toHaveBeenCalledWith('/c/canonical-product-1');
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Another tab draft');
   });
 
   it('observes a paused request without automatically posting after a 404 and retains it after a retry rejection', async () => {
