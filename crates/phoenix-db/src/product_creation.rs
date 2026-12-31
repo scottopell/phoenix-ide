@@ -10420,6 +10420,17 @@ mod product_creation_tests {
     async fn managed_member_admission_is_atomic_and_distinct_from_unbound_jobs() {
         let db = Database::open_in_memory().await.unwrap();
         let temp = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "macos")]
+        let db = {
+            let parent = temp.path().join("parent");
+            std::fs::create_dir(&parent).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut db = db;
+            db.external_composition_parent =
+                Some(workspace_preparation::ExternalCompositionParent::observe(&parent).unwrap());
+            db
+        };
         let paths: Vec<_> = ["one", "two", "shared"]
             .iter()
             .map(|name| temp.path().join(name))
@@ -10459,18 +10470,19 @@ mod product_creation_tests {
             .collect();
         let intent = intent("p", "inspect");
         sqlx::query("CREATE TRIGGER reject_managed_marker BEFORE INSERT ON managed_project_members BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(db.pool()).await.unwrap();
-        assert!(db
+        let error = db
             .accept_managed_project_member_classified(
                 "failed",
                 "p",
                 &expected,
                 Some(&capture),
-                |_| Ok(intent.clone())
+                |_| Ok(intent.clone()),
             )
             .await
             .established()
             .unwrap()
-            .is_err());
+            .unwrap_err();
+        assert!(error.to_string().contains("injected"), "{error}");
         assert!(db
             .load_product_creation_job("failed")
             .await

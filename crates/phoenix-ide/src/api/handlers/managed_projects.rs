@@ -295,7 +295,7 @@ async fn create_member(
                 if let Some(error) = unavailable() { return Err(error); }
                 crate::project_root_observation::validate_project_capture(&project)
                     .map_err(|error| {
-                        unavailable().or_else(|| missing_checkout_error(&project))
+                        unavailable().or_else(|| unavailable_root_error(&project))
                             .unwrap_or(AppError::BadRequest(error))
                     })
             })
@@ -325,9 +325,10 @@ async fn create_member(
 }
 
 #[cfg(unix)]
-fn missing_checkout_error(project: &ProjectBlueprint) -> Option<super::AppError> {
+fn unavailable_root_error(project: &ProjectBlueprint) -> Option<super::AppError> {
     use super::AppError;
-    missing_checkout_index(project).map(|index| {
+    let validation = crate::project_root_observation::validate_blueprint(project).err()?;
+    unavailable_root_index(project, &validation).map(|index| {
         let role = ["Git checkout 1", "Git checkout 2", "shared folder"][index];
         AppError::TypedBadRequest {
             message: format!(
@@ -340,20 +341,25 @@ fn missing_checkout_error(project: &ProjectBlueprint) -> Option<super::AppError>
 }
 
 #[cfg(unix)]
-fn missing_checkout_index(project: &ProjectBlueprint) -> Option<usize> {
-    use crate::project_root_observation::{
-        validate_blueprint, BlueprintValidationError, RootObservation,
-    };
-    let Err(BlueprintValidationError::Root { root, .. }) = validate_blueprint(project) else {
+fn unavailable_root_index(
+    project: &ProjectBlueprint,
+    error: &crate::project_root_observation::BlueprintValidationError,
+) -> Option<usize> {
+    use crate::project_root_observation::{BlueprintValidationError, RootObservation};
+    let BlueprintValidationError::Root { root, reason } = error else {
         return None;
     };
-    crate::project_root_observation::observe_blueprint(project)
+    let index = project
+        .roots
         .iter()
-        .position(|observed| {
-            observed.configured_kind == ProjectRootKind::GitCheckout
-                && observed.configured_location == root.configured_location
-                && observed.observation == RootObservation::NonGitDirectory
-        })
+        .position(|configured| configured.location == root.configured_location)?;
+    if reason.starts_with("read root directory: ") {
+        return Some(index);
+    }
+    let observed = crate::project_root_observation::observe_blueprint(project);
+    (project.roots[index].kind == ProjectRootKind::GitCheckout
+        && observed[index].observation == RootObservation::NonGitDirectory)
+        .then_some(index)
 }
 
 #[cfg(not(unix))]
@@ -427,22 +433,53 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(missing_checkout_index(&project), Some(0));
+        assert_eq!(
+            unavailable_root_index(
+                &project,
+                &crate::project_root_observation::validate_blueprint(&project).unwrap_err()
+            ),
+            Some(0)
+        );
         assert!(phoenix_core::git::test_command(&[])
             .args(["init", "-q"])
             .arg(&first)
             .status()
             .unwrap()
             .success());
-        assert_eq!(missing_checkout_index(&project), Some(1));
+        assert_eq!(
+            unavailable_root_index(
+                &project,
+                &crate::project_root_observation::validate_blueprint(&project).unwrap_err()
+            ),
+            Some(1)
+        );
         assert!(phoenix_core::git::test_command(&[])
             .args(["init", "-q"])
             .arg(&second)
             .status()
             .unwrap()
             .success());
+        use crate::project_root_observation::{BlueprintValidationError, RootDiagnostic};
+        for (index, root) in project.roots.iter().enumerate() {
+            let error = BlueprintValidationError::Root {
+                root: RootDiagnostic {
+                    configured_location: root.location.clone(),
+                    resolved_path: None,
+                },
+                reason: "read root directory: injected permission denied".into(),
+            };
+            assert_eq!(unavailable_root_index(&project, &error), Some(index));
+        }
+        let invalid = BlueprintValidationError::Root {
+            root: RootDiagnostic {
+                configured_location: shared.to_str().unwrap().into(),
+                resolved_path: None,
+            },
+            reason: "configured non-Git directory is a Git checkout".into(),
+        };
+        assert_eq!(unavailable_root_index(&project, &invalid), None);
         project.roots[2].location = first.to_str().unwrap().into();
-        assert_eq!(missing_checkout_index(&project), None);
+        assert!(unavailable_root_error(&project).is_none());
     }
 
     #[tokio::test]
