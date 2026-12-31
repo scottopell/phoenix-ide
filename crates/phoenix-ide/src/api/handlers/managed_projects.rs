@@ -325,7 +325,8 @@ async fn create_member(
 }
 
 #[cfg(unix)]
-fn missing_checkout_error(project: &ProjectBlueprint) -> Option<AppError> {
+fn missing_checkout_error(project: &ProjectBlueprint) -> Option<super::AppError> {
+    use super::AppError;
     missing_checkout_index(project).map(|index| {
         let role = ["Git checkout 1", "Git checkout 2", "shared folder"][index];
         AppError::TypedBadRequest {
