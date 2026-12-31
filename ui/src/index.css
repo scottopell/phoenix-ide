@@ -2984,36 +2984,6 @@ pre:hover .copy-btn {
 
 /* StateBar layout moved to components/StateBar.css */
 
-.git-base {
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.git-branch {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 220px;
-}
-
-.pr-control {
-  position: relative;
-  display: inline-flex;
-}
-
-.pr-hint {
-  font-size: 10px;
-  color: var(--text-muted);
-  opacity: 0.75;
-  white-space: nowrap;
-}
-
 /* StateBar mode indicator pill */
 .statebar-mode {
   display: inline-block;
@@ -7014,7 +6984,6 @@ html * {
   background: var(--accent-purple, #7c3aed);
 }
 
-/* (conv-branch replaced by .git-branch in state bar layout section) */
 
 /* --- Task Approval Reader --- */
 

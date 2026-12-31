@@ -4,15 +4,10 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
 } from "react";
-import { Link } from "react-router-dom";
-import type { PrStatusResponse } from "../api";
-import { useProductConversationList } from "../conversation/productConversationList";
 import type { ConversationPrStatusHandle } from "../hooks/useConversationPrStatus";
 import { SelectionDialog } from "./SelectionDialog";
 import { setActivePrSelectorIntent, type ActivePrSelectorIntent } from "./activePrSelectorIntent";
-import { prBadgeClass, prBadgeLabel, prTooltip } from "./prBadge";
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function handleChoiceGroupKeyDown(
@@ -31,49 +26,6 @@ export function handleChoiceGroupKeyDown(
   event.preventDefault();
   options[nextIndex]?.focus();
   if (nextIndex !== currentIndex) selectIndex?.(nextIndex);
-}
-
-export function StateBarMonitoredBadge({ productConversationId }: { productConversationId: string | undefined }) {
-  const { rows } = useProductConversationList();
-  const monitored = productConversationId !== undefined
-    && rows.some((row) => row.product_conversation_id === productConversationId && row.monitored);
-  if (!monitored) return null;
-  return (
-    <Link
-      to="/global"
-      className="statebar-monitored"
-      title="Ember is monitoring this conversation and directs its work. Open Ember."
-    >
-      Ember is handling this
-    </Link>
-  );
-}
-
-export function StateBarPrBadge({ pr }: { pr: PrStatusResponse }) {
-  if (!pr.url) return null;
-  const stopPropagation = (event: ReactMouseEvent<HTMLAnchorElement>) => {
-    event.stopPropagation();
-  };
-  return (
-    <span className="pr-control">
-      <a
-        href={pr.url}
-        target="_blank"
-        rel="noreferrer"
-        className={prBadgeClass(pr)}
-        aria-label={`${prBadgeLabel(pr)}${pr.title ? ` · ${pr.title}` : ''}`}
-        title={prTooltip(pr)}
-        onClick={stopPropagation}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.stopPropagation();
-          }
-        }}
-      >
-        {prBadgeLabel(pr)}
-      </a>
-    </span>
-  );
 }
 
 function summarizeRepo(pr: { repo_owner: string; repo_name: string }): string {

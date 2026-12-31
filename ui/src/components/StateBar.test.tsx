@@ -4,6 +4,8 @@ import type { ComponentProps } from 'react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { ConversationPrStatusHandle } from '../hooks/useConversationPrStatus';
 import { StateBar } from './StateBar';
+import * as conversationList from '../conversation/productConversationList';
+import { requestActivePrSelectorOpen } from './activePrSelectorIntent';
 import type { Reminder } from '../generated/Reminder';
 import type { ReminderOverview } from '../generated/ReminderOverview';
 import { formatReminderWakeTime } from '../reminders/reminderTime';
@@ -652,92 +654,54 @@ function mockPrStatus(status: Partial<PrStatusResponse>): PrStatusResponse {
   };
 }
 
-describe('StateBar PR badge', () => {
-  it.each([
-    [{ display_state: 'merged', check_state: 'passing' }, /#12 merged/i, 'pr-badge--merged'],
-    [{ display_state: 'open', check_state: 'passing' }, /#12 checks ✓/i, 'pr-badge--passing'],
-    [{ display_state: 'open', check_state: 'pending' }, /#12 checks \.\.\./i, 'pr-badge--pending'],
-    [{ display_state: 'draft', check_state: 'pending' }, /#12 draft/i, 'pr-badge--pending'],
-    [{ display_state: 'open', check_state: 'failing' }, /#12 checks ✗/i, 'pr-badge--failing'],
-    [{ display_state: 'closed', check_state: 'unknown' }, /#12 closed/i, 'pr-badge--failing'],
-    [{ display_state: 'open', check_state: 'unknown' }, /^#12$/i, 'pr-badge--unknown'],
-  ] as const)('renders %s as %s', async (state, label, className) => {
-    renderStateBar({ prStatus: mockPrStatus({
-      found: true,
-      number: 12,
-      title: 'Add PR tracking',
-      url: 'https://github.com/scottopell/phoenix-ide/pull/12',
-      state: state.display_state.toUpperCase(),
-      draft: state.display_state === 'draft',
-      base: 'main',
-      head: 'task-123-pr-status',
-      display_state: state.display_state,
-      check_state: state.check_state,
-    }) });
-
-    const badge = await screen.findByRole('link', { name: /#12.*Add PR tracking/i });
-    expect(badge).toHaveTextContent(label);
-    expect(badge).toHaveClass('pr-badge', className);
-    expect(badge).toHaveAttribute('href', 'https://github.com/scottopell/phoenix-ide/pull/12');
-    expect(badge).toHaveAttribute('target', '_blank');
-    expect(badge).toHaveAttribute('rel', 'noreferrer');
-    expect(badge.getAttribute('title')).toContain('Add PR tracking');
-  });
-
-  it('renders no badge when gh finds no PR', async () => {
-    renderStateBar({ prStatus: mockPrStatus({ found: false }) });
-
-    expect(screen.queryByText(/^#\d+/)).not.toBeInTheDocument();
-  });
-
-  it('renders a compact gh authentication hint when status is unavailable', async () => {
+describe('StateBar ordinary chrome', () => {
+  it.each([false, true])('does not present GitHub authentication hints (compact=%s)', (compact) => {
+    setMobileViewport(compact);
     renderStateBar({ prStatus: mockPrStatus({ found: false, unavailable_reason: 'not_authenticated' }) });
+    if (compact) fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!);
 
-    expect(screen.getByText('gh auth')).toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: /^#\d+/ })).not.toBeInTheDocument();
-  });
-
-  it('does not fetch PR status itself for conversations without a branch', async () => {
-    renderStateBar({ conversation: makeConversation({ branch_name: null, base_branch: null }) });
-
-    await waitFor(() => expect(screen.getAllByText('track-pr-status')).not.toHaveLength(0));
+    expect(screen.queryByText('gh auth')).not.toBeInTheDocument();
     expect(api.getPrStatus).not.toHaveBeenCalled();
   });
 
-  it('renders PR status as a direct PR link instead of an inline popover trigger', async () => {
-    renderStateBar({ prStatus: mockPrStatus({
-      found: true,
-      number: 12,
-      title: 'Fix CI',
-      url: 'https://github.com/scottopell/phoenix-ide/pull/12',
-      state: 'OPEN',
-      draft: false,
-      base: 'main',
-      head: 'task-123-pr-status',
-      display_state: 'open',
-      check_state: 'failing',
-      check_summary: {
-        passing: 1,
-        pending: 0,
-        failing: 1,
-        skipped: 0,
-        unknown: 0,
-        failing_names: ['test'],
-        pending_names: [],
-      },
-      feedback_summary: { total: 2, unresolved: 2, feedback_status: 'open', items: [], coverage: [] },
-    }) });
-
-    const badge = await screen.findByRole('link', { name: /#12 checks ✗/i });
-    expect(badge).toHaveClass('pr-badge', 'pr-badge--failing');
-    expect(badge).toHaveAttribute('href', 'https://github.com/scottopell/phoenix-ide/pull/12');
-    expect(badge).toHaveAttribute('target', '_blank');
-    expect(badge).toHaveAttribute('rel', 'noreferrer');
-    expect(badge.getAttribute('title')).toContain('Fix CI');
-    expect(screen.queryByRole('dialog', { name: /PR CI monitoring/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Auto-fix CI & address comments/i })).not.toBeInTheDocument();
-    expect(api.createPrAutoFixContext).not.toHaveBeenCalled();
+  it.each([false, true])('links to Ember even without branch or PR data (compact=%s)', (compact) => {
+    setMobileViewport(compact);
+    const id = 'monitored-product';
+    const list = vi.spyOn(conversationList, 'useProductConversationList').mockReturnValue({
+      ...conversationList.getProductConversationListSnapshot(),
+      rows: [{
+        product_conversation_id: id,
+        canonical_route: `/product-conversations/${id}`,
+        canonical_root: { transcript_row_id: 'conv-1', slug: 'track-pr-status', title: 'Track PR status' },
+        lifecycle: { state: 'open', close_action: { availability: 'available' } },
+        latest_transcript_row_id: 'conv-1',
+        updated_at: '2026-01-01T00:00:00Z',
+        presentation: { kind: 'state', display_name: 'Track PR status', presentation_mode: 'idle' },
+        read_state: { state: 'read' },
+        cached_pr: null,
+        monitored: true,
+        question_with_coordinator_since: null,
+        work_in_flight: false,
+        attention: null,
+      }],
+    });
+    try {
+      renderStateBar({ conversation: makeConversation({ product_conversation_id: id, branch_name: null, base_branch: null }) });
+      if (compact) fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!);
+      expect(screen.getByRole('link', { name: 'Ember is handling this' })).toHaveAttribute('href', '/global');
+    } finally {
+      list.mockRestore();
+    }
   });
+});
+
+describe('StateBar fallback active-PR selector', () => {
+  it('still opens the fallback dialog through the WorkActions intent', () => {
+    renderStateBar({ prStatus: mockPrStatus({ found: true, selection: makeSelection() }) });
+    act(() => requestActivePrSelectorOpen());
+    expect(screen.getByRole('dialog', { name: /choose active pull request/i })).toBeInTheDocument();
+  });
+
   it('shows pinned selector choice and can resume automatic inference', async () => {
     const selection = makeSelection({ active_pr: { pr: { repo_owner: 'o', repo_name: 'r', pr_number: 12 }, provenance: 'pinned' } });
     const handle = makePrStatusHandle(mockPrStatus({ found: true, number: 12, url: 'https://github.com/scottopell/phoenix-ide/pull/12', display_state: 'open' }), selection);
@@ -1335,7 +1299,7 @@ describe('StateBar status line priorities', () => {
   });
   afterEach(() => { vi.mocked(Date.now).mockRestore(); });
 
-  it('puts state, context, next wake and PR identity on the desktop primary lines, model behind details', async () => {
+  it('puts state, context, next wake and fallback PR selection on the desktop primary lines, model behind details', async () => {
     renderStateBar({
       ...working,
       prStatus: mockPrStatus({
@@ -1354,7 +1318,7 @@ describe('StateBar status line priorities', () => {
     expect(context.compareDocumentPosition(wakeItem) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     const left = document.querySelector<HTMLElement>('#state-bar-left')!;
-    expect(within(left).getByRole('link', { name: /#12 checks ✓/ })).toBeVisible();
+    expect(within(left).queryByRole('link', { name: /#12 checks ✓/ })).not.toBeInTheDocument();
     expect(left.querySelector('.active-pr-selector-trigger')).toBeVisible();
 
     expect(modelControl()).toBeNull();
@@ -2042,7 +2006,7 @@ describe('StateBar working-phase indicators', () => {
 });
 
 describe('StateBar desktop identity layout', () => {
-  it('shows human conversation and project identity with explicit branch labels and PR authority', async () => {
+  it('keeps conversation identity without branch, base, or PR decoration', () => {
     renderStateBar({
       prStatus: mockPrStatus({
         found: true,
@@ -2062,11 +2026,11 @@ describe('StateBar desktop identity layout', () => {
     expect(screen.getByText('Work')).toBeInTheDocument();
     expect(screen.queryByText('phoenix-ide')).not.toBeInTheDocument();
     expect(screen.getByText('Task branch')).toBeInTheDocument();
-    expect(screen.getAllByText('Branch')).toHaveLength(1);
-    expect(screen.getByText('task-123-pr-status')).toBeInTheDocument();
-    expect(screen.getByText('from')).toBeInTheDocument();
-    expect(screen.getByText('main')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /#12 checks ✓/i })).toBeInTheDocument();
+    expect(screen.queryByText('Branch')).not.toBeInTheDocument();
+    expect(screen.queryByText('task-123-pr-status')).not.toBeInTheDocument();
+    expect(screen.queryByText('from')).not.toBeInTheDocument();
+    expect(screen.queryByText('main')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /#12/i })).not.toBeInTheDocument();
     expect(screen.getAllByText('track-pr-status')).not.toHaveLength(0);
   });
 
@@ -2083,12 +2047,12 @@ describe('StateBar desktop identity layout', () => {
       }),
     });
 
-    expect(screen.getAllByText('Branch')).toHaveLength(2);
+    expect(screen.getAllByText('Branch')).toHaveLength(1);
     expect(screen.getByText('Existing branch')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Details' }));
     expect(screen.getByText('Claude-Sonnet-5')).toBeInTheDocument();
-    expect(screen.getByText('feature/existing-branch')).toBeInTheDocument();
-    expect(screen.getByText('develop')).toBeInTheDocument();
+    expect(screen.queryByText('feature/existing-branch')).not.toBeInTheDocument();
+    expect(screen.queryByText('develop')).not.toBeInTheDocument();
   });
   it('prefers worktree_path for desktop project tooltip metadata', () => {
     renderStateBar({
@@ -2173,7 +2137,7 @@ describe('StateBar mobile layout', () => {
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expected);
   });
 
-  it('renders work task, branch, PR, context, cwd copy, model, and file action without base branch', () => {
+  it('keeps task, context, cwd copy, model and files without branch or PR decoration', () => {
     const onOpenFiles = vi.fn();
     renderStateBar({
       onOpenFiles,
@@ -2202,15 +2166,15 @@ describe('StateBar mobile layout', () => {
     expect(screen.getByText('Work')).toBeInTheDocument();
     expect(screen.getByText(/Task branch/i)).toBeInTheDocument();
     expect(screen.getByText('Track PR status')).toBeInTheDocument();
-    expect(screen.getByText('task-123-pr-status')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /#12 checks ✓/i })).toBeInTheDocument();
+    expect(screen.queryByText('task-123-pr-status')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /#12/i })).not.toBeInTheDocument();
     expect(screen.getByText('170k / 200k')).toBeInTheDocument();
     expect(screen.getByText('claude-sonnet-5-5')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /copy full working directory/i })).toBeInTheDocument();
     expect(screen.queryByText('main')).not.toBeInTheDocument();
   });
 
-  it('renders branch mode branch identity without task title or base branch', () => {
+  it('keeps Branch mode guidance without branch or base names', () => {
     renderStateBar({
       conversation: makeConversation({
         conv_mode_label: 'Branch',
@@ -2225,7 +2189,7 @@ describe('StateBar mobile layout', () => {
 
     expect(screen.getByTitle(/Branch mode/i)).toHaveTextContent('Branch');
     expect(screen.getByText(/Existing branch/i)).toBeInTheDocument();
-    expect(screen.getByText('feature/existing-branch')).toBeInTheDocument();
+    expect(screen.queryByText('feature/existing-branch')).not.toBeInTheDocument();
     expect(screen.queryByText('Track PR status')).not.toBeInTheDocument();
     expect(screen.queryByText('develop')).not.toBeInTheDocument();
   });

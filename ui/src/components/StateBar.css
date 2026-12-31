@@ -235,7 +235,7 @@
   gap: 1px;
 }
 
-/* On narrow panes the state reason gives way to the PR badge and selector: its
+/* On narrow panes the state reason gives way to the fallback PR selector: its
    grid lets the right side shrink to a short reason and the elapsed counter. */
 #state-bar-left:has(.statebar-pr-slot) {
   flex-basis: 190px;
@@ -507,63 +507,10 @@
   flex-shrink: 100;
 }
 
-.git-branch-block,
-.git-base-block,
 .statebar-pr-slot {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
   min-width: 0;
-}
-
-/* When the second line is short, give up base, then task title, then label
-   before the branch name, so what remains is readable. */
-.git-branch-block,
-.git-base-block {
-  overflow: hidden;
-}
-
-.git-base-block {
-  flex-shrink: 10000;
-}
-
-.git-label {
-  color: var(--text-muted);
-  font-size: 10px;
-  white-space: nowrap;
-}
-
-.git-branch-block .git-label {
-  min-width: 0;
-  flex-shrink: 10000;
-  overflow: hidden;
-}
-
-.git-base,
-.git-branch {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  white-space: nowrap;
-}
-
-.git-base {
-  overflow: hidden;
-  color: var(--text-secondary);
-  text-overflow: ellipsis;
-}
-
-.git-branch {
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 220px;
-}
-
-/* PR identity outranks the task title and branch for the second line's width. */
-.statebar-pr-slot {
-  flex: none;
-  max-width: 100%;
-  overflow: visible;
 }
 
 .pr-badge {
@@ -607,18 +554,6 @@
 .pr-badge:hover {
   text-decoration: none;
   filter: brightness(1.15);
-}
-
-.pr-control {
-  position: relative;
-  display: inline-flex;
-}
-
-.pr-hint {
-  font-size: 10px;
-  color: var(--text-muted);
-  opacity: 0.75;
-  white-space: nowrap;
 }
 
 .statebar-project {
@@ -1057,8 +992,7 @@
     color: var(--text-muted);
   }
 
-  .statebar-mobile-path,
-  .statebar-mobile-branch {
+  .statebar-mobile-path {
     font-family: var(--font-mono);
   }
 
@@ -1192,8 +1126,7 @@
     max-width: calc(100vw - 92px);
   }
 
-  .active-pr-selector,
-  .statebar-mobile-pr {
+  .active-pr-selector {
     width: 100%;
     max-width: 100%;
   }
@@ -1207,6 +1140,10 @@
 }
 
 /* Marks a conversation Ember is monitoring; links to Ember. */
+.statebar-mobile-section .statebar-monitored {
+  align-self: flex-start;
+}
+
 .statebar-monitored {
   flex: none;
   padding: 1px 8px;

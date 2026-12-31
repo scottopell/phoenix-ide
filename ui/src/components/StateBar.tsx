@@ -43,11 +43,9 @@ import { AccessPlanField } from "./AccessPlanField";
 import "./StateBar.css";
 import { defaultAccessPlan, modelPlanNames, resolvePlanRoute, upgradeAccessPlan } from "../accessPlans";
 import { derivePrRailAvailability } from './prRailAvailability';
-import { unavailablePrHint } from "./prBadge";
+import { useProductConversationList } from "../conversation/productConversationList";
 import {
   ActivePrSelector,
-  StateBarMonitoredBadge,
-  StateBarPrBadge,
   handleChoiceGroupKeyDown,
 } from "./StateBarPrControls";
 
@@ -309,6 +307,22 @@ function StatusLabelText({ id, label, compact = false }: { id?: string; label: S
  *  shared config) because the StateBar is the sole consumer; if a
  *  second consumer materialises this should move to `config.ts`. */
 const HEARTBEAT_WATCHDOG_SECONDS = 35;
+
+function StateBarMonitoredBadge({ productConversationId }: { productConversationId: string | undefined }) {
+  const { rows } = useProductConversationList();
+  const monitored = productConversationId !== undefined
+    && rows.some((row) => row.product_conversation_id === productConversationId && row.monitored);
+  if (!monitored) return null;
+  return (
+    <Link
+      to="/global"
+      className="statebar-monitored"
+      title="Ember is monitoring this conversation and directs its work. Open Ember."
+    >
+      Ember is handling this
+    </Link>
+  );
+}
 
 export function StateBar({
   displayName,
@@ -1041,17 +1055,8 @@ export function StateBar({
     }
   };
 
-  const baseBranch = identity?.branch.base ?? null;
-  const branchName = identity?.branch.active ?? null;
   const taskTitle = identity?.taskTitle ?? null;
   const projectName = identity?.projectLabel ?? null;
-  const prStatus =
-    prStatusHandle?.state.status === "ready" ? prStatusHandle.state.prStatus : null;
-  const prLoading = prStatusHandle?.state.status === "loading";
-  const prHint =
-    prStatus && !prStatus.found
-      ? unavailablePrHint(prStatus.unavailable_reason)
-      : null;
   const prRailAvailability = prStatusHandle
     ? derivePrRailAvailability(prStatusHandle, usesCompactLayout)
     : null;
@@ -1077,28 +1082,10 @@ export function StateBar({
       )
     ),
   );
-  const prStatusContent = (
-    <>
-      <StateBarMonitoredBadge productConversationId={conversation?.product_conversation_id} />
-      {prStatus && prStatus.found && prStatus.url && <StateBarPrBadge pr={prStatus} />}
-      {!workActionsPrRailOwnsSelection && prStatusHandle && (
-        <ActivePrSelector key={conversation?.id} handle={prStatusHandle} />
-      )}
-      {prHint && !prLoading && (
-        <span
-          className="pr-hint"
-          title="Install and authenticate GitHub CLI to enable PR tracking"
-        >
-          {prHint}
-        </span>
-      )}
-    </>
-  );
-  const hasPrContent = Boolean(
-    (prStatus?.found && prStatus.url)
-    || (!workActionsPrRailOwnsSelection && selectorHasContent)
-    || (prHint && !prLoading),
-  );
+  const prSelector = !workActionsPrRailOwnsSelection && prStatusHandle && selectorHasContent
+    ? <ActivePrSelector key={conversation?.id} handle={prStatusHandle} />
+    : null;
+  const secondaryTaskTitle = taskTitle !== identity?.title ? taskTitle : null;
 
   const modelDialog = pickerOpen
     && pickerConversationId === conversation?.id
@@ -1471,21 +1458,12 @@ export function StateBar({
                     </span>
                   </div>
                 )}
+                <StateBarMonitoredBadge productConversationId={conversation.product_conversation_id} />
               </section>
 
-              {branchName && (
-                <section
-                  className="statebar-mobile-section"
-                  aria-label="Branch and pull request"
-                >
-                  <span className="statebar-mobile-label">Branch</span>
-                  <code
-                    className="statebar-mobile-value statebar-mobile-branch"
-                    title={branchName}
-                  >
-                    {branchName}
-                  </code>
-                  <span className="statebar-mobile-pr">{prStatusContent}</span>
+              {prSelector && (
+                <section className="statebar-mobile-section" aria-label="Active pull request">
+                  {prSelector}
                 </section>
               )}
 
@@ -1592,31 +1570,17 @@ export function StateBar({
                   </span>
                 )}
                 <span className="statebar-desktop-mode-detail" title={modeHelp}>{modeDetail}</span>
+                <StateBarMonitoredBadge productConversationId={conversation.product_conversation_id} />
               </div>
 
-              {(taskTitle || branchName || hasPrContent) && (
+              {(secondaryTaskTitle || prSelector) && (
                 <div className="statebar-line2">
-                  {taskTitle && taskTitle !== identity?.title && (
-                    <span
-                      className="statebar-task-title"
-                      title={taskTitle}
-                    >
-                      {taskTitle}
+                  {secondaryTaskTitle && (
+                    <span className="statebar-task-title" title={secondaryTaskTitle}>
+                      {secondaryTaskTitle}
                     </span>
                   )}
-                  {branchName && (
-                    <span className="git-branch-block" title={branchName}>
-                      <span className="git-label">Branch</span>
-                      <span className="git-branch">{branchName}</span>
-                    </span>
-                  )}
-                  {branchName && baseBranch && (
-                    <span className="git-base-block" title={baseBranch}>
-                      <span className="git-label">from</span>
-                      <span className="git-base">{baseBranch}</span>
-                    </span>
-                  )}
-                  {hasPrContent && <span className="statebar-pr-slot">{prStatusContent}</span>}
+                  {prSelector && <span className="statebar-pr-slot">{prSelector}</span>}
                 </div>
               )}
             </>

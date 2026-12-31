@@ -14,10 +14,7 @@
 --   - Explicit active-PR selection, including inferred versus pinned provenance.
 --   - Compatibility primary-PR projection for unmigrated singular surfaces.
 --   - Active-PR-targeted stale/fresh response semantics.
---   - Alignment between the StateBar PR identity (the PR badge surface) and the
---     auto-fix target rendered by the work actions bar: the StateBar shows the
---     PR identity, the work actions bar shows the Address-CI auto-fix
---     affordance, and they must target the same explicit active PR.
+--   - The StateBar fallback selector and Work Actions share the explicit active PR.
 --   - Bounded, non-fatal PR refresh at Close-triggered retirement boundaries.
 --
 -- Excludes:
@@ -321,8 +318,7 @@ entity PrAutoFixContextResult {
 }
 
 -- Observable work-actions-bar auto-fix affordance derived from a PR status
--- result. The StateBar renders PR identity; this affordance is the Address-CI
--- control rendered by the work actions bar.
+-- result. This affordance is the Address-CI control rendered by Work Actions.
 entity PrAutoFixAffordanceResult {
     status: PrStatusResult
     affordance: PrAutoFixAffordance
@@ -858,7 +854,7 @@ deferred PrFeedbackFreshnessAdvisory
     -- AND PR feedback changed since Phoenix last captured agent-facing PR
     -- remediation context, a compact advisory count marker (`{N} new` or
     -- `{N} edited`) is shown near the Address-CI Work Action. PR feedback freshness
-    -- is NOT the StateBar branch-health signal and it never blocks Close,
+    -- is not branch health and never blocks Close,
     -- retirement inspection, retirement, or ordinary
     -- conversation use. The advisory composes the PrStatusResult freshness
     -- metadata modelled above with a feedback-identity comparison against the
