@@ -10510,6 +10510,19 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
         &state.runtime,
         &project,
         &input,
+        &roots
+            .iter()
+            .map(|root| {
+                (
+                    match root.kind {
+                        ProjectRootKind::GitCheckout => "git_checkout",
+                        ProjectRootKind::Directory => "directory",
+                    }
+                    .to_string(),
+                    root.location.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
         Some(&capture),
     )
     .await
@@ -10975,6 +10988,27 @@ async fn managed_project_real_browser_first_response() {
         .await
         .unwrap();
     });
+    let parent_entries = |path: &std::path::Path| -> Vec<std::ffi::OsString> {
+        let mut entries: Vec<_> = std::fs::read_dir(path)
+            .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+            .unwrap_or_default();
+        entries.sort();
+        entries
+    };
+    let initial_parent_entries = parent_entries(&parent);
+    let git_snapshot = |path: &std::path::Path, args: &[&str]| {
+        let output = phoenix_core::git::test_command(&[])
+            .args(args)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let initial_worktrees: Vec<_> = [&first, &second]
+        .into_iter()
+        .map(|path| git_snapshot(path, &["worktree", "list", "--porcelain"]))
+        .collect();
     eprintln!("managed journey: launch browser");
     let mut child = tokio::process::Command::new("node")
         .arg(workspace.join("ui/scripts/managed-project-journey.mjs"))
@@ -10995,6 +11029,174 @@ async fn managed_project_real_browser_first_response() {
         .unwrap();
     let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
+    for index in 0..3 {
+        line.clear();
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(180),
+            stdout.read_line(&mut line),
+        )
+        .await
+        .expect("rejection witness timed out")
+        .unwrap();
+        let marker: serde_json::Value = serde_json::from_str(&line).expect("rejection marker");
+        assert_eq!(marker["phase"], "managed-rejection");
+        assert_eq!(marker["index"], index);
+        let request = marker["requestId"].as_str().unwrap();
+        for (table, query) in [
+            ("product_creation_jobs", "SELECT count(*) FROM product_creation_jobs WHERE request_id=?1"),
+            ("product_creation_projects", "SELECT count(*) FROM product_creation_projects WHERE request_id=?1"),
+            ("product_creation_project_roots", "SELECT count(*) FROM product_creation_project_roots WHERE request_id=?1"),
+            ("managed_project_members", "SELECT count(*) FROM managed_project_members WHERE request_id=?1"),
+            ("product_creation_source_identities", "SELECT count(*) FROM product_creation_source_identities WHERE request_id=?1"),
+            ("product_creation_initial_execution_receipts", "SELECT count(*) FROM product_creation_initial_execution_receipts WHERE request_id=?1"),
+            ("product_creation_resource_reservations", "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1"),
+        ] {
+            let count: i64 =
+                sqlx::query_scalar(query)
+                    .bind(request)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(count, 0, "unexpected {table} for rejected request");
+        }
+        let worktree_identities: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_worktree_identities i JOIN product_creation_resource_reservations r ON r.id=i.reservation_id WHERE r.request_id=?1")
+            .bind(request).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(worktree_identities, 0);
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(parent_entries(&parent), initial_parent_entries);
+        for (ordinal, original) in [&first, &second].into_iter().enumerate() {
+            let unavailable =
+                std::path::PathBuf::from(format!("{}.unavailable", original.display()));
+            let path = if ordinal == index {
+                &unavailable
+            } else {
+                original
+            };
+            assert!(
+                git_snapshot(path, &["status", "--porcelain", "--untracked-files=all"]).is_empty()
+            );
+            assert_eq!(
+                git_snapshot(path, &["worktree", "list", "--porcelain"]).replace(
+                    &unavailable.to_string_lossy().to_string(),
+                    &original.to_string_lossy()
+                ),
+                initial_worktrees[ordinal]
+            );
+        }
+        let mut shared_actual = shared.clone();
+        if index == 2 {
+            shared_actual = std::path::PathBuf::from(format!("{}.unavailable", shared.display()));
+        }
+        assert_eq!(
+            std::fs::read_to_string(shared_actual.join("sentinel")).unwrap(),
+            "shared sentinel"
+        );
+        assert_eq!(
+            parent_entries(&shared_actual),
+            vec![std::ffi::OsString::from("sentinel")]
+        );
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"continue\n")
+            .await
+            .unwrap();
+    }
+    line.clear();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        stdout.read_line(&mut line),
+    )
+    .await
+    .expect("lost acceptance timed out")
+    .unwrap();
+    let lost: serde_json::Value = serde_json::from_str(&line).expect("lost acceptance marker");
+    assert_eq!(lost["phase"], "managed-accepted-lost");
+    let lost_request = lost["requestId"].as_str().unwrap();
+    let project_id = lost["projectId"].as_str().unwrap();
+    let captured: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(lost_request).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(
+        captured,
+        vec![
+            ("git_checkout".into(), first.to_string_lossy().into_owned()),
+            ("git_checkout".into(), second.to_string_lossy().into_owned()),
+            ("directory".into(), shared.to_string_lossy().into_owned()),
+        ]
+    );
+    let changed = format!("{}-changed", second.display());
+    assert_eq!(
+        sqlx::query("UPDATE named_project_roots SET location=?1 WHERE project_id=?2 AND ordinal=1")
+            .bind(&changed)
+            .bind(project_id)
+            .execute(db.pool())
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"continue\n")
+        .await
+        .unwrap();
+    line.clear();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        stdout.read_line(&mut line),
+    )
+    .await
+    .expect("exact replay timed out")
+    .unwrap();
+    let replayed: serde_json::Value = serde_json::from_str(&line).expect("replay marker");
+    assert_eq!(replayed["phase"], "managed-replayed");
+    assert_eq!(replayed["requestId"], lost["requestId"]);
+    assert_eq!(replayed["productId"], lost["productId"]);
+    for (table, query) in [
+        (
+            "product_creation_jobs",
+            "SELECT count(*) FROM product_creation_jobs WHERE request_id=?1",
+        ),
+        (
+            "product_creation_projects",
+            "SELECT count(*) FROM product_creation_projects WHERE request_id=?1",
+        ),
+        (
+            "managed_project_members",
+            "SELECT count(*) FROM managed_project_members WHERE request_id=?1",
+        ),
+    ] {
+        let count: i64 = sqlx::query_scalar(query)
+            .bind(lost_request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "duplicate or missing {table} after replay");
+    }
+    let after: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(lost_request).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(after, captured);
+    assert_eq!(
+        sqlx::query("UPDATE named_project_roots SET location=?1 WHERE project_id=?2 AND ordinal=1")
+            .bind(second.to_string_lossy().as_ref())
+            .bind(project_id)
+            .execute(db.pool())
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"continue\n")
+        .await
+        .unwrap();
+    line.clear();
     phoenix_time::timer::timeout(
         std::time::Duration::from_secs(180),
         stdout.read_line(&mut line),
@@ -11006,6 +11208,7 @@ async fn managed_project_real_browser_first_response() {
     let marker: serde_json::Value = serde_json::from_str(&line).expect("first response marker");
     assert_eq!(marker["phase"], "managed-first-response");
     let request_id = marker["requestId"].as_str().unwrap();
+    assert_eq!(request_id, lost_request);
     let job = db
         .get_product_creation_job(request_id)
         .await
@@ -11029,6 +11232,36 @@ async fn managed_project_real_browser_first_response() {
         .await
         .unwrap();
     let plan = db.managed_project_plan(request_id).await.unwrap();
+    let mut expected_parent_entries = initial_parent_entries.clone();
+    expected_parent_entries.push(
+        std::path::Path::new(&managed_root)
+            .file_name()
+            .unwrap()
+            .to_os_string(),
+    );
+    expected_parent_entries.sort();
+    assert_eq!(
+        std::path::Path::new(&managed_root).parent(),
+        Some(parent.as_path())
+    );
+    assert!(std::path::Path::new(&managed_root).is_dir());
+    assert_eq!(parent_entries(&parent), expected_parent_entries);
+    for (ordinal, source) in [&first, &second].into_iter().enumerate() {
+        let after = git_snapshot(source, &["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            after
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            initial_worktrees[ordinal]
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count()
+                + 1,
+            "exact replay must not create another linked worktree"
+        );
+    }
+
     let first_exposure = plan
         .roots()
         .iter()
@@ -11321,6 +11554,12 @@ async fn managed_project_real_browser_first_response() {
     }
     std::fs::write(root.join("edit-restart.json"), serde_json::to_vec(&serde_json::json!({
         "conversation": runtime_id,
+        "request": lost_request,
+        "product": lost["productId"],
+        "project": project_id,
+        "roots": captured,
+        "managed_root": managed_root,
+        "parent_entry_count": initial_parent_entries.len() + 1,
         "checkout": std::path::Path::new(&managed_root).join(&second_exposure),
         "first_checkout": std::path::Path::new(&managed_root).join(&first_exposure),
         "retained": std::path::Path::new(&edit_outcomes[1].2).join(format!(".phoenix-edit-{}", edit_outcomes[1].1)),
@@ -11350,6 +11589,49 @@ async fn managed_edit_journey_restart_recovery() {
         .unwrap();
     #[cfg(target_os = "macos")]
     let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    let request = marker["request"].as_str().unwrap();
+    let product = marker["product"].as_str().unwrap();
+    let saved_roots: Vec<(String, String)> =
+        serde_json::from_value(marker["roots"].clone()).unwrap();
+    let roots: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(request).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(roots, saved_roots);
+    let acceptance: (String, String, String, String, String) = sqlx::query_as("SELECT j.product_conversation_id, j.status, j.published_conversation_id, p.project_id, j.objective FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id=j.request_id WHERE j.request_id=?1")
+        .bind(request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        acceptance,
+        (
+            product.into(),
+            "published".into(),
+            conversation.into(),
+            marker["project"].as_str().unwrap().into(),
+            "Analyze the managed Project journey.".into()
+        )
+    );
+    for query in [
+        "SELECT count(*) FROM product_creation_jobs WHERE request_id=?1",
+        "SELECT count(*) FROM product_creation_projects WHERE request_id=?1",
+        "SELECT count(*) FROM managed_project_members WHERE request_id=?1",
+    ] {
+        let count: i64 = sqlx::query_scalar(query)
+            .bind(request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+    let managed_root = db
+        .verify_published_managed_project_workspace(request)
+        .await
+        .unwrap();
+    assert_eq!(managed_root, marker["managed_root"].as_str().unwrap());
+    let parent = std::path::Path::new(&managed_root).parent().unwrap();
+    assert_eq!(
+        std::fs::read_dir(parent).unwrap().count(),
+        usize::try_from(marker["parent_entry_count"].as_u64().unwrap()).unwrap()
+    );
+    assert!(std::path::Path::new(&managed_root).is_dir());
+    eprintln!("managed journey: fresh-process acceptance, captured roots and workspace verified");
     let provider = std::sync::Arc::new(ManagedJourneyLlm {
         expected_read: "second sentinel",
         ..Default::default()
@@ -11380,6 +11662,19 @@ async fn managed_edit_journey_restart_recovery() {
         .await
         .unwrap();
     });
+    let observation = reqwest::Client::new()
+        .get(format!(
+            "http://{address}/api/product-conversations/creation/{request}"
+        ))
+        .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(observation.status(), reqwest::StatusCode::OK);
+    let observation: serde_json::Value = observation.json().await.unwrap();
+    assert_eq!(observation["kind"], "published");
+    assert_eq!(observation["request_id"], request);
+    assert_eq!(observation["product_conversation_id"], product);
     let url =
         format!("http://{address}/api/managed-projects/conversations/{conversation}/edit-recovery");
     assert_eq!(
@@ -11647,6 +11942,19 @@ async fn managed_opening_recovers_across_process_restart() {
                     &state.runtime,
                     &project,
                     &input,
+                    &roots
+                        .iter()
+                        .map(|root| {
+                            (
+                                match root.kind {
+                                    ProjectRootKind::GitCheckout => "git_checkout",
+                                    ProjectRootKind::Directory => "directory",
+                                }
+                                .to_string(),
+                                root.location.clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
                     Some(&capture),
                 )
                 .await
@@ -11775,6 +12083,19 @@ async fn managed_opening_recovers_across_process_restart() {
             &state.runtime,
             &project,
             &input,
+            &roots
+                .iter()
+                .map(|root| {
+                    (
+                        match root.kind {
+                            ProjectRootKind::GitCheckout => "git_checkout",
+                            ProjectRootKind::Directory => "directory",
+                        }
+                        .to_string(),
+                        root.location.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
             Some(&capture),
         )
         .await

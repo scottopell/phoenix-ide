@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, KeyboardEvent, ClipboardEvent, ChangeEvent, DragEvent } from 'react';
-import { ManagedProjects } from '../components/Projects/ManagedProjects';
+import { ManagedProjectRecoveryReview, ManagedProjects } from '../components/Projects/ManagedProjects';
 import { useNavigate } from 'react-router-dom';
 import { ImageAttachments } from '../components/ImageAttachments';
 import { ConversationSettings } from '../components/ConversationSettings';
@@ -437,7 +437,10 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
     try {
       if (action === 'cancel') await api.cancelProductConversationCreation(row.request_id);
       if (action === 'retry_delivery') await api.retryProductConversationDelivery(row.request_id);
-      if (action === 'delete') await api.deleteProductConversationCreation(row.request_id);
+      if (action === 'delete') {
+        await api.deleteProductConversationCreation(row.request_id);
+        conv.acknowledgeCreationDeletion(row.request_id);
+      }
     } catch (error) {
       setRecoveryActionErrors((errors) => ({
         ...errors,
@@ -536,6 +539,15 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
       <main className="new-conv-main" data-app-scroll-owner>
         <ProjectBlueprintQualification />
         <ManagedProjects key={conv.recoverySelectionVersion} onSelect={conv.selectManagedProject} />
+        {conv.missingRootRecovery && (
+          <section role="status" aria-label="Project restoration recovery">
+            <p>{conv.missingRootRecovery.guidance}</p>
+            <p>Original Project: {conv.missingRootRecovery.managedProjectId}</p>
+            <p>Saved roots: {conv.missingRootRecovery.expectedRoots.map((root) => root[1]).join(' · ')}</p>
+            <ManagedProjectRecoveryReview projectId={conv.missingRootRecovery.managedProjectId} expectedRoots={conv.missingRootRecovery.expectedRoots} />
+            <button type="button" disabled={conv.creating} onClick={() => void conv.retryMissingRoot()}>Retry original request</button>
+          </section>
+        )}
         {conv.recoverySelectionRequired && (
           <div role="alert">
             The original Project selection is not restored. Select a Project above before sending.

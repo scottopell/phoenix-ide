@@ -920,6 +920,7 @@ fn sqlx_from_db_error(error: crate::DbError) -> sqlx::Error {
         | crate::DbError::NamedCoordinatorOpeningPending
         | crate::DbError::NamedCoordinatorInputRejected
         | crate::DbError::CreationCustodyContended
+        | crate::DbError::ManagedProjectRecipeChanged
         | crate::DbError::ProductCreationIntentInvalid(_)
         | crate::DbError::ConversationAlreadyExists(_)
         | crate::DbError::MessageNotFound(_)

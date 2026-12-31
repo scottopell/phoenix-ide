@@ -5,6 +5,7 @@ import {
   clearActiveProductCreationRequestId,
   clearProductCreationRequest,
   parsePendingCreationRequest,
+  pauseProductCreationRequest,
   readProductCreationRequest,
   storeProductCreationRequest,
 } from './productCreationStore';
@@ -148,6 +149,47 @@ describe('product creation recovery records', () => {
     await storeProductCreationRequest(stored);
     expect(await readProductCreationRequest(request.request_id)).toEqual(stored);
     expect(parsePendingCreationRequest({ ...stored, managedProjectId: '' })).toBeNull();
+  });
+
+  it('persists accepted managed identity and captured recipe, including legacy requests without roots', async () => {
+    const request = { request_id: 'managed-request', cwd: '/repo', objective: 'original', model: 'm' };
+    const legacy = { version: 3 as const, kind: 'managed-accepted' as const, request, managedProjectId: 'project-1', productConversationId: 'product-1' };
+    const captured = { ...legacy, expectedRoots: [['git_checkout', '/repo'], ['git_checkout', '/other'], ['directory', '/shared']] as [string, string][] };
+    await storeProductCreationRequest(captured);
+    expect(await readProductCreationRequest(request.request_id)).toEqual(captured);
+    expect(parsePendingCreationRequest(legacy)).toEqual(legacy);
+    expect(parsePendingCreationRequest({ ...captured, managedProjectId: '' })).toBeNull();
+    expect(parsePendingCreationRequest({ ...captured, productConversationId: '' })).toBeNull();
+  });
+
+  it('does not let a delayed paused write replace accepted or cleared recovery state', async () => {
+    const request = { request_id: 'managed-request', cwd: '/repo', objective: 'original', model: 'm' };
+    const uncertain = { version: 3 as const, kind: 'uncertain' as const, request, managedProjectId: 'project-1' };
+    const paused = { ...uncertain, kind: 'paused' as const, expectedRoots: [['git_checkout', '/repo'], ['git_checkout', '/repo2'], ['directory', '/shared']] as [string, string][], guidance: 'Restore root' };
+    const accepted = { ...uncertain, kind: 'managed-accepted' as const, productConversationId: 'product-1' };
+    await storeProductCreationRequest(uncertain);
+    await pauseProductCreationRequest(paused);
+    expect(await readProductCreationRequest(request.request_id)).toEqual(paused);
+    await storeProductCreationRequest(accepted);
+    await expect(pauseProductCreationRequest(paused)).rejects.toThrow('recovery state changed');
+    expect(await readProductCreationRequest(request.request_id)).toEqual(accepted);
+    await clearProductCreationRequest(request.request_id);
+    await expect(pauseProductCreationRequest(paused)).rejects.toThrow('recovery state changed');
+    expect(await readProductCreationRequest(request.request_id)).toBeNull();
+  });
+
+  it('rejects a saved recipe without its managed Project identity', () => {
+    const request = { request_id: 'request-1', cwd: '/repo', objective: 'x', model: 'm' };
+    const expectedRoots = [['git_checkout', '/repo'], ['git_checkout', '/other'], ['directory', '/shared']];
+    expect(parsePendingCreationRequest({ version: 3, kind: 'uncertain', request, expectedRoots })).toBeNull();
+  });
+
+  it('does not discard malformed persisted recovery state', async () => {
+    records.set('request-1', { version: 3, kind: 'uncertain', request: { request_id: 'request-1' } });
+    activateProductCreationRequest('request-1');
+    await expect(readProductCreationRequest('request-1')).rejects.toThrow('Saved creation recovery state is invalid');
+    expect(activeProductCreationRequestId()).toBe('request-1');
+    expect(records.has('request-1')).toBe(true);
   });
 
   it('does not clear a newer request pointer when an older request completes', () => {

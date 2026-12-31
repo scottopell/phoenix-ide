@@ -205,12 +205,19 @@ async fn save(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedMemberRequest {
+    creation: crate::api::types::CreateProductConversationRequest,
+    expected_roots: Vec<(String, String)>,
+}
+
 #[cfg(unix)]
 async fn create_member(
     _owner: OwnerAuthenticated,
     State(state): State<AppState>,
     axum::extract::Path(project_id): axum::extract::Path<String>,
-    Json(request): Json<crate::api::types::CreateProductConversationRequest>,
+    Json(input): Json<ManagedMemberRequest>,
 ) -> Result<
     (
         StatusCode,
@@ -219,6 +226,18 @@ async fn create_member(
     super::AppError,
 > {
     use super::AppError;
+    let request = input.creation;
+    let expected_roots = input.expected_roots;
+    if expected_roots.len() != 3
+        || expected_roots[0].0 != "git_checkout"
+        || expected_roots[1].0 != "git_checkout"
+        || expected_roots[2].0 != "directory"
+        || expected_roots[0].1 != request.cwd
+    {
+        return Err(AppError::BadRequest(
+            "Invalid expected Project recipe".into(),
+        ));
+    }
     if enabled().is_err() {
         return Err(AppError::NotFound("managed Projects are disabled".into()));
     }
@@ -242,19 +261,46 @@ async fn create_member(
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?
     };
+    if !existing && project.is_none() {
+        return Err(AppError::TypedBadRequest { message: "Project is unavailable or archived. Review the original Project; this request may already have been accepted.".into(), error_type: "managed_recipe_changed".into() });
+    }
     let capture = if let Some(project) = project {
-        if supported(project.clone()).is_none() || project.roots[0].location != request.cwd {
-            return Err(AppError::BadRequest(
-                "Project root does not match the creation request".into(),
-            ));
+        let actual: Vec<(String, String)> = project
+            .roots
+            .iter()
+            .map(|root| {
+                (
+                    match root.kind {
+                        ProjectRootKind::GitCheckout => "git_checkout",
+                        ProjectRootKind::Directory => "directory",
+                    }
+                    .into(),
+                    root.location.clone(),
+                )
+            })
+            .collect();
+        if supported(project.clone()).is_none() || actual != expected_roots {
+            return Err(AppError::TypedBadRequest {
+                message: "Project recipe changed. Review the saved Project; this request remains bound to the original recipe and may already have been accepted.".into(),
+                error_type: "managed_recipe_changed".into(),
+            });
         }
         Some(
             tokio::task::spawn_blocking(move || {
+                let unavailable = || project.roots.iter().enumerate().find_map(|(index, root)| {
+                    if std::fs::metadata(&root.location).is_ok_and(|metadata| metadata.is_dir()) { return None; }
+                    let role = ["Git checkout 1", "Git checkout 2", "shared folder"][index];
+                    Some(AppError::TypedBadRequest { message: format!("{role} is unavailable on the server. Restore {} and retry this same request.", root.location), error_type: "managed_root_unavailable".into() })
+                });
+                if let Some(error) = unavailable() { return Err(error); }
                 crate::project_root_observation::validate_project_capture(&project)
+                    .map_err(|error| {
+                        unavailable().or_else(|| unavailable_root_error(&project))
+                            .unwrap_or(AppError::BadRequest(error))
+                    })
             })
             .await
-            .map_err(|error| AppError::Internal(error.to_string()))?
-            .map_err(|error| AppError::BadRequest(error.clone()))?,
+            .map_err(|error| AppError::Internal(error.to_string()))??,
         )
     } else {
         None
@@ -263,6 +309,7 @@ async fn create_member(
         state.runtime.as_ref(),
         &project_id,
         &request,
+        &expected_roots,
         capture.as_ref(),
     )
     .await?;
@@ -275,6 +322,44 @@ async fn create_member(
             },
         ),
     ))
+}
+
+#[cfg(unix)]
+fn unavailable_root_error(project: &ProjectBlueprint) -> Option<super::AppError> {
+    use super::AppError;
+    let validation = crate::project_root_observation::validate_blueprint(project).err()?;
+    unavailable_root_index(project, &validation).map(|index| {
+        let role = ["Git checkout 1", "Git checkout 2", "shared folder"][index];
+        AppError::TypedBadRequest {
+            message: format!(
+                "{role} is unavailable on the server. Restore {} and retry this same request.",
+                project.roots[index].location
+            ),
+            error_type: "managed_root_unavailable".into(),
+        }
+    })
+}
+
+#[cfg(unix)]
+fn unavailable_root_index(
+    project: &ProjectBlueprint,
+    error: &crate::project_root_observation::BlueprintValidationError,
+) -> Option<usize> {
+    use crate::project_root_observation::{BlueprintValidationError, RootObservation};
+    let BlueprintValidationError::Root { root, reason } = error else {
+        return None;
+    };
+    let index = project
+        .roots
+        .iter()
+        .position(|configured| configured.location == root.configured_location)?;
+    if reason.starts_with("read root directory: ") {
+        return Some(index);
+    }
+    let observed = crate::project_root_observation::observe_blueprint(project);
+    (project.roots[index].kind == ProjectRootKind::GitCheckout
+        && observed[index].observation == RootObservation::NonGitDirectory)
+        .then_some(index)
 }
 
 #[cfg(not(unix))]
@@ -319,6 +404,82 @@ mod tests {
             .ends_with("token-0"));
         assert!(older.next_before.is_none());
         assert!(newest.guidance.contains("?before=<next_before>"));
+    }
+
+    #[test]
+    fn empty_remaining_checkout_is_missing_but_other_invalid_roots_are_not() {
+        use crate::project_root_observation::{BlueprintValidationError, RootDiagnostic};
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let shared = temp.path().join("shared");
+        for path in [&first, &second, &shared] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let mut project = ProjectBlueprint {
+            id: "id".into(),
+            name: "name".into(),
+            roots: vec![
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::GitCheckout,
+                    location: first.to_str().unwrap().into(),
+                },
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::GitCheckout,
+                    location: second.to_str().unwrap().into(),
+                },
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::Directory,
+                    location: shared.to_str().unwrap().into(),
+                },
+            ],
+        };
+        assert_eq!(
+            unavailable_root_index(
+                &project,
+                &crate::project_root_observation::validate_blueprint(&project).unwrap_err()
+            ),
+            Some(0)
+        );
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&first)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(
+            unavailable_root_index(
+                &project,
+                &crate::project_root_observation::validate_blueprint(&project).unwrap_err()
+            ),
+            Some(1)
+        );
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&second)
+            .status()
+            .unwrap()
+            .success());
+        for (index, root) in project.roots.iter().enumerate() {
+            let error = BlueprintValidationError::Root {
+                root: RootDiagnostic {
+                    configured_location: root.location.clone(),
+                    resolved_path: None,
+                },
+                reason: "read root directory: injected permission denied".into(),
+            };
+            assert_eq!(unavailable_root_index(&project, &error), Some(index));
+        }
+        let invalid = BlueprintValidationError::Root {
+            root: RootDiagnostic {
+                configured_location: shared.to_str().unwrap().into(),
+                resolved_path: None,
+            },
+            reason: "configured non-Git directory is a Git checkout".into(),
+        };
+        assert_eq!(unavailable_root_index(&project, &invalid), None);
+        project.roots[2].location = first.to_str().unwrap().into();
+        assert!(unavailable_root_error(&project).is_none());
     }
 
     #[tokio::test]
@@ -379,7 +540,14 @@ mod tests {
             OwnerAuthenticated,
             State(state),
             axum::extract::Path("unused-project".into()),
-            Json(request),
+            Json(ManagedMemberRequest {
+                creation: request,
+                expected_roots: vec![
+                    ("git_checkout".into(), "/unused".into()),
+                    ("git_checkout".into(), "/unused-second".into()),
+                    ("directory".into(), "/unused-shared".into()),
+                ],
+            }),
         )
         .await;
         assert!(matches!(

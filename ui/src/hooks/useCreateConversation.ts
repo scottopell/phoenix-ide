@@ -4,11 +4,13 @@ import { subscribeModels } from '../modelsPoller';
 import type { ProductCreationWorkspace } from '../generated/ProductCreationWorkspace';
 import type { CreateProductConversationRequest, ImageData, ModelEffort, ModelsResponse, ProductConversationCreationObservation, RecentManagementRootSuggestion } from '../api';
 import type { DirStatus } from '../components/SettingsFields';
+import type { ManagedProject } from '../components/Projects/ManagedProjects';
 import {
   activeProductCreationRequestId,
   activateProductCreationRequest,
   clearProductCreationRequest,
   creationRequestId,
+  pauseProductCreationRequest,
   readProductCreationRequest,
   storeProductCreationRequest,
 } from '../productCreationStore';
@@ -75,6 +77,13 @@ function immutableCreationIntent(request: Omit<CreateProductConversationRequest,
   });
 }
 
+function acceptedCreation(active: PendingCreationRequest, productConversationId: string): PendingCreationRequest {
+  if (active.kind !== 'accepted' && active.managedProjectId) {
+    return { version: 3, kind: 'managed-accepted', request: active.request, managedProjectId: active.managedProjectId, ...(active.expectedRoots ? { expectedRoots: active.expectedRoots } : {}), productConversationId };
+  }
+  return { version: 3, kind: 'accepted', requestId: creationRequestId(active), productConversationId };
+}
+
 export function useCreateConversation(navigate: (path: string) => void) {
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -89,7 +98,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const replayIntentRef = useRef<string | null>(null);
   const [homeDir, setHomeDir] = useState<string>('');
   const [cwd, setCwd] = useState(() => localStorage.getItem(LAST_CWD_KEY) || '');
-  const [managedProject, setManagedProject] = useState<{ id: string; checkoutOne: string } | null>(null);
+  const [managedProject, setManagedProject] = useState<ManagedProject | null>(null);
   const [recoverySelectionRequired, setRecoverySelectionRequired] = useState(() => readManagedRecoveryDraft() !== null);
   const [recoverySelectionVersion, setRecoverySelectionVersion] = useState(0);
   const selectedRecoveryId = useRef<string | null>(null);
@@ -104,13 +113,13 @@ export function useCreateConversation(navigate: (path: string) => void) {
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, []);
-  const selectManagedProject = (project: { id: string; checkoutOne: string } | null) => {
+  const selectManagedProject = (project: ManagedProject | null) => {
     const marker = readManagedRecoveryDraft();
     selectedRecoveryId.current = project && marker?.requestId ? marker.requestId : null;
     setManagedProject(project);
     setRecoverySelectionRequired(marker !== null && (!project || !marker.requestId));
     if (project) {
-      setCwd(project.checkoutOne);
+      setCwd(project.checkout_one);
       setSelectedWorkspace('managed_worktree');
     }
   };
@@ -191,14 +200,19 @@ export function useCreateConversation(navigate: (path: string) => void) {
           setSelectedWorkspace(pending.request.workspace ?? 'managed_worktree');
           replayIntentRef.current = immutableCreationIntent(pending.request);
         }
-        setObservedRequest(pending);
+        if (pending.kind === 'paused') {
+          setDraft(pending.request.objective);
+          setError(pending.guidance);
+          setCreating(false);
+          setObservedRequest(pending);
+        } else setObservedRequest(pending);
       })
       .catch((storageError: unknown) => {
         if (!active) return;
         setError(`Unable to restore this tab's creation request; no new request will be sent. ${storageError instanceof Error ? storageError.message : ''}`);
       });
     return () => { active = false; };
-  }, [initialActiveRequestId]);
+  }, [initialActiveRequestId, setDraft]);
 
   useEffect(() => {
     const unsub = subscribeModels(modelsData => {
@@ -242,6 +256,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
       return;
     }
     suppressEmptyDraftWrite.current = false;
+    const active = activeRequestRef.current;
+    if (active && active.kind !== 'accepted' && active.managedProjectId) return;
     writeNewConversationDraft(draft);
   }, [draft]);
 
@@ -271,23 +287,40 @@ export function useCreateConversation(navigate: (path: string) => void) {
     return true;
   }, []);
 
-  const submitCreationRequest = useCallback(async (uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }>, surfaceExpansionError = false) => {
+  const submitCreationRequest = useCallback(async (uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }>, surfaceExpansionError = false, recovery?: Extract<PendingCreationRequest, { kind: 'paused' }>) => {
     const isCurrent = () => mountedRef.current && activeRequestRef.current === uncertain;
     try {
       const response = uncertain.managedProjectId
-        ? await api.createProductConversation(uncertain.request, uncertain.managedProjectId)
+        ? await api.createProductConversation(uncertain.request, uncertain.managedProjectId, uncertain.expectedRoots)
         : await api.createProductConversation(uncertain.request);
       if (!isCurrent()) return;
       if (response.request_id !== uncertain.request.request_id) throw new Error('Creation acceptance did not match the submitted request.');
-      const accepted: PendingCreationRequest = {
-        version: 3, kind: 'accepted', requestId: response.request_id, productConversationId: response.product_conversation_id,
-      };
+      const accepted = acceptedCreation(uncertain, response.product_conversation_id);
       await storeProductCreationRequest(accepted);
       if (!isCurrent()) return;
       activeRequestRef.current = accepted;
       setObservedRequest(accepted);
     } catch (err) {
       if (!isCurrent()) return;
+      if ((recovery || (err instanceof ApiResponseError && (err.code === 'managed_root_unavailable' || err.code === 'managed_recipe_changed'))) && uncertain.managedProjectId && uncertain.expectedRoots) {
+        const paused: Extract<PendingCreationRequest, { kind: 'paused' }> = { ...uncertain, kind: 'paused', managedProjectId: uncertain.managedProjectId, expectedRoots: uncertain.expectedRoots, guidance: err instanceof Error ? err.message : 'Unable to retry the original request.' };
+        try {
+          await pauseProductCreationRequest(paused);
+          if (!isCurrent()) return;
+          activeRequestRef.current = paused;
+          setObservedRequest(paused);
+          setDraft(paused.request.objective);
+          setError(paused.guidance);
+          setCreating(false);
+        } catch (storageError) {
+          if (!isCurrent()) return;
+          activeRequestRef.current = paused;
+          setObservedRequest(paused);
+          setCreating(false);
+          setError(`Unable to update recovery; the previously saved original request remains active. ${storageError instanceof Error ? storageError.message : ''}`);
+        }
+        return;
+      }
       if (isDefiniteCreationRejection(err)) {
         if (uncertain.managedProjectId) {
           try {
@@ -324,37 +357,55 @@ export function useCreateConversation(navigate: (path: string) => void) {
     const isCurrent = () => !controller.signal.aborted && activeRequestRef.current !== null
       && creationRequestId(activeRequestRef.current) === observedRequestId;
     const check = async () => {
+      const issuedFor = activeRequestRef.current;
       try {
         const result = await api.getProductConversationCreation(observedRequestId, controller.signal);
         if (!isCurrent()) return;
         const active = activeRequestRef.current;
-        const expectedProductId = active?.kind === 'accepted' ? active.productConversationId : null;
+        const expectedProductId = active?.kind === 'accepted' || active?.kind === 'managed-accepted' ? active.productConversationId : null;
         if (result.request_id !== observedRequestId
           || (expectedProductId !== null && result.product_conversation_id !== expectedProductId)) {
           throw new Error('Creation status did not match the submitted request. Continuing to observe the original request.');
         }
-        if (expectedProductId === null) {
-          const acceptedRequest: PendingCreationRequest = {
-            version: 3, kind: 'accepted', requestId: result.request_id, productConversationId: result.product_conversation_id,
-          };
-          await storeProductCreationRequest(acceptedRequest);
-          if (!isCurrent()) return;
+        if (active && active.kind !== 'accepted' && active.kind !== 'managed-accepted') {
+          const acceptedRequest = acceptedCreation(active, result.product_conversation_id);
           activeRequestRef.current = acceptedRequest;
+          try {
+            await storeProductCreationRequest(acceptedRequest);
+          } catch (error) {
+            if (activeRequestRef.current === acceptedRequest) activeRequestRef.current = active;
+            throw error;
+          }
+          if (!isCurrent()) return;
         }
         setCreationObservation(result);
         setError(null);
         if (result.kind === 'published') {
-          await clearProductCreationRequest(observedRequestId);
+          try {
+            await clearProductCreationRequest(observedRequestId);
+          } catch (error) {
+            if (isCurrent()) {
+              setError(`Unable to clear the published creation; checking again. ${error instanceof Error ? error.message : ''}`);
+              timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
+            }
+            return;
+          }
           if (!isCurrent()) return;
+          const publishedRequest = activeRequestRef.current;
+          const managed = publishedRequest !== null && publishedRequest.kind !== 'accepted'
+            && !!publishedRequest.managedProjectId;
           activeRequestRef.current = null;
           setObservedRequest(null);
           setCreating(false);
-          if (!readManagedRecoveryDraft()) setDraft('');
+          if (!readManagedRecoveryDraft()) {
+            if (managed) suppressEmptyDraftWrite.current = true;
+            setDraft('');
+          }
           setImages([]);
           setFiles([]);
           setSelectedLlmLanguage('phoenix-native');
           setSelectedWorkspace('managed_worktree');
-          clearNewConversationDraft();
+          if (!managed) clearNewConversationDraft();
           try {
             localStorage.removeItem(DRAFT_LLM_LANGUAGE_KEY);
           } catch { /* publication is already durable */ }
@@ -372,15 +423,49 @@ export function useCreateConversation(navigate: (path: string) => void) {
         }
       } catch (err) {
         if (!isCurrent()) return;
+        if (activeRequestRef.current !== issuedFor) {
+          timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
+          return;
+        }
         if (err instanceof ApiResponseError && err.status === 404) {
           const active = activeRequestRef.current;
+          if (sessionStorage.getItem('phoenix-creation-deletion-ack') === observedRequestId) {
+            const released = await releaseCreation('This conversation creation was deleted. You can start a new conversation.');
+            if (released) sessionStorage.removeItem('phoenix-creation-deletion-ack');
+            else timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
+            return;
+          }
+          if (active?.kind === 'managed-accepted') {
+            setError('The accepted Project request is not observable yet. Continuing to check the same request.');
+            timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
+            return;
+          }
           if (active?.kind === 'accepted') {
             const released = await releaseCreation('This conversation creation was removed from the server. You can start a new conversation.');
             if (released) return;
           }
-          if (active?.kind === 'uncertain') {
-            // A late initial POST can commit after this GET: replay only the stored intent.
-            await submitCreationRequest(active);
+          if (active?.kind === 'uncertain' && observedRequest.kind !== 'paused') {
+            if (active.managedProjectId && !active.expectedRoots) {
+              setError('This earlier managed request lacks its saved recipe. Its exact identity remains active; a new request will not be sent.');
+            } else if (active.managedProjectId && active.expectedRoots) {
+              const paused: Extract<PendingCreationRequest, { kind: 'paused' }> = {
+                ...active, kind: 'paused', managedProjectId: active.managedProjectId,
+                expectedRoots: active.expectedRoots,
+                guidance: 'The original Project request may have been accepted. Restore its saved roots before retrying.',
+              };
+              try {
+                await pauseProductCreationRequest(paused);
+                if (!isCurrent() || activeRequestRef.current !== active) return;
+                activeRequestRef.current = paused;
+                setObservedRequest(paused);
+                setCreating(false);
+                setError(paused.guidance);
+              } catch (storageError) {
+                setError(`Unable to save the original request for recovery. ${storageError instanceof Error ? storageError.message : ''}`);
+              }
+            } else {
+              await submitCreationRequest(active);
+            }
           }
         } else {
           setError(`Unable to observe this creation; checking again. ${err instanceof Error ? err.message : ''}`);
@@ -395,8 +480,36 @@ export function useCreateConversation(navigate: (path: string) => void) {
     };
   }, [observedRequest, observationVersion, releaseCreation, submitCreationRequest, setDraft]);
 
+  const retryMissingRoot = useCallback(async () => {
+    const paused = activeRequestRef.current;
+    if (!paused || paused.kind !== 'paused' || submissionInFlightRef.current) return;
+    submissionInFlightRef.current = true;
+    setCreating(true);
+    const uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: paused.request, managedProjectId: paused.managedProjectId, expectedRoots: paused.expectedRoots };
+    try {
+      if (!mountedRef.current || activeRequestRef.current !== paused) return;
+      activeRequestRef.current = uncertain;
+      await submitCreationRequest(uncertain, false, paused);
+    } catch (error) {
+      setCreating(false);
+      setError(`Retry was not sent. ${error instanceof Error ? error.message : ''}`);
+    } finally { submissionInFlightRef.current = false; }
+  }, [submitCreationRequest]);
+
   const resumeCreationObservation = useCallback((requestId: string) => {
     if (!activeRequestRef.current || creationRequestId(activeRequestRef.current) !== requestId) return;
+    setCreationObservation(null);
+    setCreating(true);
+    setObservationVersion((version) => version + 1);
+  }, []);
+
+  const acknowledgeCreationDeletion = useCallback((requestId: string) => {
+    const active = activeRequestRef.current;
+    if (!active || creationRequestId(active) !== requestId) return;
+    sessionStorage.setItem('phoenix-creation-deletion-ack', requestId);
+    const next = { ...active };
+    activeRequestRef.current = next;
+    setObservedRequest(next);
     setCreationObservation(null);
     setCreating(true);
     setObservationVersion((version) => version + 1);
@@ -414,10 +527,10 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const hasMessageContent = draft.trim().length > 0 || images.length > 0 || files.length > 0;
   const canSend = hasMessageContent
     && !recoverySelectionRequired
+    && activeRequestRef.current === null
     && observedRequest === null
     && !creating
-    && dirStatus !== 'invalid'
-    && dirStatus !== 'checking';
+    && (managedProject !== null || (dirStatus !== 'invalid' && dirStatus !== 'checking'));
 
   const addImages = async (files: File[]) => {
     try {
@@ -458,7 +571,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     const recovery = readManagedRecoveryDraft();
     if (activeRequestRef.current || submissionInFlightRef.current || creating
       || recoverySelectionRequired || (recovery !== null && (!managedProject || !recovery.requestId || recovery.requestId !== selectedRecoveryId.current))
-      || dirStatus === 'invalid' || dirStatus === 'checking') return;
+      || (!managedProject && (dirStatus === 'invalid' || dirStatus === 'checking'))) return;
 
     submissionInFlightRef.current = true;
     setError(null);
@@ -476,13 +589,14 @@ export function useCreateConversation(navigate: (path: string) => void) {
         return;
       }
       const accessPlanOverride = createAccessPlanOverride(findModel(models, selectedModel), selectedAccessPlan);
-      if (managedProject && (managedProject.checkoutOne !== cwd || workspace !== 'managed_worktree')) {
+      if (managedProject && (managedProject.checkout_one !== cwd || workspace !== 'managed_worktree')) {
         setError('Reselect the Project to restore its checkout and managed workspace, or deselect it.');
         setCreating(false);
         return;
       }
       const managedProjectId = managedProject?.id;
-      const immutableIntent = JSON.stringify([managedProjectId, immutableCreationIntent({
+      const expectedRoots: [string, string][] | undefined = managedProject ? [['git_checkout', managedProject.checkout_one], ['git_checkout', managedProject.checkout_two], ['directory', managedProject.shared_folder]] : undefined;
+      const immutableIntent = JSON.stringify([managedProjectId, expectedRoots, immutableCreationIntent({
         cwd,
         objective: trimmed,
         model: selectedModel,
@@ -509,14 +623,20 @@ export function useCreateConversation(navigate: (path: string) => void) {
         llm_language: selectedLlmLanguage,
         ...(images.length > 0 ? { images: images.map((image) => ({ ...image })) } : {}),
       };
-      const uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: createRequest, ...(managedProjectId ? { managedProjectId } : {}) };
-      await storeProductCreationRequest(uncertain);
+      const uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: createRequest, ...(managedProjectId && expectedRoots ? { managedProjectId, expectedRoots } : {}) };
+      const durable: PendingCreationRequest = managedProjectId && expectedRoots
+        ? { version: 3, kind: 'paused', request: createRequest, managedProjectId, expectedRoots, guidance: 'The original Project request may have been accepted. Observe it or explicitly retry the same request.' }
+        : uncertain;
+      await storeProductCreationRequest(durable);
       if (!mountedRef.current) {
         try { await clearProductCreationRequest(activeRequestId); } catch { /* no request was submitted */ }
         return;
       }
       activateProductCreationRequest(activeRequestId);
       activeRequestRef.current = uncertain;
+      if (managedProjectId && !recovery && readNewConversationDraft() === draft) {
+        clearNewConversationDraft();
+      }
       if (recovery) {
         // The exact managed request is now durable; its objective must not become a standalone draft.
         suppressEmptyDraftWrite.current = true;
@@ -634,6 +754,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
     creating,
     recentManagementRootSuggestions,
     canSend,
+    missingRootRecovery: activeRequestRef.current?.kind === 'paused' ? activeRequestRef.current : null,
+    retryMissingRoot,
     genericFilesEnabled,
     addImages,
     removeImage,
@@ -645,6 +767,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     creationObservation,
     activeCreationRequestId: activeRequestRef.current ? creationRequestId(activeRequestRef.current) : null,
     resumeCreationObservation,
+    acknowledgeCreationDeletion,
     forgetCreationObservation,
   };
 }

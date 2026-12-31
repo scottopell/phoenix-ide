@@ -16,6 +16,10 @@ try {
   const page = await context.newPage();
   const recentResponses = [];
   const recentPosts = [];
+  let memberPostCount = 0;
+  page.on('request', request => {
+    if (request.method() === 'POST' && /^\/api\/managed-projects\/[^/]+\/members$/.test(new URL(request.url()).pathname)) memberPostCount++;
+  });
   const chatErrors = [];
   const browserErrors = [];
   let latestSnapshot = null;
@@ -64,12 +68,60 @@ try {
   await page.waitForFunction(id => document.querySelector('section[aria-label="Managed Projects"] select')?.value === id, project.id);
   assert.equal(await panel.getByRole('combobox').inputValue(), project.id);
   await page.locator('textarea.new-conv-textarea:visible').fill('Analyze the managed Project journey.');
-  const acceptedPromise = page.waitForResponse(response => new URL(response.url()).pathname === `/api/managed-projects/${project.id}/members` && response.request().method() === 'POST');
-  await page.locator('button.new-conv-send:visible').click();
-  const accepted = await acceptedPromise;
-  assert.equal(accepted.status(), 202, await accepted.text());
-  const body = await accepted.json();
+  const memberResponse = () => page.waitForResponse(response => new URL(response.url()).pathname === `/api/managed-projects/${project.id}/members` && response.request().method() === 'POST');
+  let originalRequest;
+  for (const [index, root] of [first, second, shared].entries()) {
+    renameSync(root, `${root}.unavailable`);
+    try {
+      const responsePromise = memberResponse();
+      if (index === 0) await page.locator('button.new-conv-send:visible').click();
+      else await page.getByRole('button', { name: 'Retry original request' }).click();
+      const response = await responsePromise;
+      assert.equal(response.status(), 400, await response.text());
+      const payload = response.request().postDataJSON();
+      if (!originalRequest) originalRequest = payload;
+      assert.deepEqual(payload, originalRequest);
+      assert.equal((await response.json()).error_type, 'managed_root_unavailable');
+      await page.getByRole('status', { name: 'Project restoration recovery' }).getByText(['Git checkout 1', 'Git checkout 2', 'shared folder'][index], { exact: false }).first().waitFor();
+      assert.equal((await context.request.get(`/api/product-conversations/creation/${payload.creation.request_id}`, { headers: { origin: baseURL } })).status(), 404);
+      if (index === 0) {
+        const countBeforeReload = memberPostCount;
+        const observation = page.waitForResponse(response => new URL(response.url()).pathname === `/api/product-conversations/creation/${payload.creation.request_id}` && response.request().method() === 'GET');
+        await page.reload();
+        assert.equal((await observation).status(), 404);
+        await page.getByRole('button', { name: 'Retry original request' }).waitFor();
+        const nextObservation = await page.waitForResponse(response => new URL(response.url()).pathname === `/api/product-conversations/creation/${payload.creation.request_id}` && response.request().method() === 'GET');
+        assert.equal(nextObservation.status(), 404);
+        assert.equal(memberPostCount, countBeforeReload);
+        assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), 'Analyze the managed Project journey.');
+      }
+      console.log(JSON.stringify({ phase: 'managed-rejection', requestId: payload.creation.request_id, index }));
+      await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
+    } finally { renameSync(`${root}.unavailable`, root); }
+  }
+  let resolveLost;
+  const lostResponse = new Promise(resolve => { resolveLost = resolve; });
+  const memberPath = `/api/managed-projects/${project.id}/members`;
+  await page.route(`**${memberPath}`, async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 202, await response.text());
+    assert.deepEqual(route.request().postDataJSON(), originalRequest);
+    const body = await response.json();
+    console.log(JSON.stringify({ phase: 'managed-accepted-lost', requestId: body.request_id, productId: body.product_conversation_id, projectId: project.id }));
+    await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
+    await route.abort('failed');
+    resolveLost(body);
+  });
+  await page.getByRole('button', { name: 'Retry original request' }).click();
+  const body = await lostResponse;
+  await page.unroute(`**${memberPath}`);
+  assert.equal(body.request_id, originalRequest.creation.request_id);
   assert.ok(body.request_id && body.product_conversation_id);
+  const replay = await context.request.post(memberPath, { data: originalRequest, headers: { origin: baseURL } });
+  assert.equal(replay.status(), 202, await replay.text());
+  assert.deepEqual(await replay.json(), body);
+  console.log(JSON.stringify({ phase: 'managed-replayed', requestId: body.request_id, productId: body.product_conversation_id, projectId: project.id }));
+  await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
   try {
     await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor({ timeout: 120000 });
   } catch (error) {

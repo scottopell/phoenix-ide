@@ -471,6 +471,7 @@ async fn continue_with_operation(
             | DbError::ProductCreationRequestConflict
             | DbError::McpManagementGrantProtected
             | DbError::CreationCustodyContended
+            | DbError::ManagedProjectRecipeChanged
             | DbError::CloseFoundationPrecondition(_)
             | DbError::CloseFoundationStaleLatest { .. }
             | DbError::CloseFoundationRepairRequired(_)
