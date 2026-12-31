@@ -27,6 +27,18 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Mermaid | diagram, source controls, falls back to source | MC "renders mermaid fences as diagrams with source controls", "falls back to source when mermaid rendering fails" | source code block | golden |
 | Raw HTML | never parsed; its text is shown literally | MD "does not enable raw HTML parsing inside or outside an envelope"; rendered | visible source | golden |
 
+### Math fallback on iPhone and iPad
+
+The native app does not typeset Markdown math. Conversation messages and the
+Markdown document sheet show dollar delimiters and TeX commands as ordinary
+paragraph text. Markdown soft breaks become spaces: a `$$` block with
+`\text{Reachable} \subseteq \text{Acceptable}` on its own line displays as
+`$$ \text{Reachable} \subseteq \text{Acceptable} $$`, not a centered equation.
+Same-line `$$x^2$$` and inline `$x^2$` also remain text.
+
+`MarkdownRowsTests.testMathStaysReadableAsProseInMessagesAndDocuments` covers the
+row projection for streaming and finalized messages and Markdown documents.
+
 ## Links, images, references
 
 | Feature | Web behavior | Evidence | iOS target | iOS test |

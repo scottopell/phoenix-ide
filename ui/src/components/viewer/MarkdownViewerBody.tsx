@@ -14,11 +14,13 @@ import { ConversationMarkdownAnchor, ConversationMarkdownImage, type MarkdownAnc
 import { CONVERSATION_MARKDOWN_URL_TRANSFORM, remarkConversationTranscriptLinks, resolveConversationMarkdownImageSrc } from '../conversationMarkdownImages';
 import { FileExplorerContext } from '../FileExplorer/fileExplorerTypes';
 import { resolveFilePathAgainstRoot } from '../../utils/filePathTarget';
+import { MarkdownMath } from '../MarkdownMath';
+import { remarkMathSyntax } from '../markdownMathSyntax';
 import { useScopedFootnoteProps } from '../../utils/footnoteScope';
 
 // Stable plugin reference — a fresh array each render defeats ReactMarkdown's
 // internal memoization and forces a full re-parse.
-const REMARK_PLUGINS = [remarkGfm, remarkConversationTranscriptLinks];
+const REMARK_PLUGINS = [remarkGfm, remarkMathSyntax, remarkConversationTranscriptLinks];
 
 function textFromChildren(node: React.ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
@@ -201,6 +203,7 @@ export function MarkdownViewerBody({
       />
     );
     return {
+      span: MarkdownMath,
       p: annotatable('p'),
       h1: annotatable('h1', true),
       h2: annotatable('h2', true),

@@ -68,6 +68,28 @@ final class MarkdownRowsTests: XCTestCase {
         ])
     }
 
+    func testMathStaysReadableAsProseInMessagesAndDocuments() {
+        let example = #"""
+            $$
+            \text{Reachable} \subseteq \text{Acceptable}
+            $$
+            """#
+        let cases = [
+            (example, #"$$ \text{Reachable} \subseteq \text{Acceptable} $$"#),
+            ("$$x^2$$", "$$x^2$$"),
+            ("Before $x^2$ after.", "Before $x^2$ after."),
+        ]
+        for (source, visibleText) in cases {
+            let expected: [MarkdownRow.Kind] = [.paragraph(MarkdownText(string: visibleText, blockIndex: 0))]
+            let message = MarkdownMessage.contents([(ordinal: 0, source: source)]).first
+            let streaming = MarkdownStream.parsed(source)
+            let document = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(source))
+            XCTAssertEqual(message?.rows.map(\.kind), expected, "finalized message: \(source)")
+            XCTAssertEqual(streaming?.rows.map(\.kind), expected, "streaming message: \(source)")
+            XCTAssertEqual(document.rows.map(\.kind), expected, "Markdown document: \(source)")
+        }
+    }
+
     func testListsNestAndNumber() {
         check("3. a\n   - b\n\n     second\n4. c", [
             "3. p 0:a", "~ - p 1:b", "~ ~ p 2:second", "4. p 3:c",

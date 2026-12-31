@@ -369,7 +369,7 @@ function renderedMarkdownText(node: MarkdownNode): string {
   const stack = [node];
   while (stack.length) {
     const current = stack.pop()!;
-    if (current.type === 'image' || current.type === 'imageReference') continue;
+    if (current.type === 'image' || current.type === 'imageReference' || current.type === 'inlineMath') continue;
     if (typeof current.value === 'string') text.push(current.value);
     else if (current.children) for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]!);
   }

@@ -71,6 +71,7 @@ export function parityBlocks(source: string): ParityBlock[] {
       for (const node of children) {
         switch (node.type) {
           case 'text': add(newlines(node.value).replace(/\n/g, ' '), styles, target); break;
+          case 'inlineMath': add(String(node.data?.hProperties?.['dataMathSource'] ?? node.value), styles, target); break;
           case 'inlineCode': add(newlines(node.value).replace(/\n/g, ' '), styled('c'), target); break;
           case 'html': add(newlines(node.value), styles, target); break;
           case 'break': add('\n', styles, target); break;

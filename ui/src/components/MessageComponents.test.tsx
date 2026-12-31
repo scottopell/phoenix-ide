@@ -1506,8 +1506,9 @@ describe('message copy affordances', () => {
   });
 
   it('copies finalized agent text blocks as markdown from the mobile copy button', async () => {
+    const source = 'First **markdown** block.\n\n$$\nx^2\n$$';
     const message = agentMessage('agent-copy', [
-      { type: 'text', text: 'First **markdown** block.' },
+      { type: 'text', text: source },
       { type: 'tool_use', id: 'tool-1', name: 'bash', input: { cmd: 'pwd' } },
       { type: 'text', text: 'Second block.' },
     ]);
@@ -1525,7 +1526,7 @@ describe('message copy affordances', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Copy Phoenix message' }));
 
     await waitFor(() => {
-      expect(copyToClipboard).toHaveBeenCalledWith('First **markdown** block.\n\nSecond block.', expect.any(AbortSignal));
+      expect(copyToClipboard).toHaveBeenCalledWith(`${source}\n\nSecond block.`, expect.any(AbortSignal));
     });
   });
 

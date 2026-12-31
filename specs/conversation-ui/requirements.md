@@ -102,6 +102,12 @@ THEN THE SYSTEM SHALL present a transcript-local action to retry the acquisition
 WHEN agent message contains markdown
 THE SYSTEM SHALL render basic markdown (code blocks, bold, italic, paragraphs)
 
+WHEN web or Phoenix.app renders Markdown in a conversation or the shared document viewer and encounters a paired inline `$…$` formula or a standalone `$$…$$` formula on one or more lines
+THE SYSTEM SHALL typeset supported TeX math and center display formulas that fit the available width
+AND SHALL leave unmatched delimiters, unsupported formulas, escaped dollars, ordinary prices, and code readable
+AND SHALL retain the original Markdown in the message and document copy actions
+AND SHALL NOT allow math to grant access to HTML or external resources
+
 WHEN a Markdown link destination is a root-relative or same-origin absolute URL whose parsed path matches `/c/:slug`, `/product-conversations/:slug`, `/chains/:root`, `/global`, or `/global/:slug`
 THE SYSTEM SHALL recognize it before local-file detection and navigate in the current application context
 AND SHALL preserve its query string and fragment

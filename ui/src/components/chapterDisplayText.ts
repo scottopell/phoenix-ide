@@ -13,6 +13,7 @@ const MAY_CONTAIN_MARKDOWN = /[\\`*_[\]<>~|&]|^[ \t]*(?:#|[-+=]|\d+[.)])/m;
 function plainText(node: Nodes): string {
   switch (node.type) {
     case 'text':
+    case 'inlineMath':
     case 'inlineCode':
     case 'code':
     case 'html':
