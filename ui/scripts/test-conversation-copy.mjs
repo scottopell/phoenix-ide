@@ -50,6 +50,16 @@ try {
   await page.goto(fixture.href);
   await page.getByRole('heading', { name: 'Renamed conversation' }).waitFor();
   assert.ok(!new URL(page.url()).hash.includes('source_transcript'));
+  const composer = page.locator('textarea:visible');
+  await composer.fill('See @Renamed');
+  await page.getByRole('option', { name: /Renamed conversation/ }).waitFor();
+  await composer.press('Enter');
+  assert.equal(await composer.inputValue(), `See [Renamed conversation](@conv:${id}) `);
+  await composer.fill(`@${id}`);
+  await page.getByRole('option', { name: /Renamed conversation/ }).waitFor();
+  await composer.press('Escape');
+  assert.equal(await composer.inputValue(), `@${id}`, 'Escape keeps the literal draft');
+  console.log('Composer picks a stable conversation reference by title; UUID matching and Escape work.');
   console.log('Sidebar and keyboard header copy the same unpinned UUID URL; it reopens the renamed, multi-transcript conversation.');
 
   const assertMenuCopies = async (layout) => {

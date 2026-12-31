@@ -1,110 +1,58 @@
 /* eslint-disable react-refresh/only-export-components */
-/**
- * InlineAutocomplete — shared overlay for inline reference triggers.
- *
- * Supports two trigger modes (REQ-IR-004, REQ-IR-005, REQ-IR-008):
- *   - "path"    (./) — file path inserted as literal text, no server expansion
- *   - "skill"   (/)  — skill invocation (task 570, not implemented here)
- *
- * This file intentionally exports both the component and pure utility functions
- * (detectTrigger, applyCompletion) so that InputArea can import them together.
- * The react-refresh warning is suppressed because the utilities are closely
- * coupled to the component and not shared elsewhere.
- */
+import { useEffect, useRef } from 'react';
 
-import {
-  useEffect,
-  useRef,
-} from 'react';
-import { fuzzyMatch } from './CommandPalette/fuzzyMatch';
+export type AutocompleteMode = 'path' | 'skill' | 'conversation';
 
-// ============================================================================
-// Types
-// ============================================================================
-
-/** Trigger mode — determines display prefix and send-time behaviour */
-export type AutocompleteMode = 'path' | 'skill';
-
-/** A single candidate item shown in the dropdown */
-export interface AutocompleteItem {
-  /** Unique key */
+interface AutocompleteItemLabel {
   id: string;
-  /** Display label */
   label: string;
-  /** Optional secondary line (e.g. description for skills) */
   subtitle?: string | undefined;
-  /** Opaque metadata carried through to onSelect */
-  metadata?: unknown;
 }
+
+export type AutocompleteItem = AutocompleteItemLabel & (
+  | { mode: 'path' }
+  | { mode: 'skill'; argumentHint: string | null }
+  | { mode: 'conversation' }
+);
 
 interface InlineAutocompleteProps {
-  /** Trigger mode — controls prefix and display */
   mode: AutocompleteMode;
-  /** Current query string typed after the trigger character */
-  query: string;
-  /** Full candidate list (unfiltered; component applies fuzzy matching) */
   items: AutocompleteItem[];
-  /** Index of the selected item (driven by parent) */
   selectedIndex: number;
-  /** Called when the user clicks an item */
   onSelect: (item: AutocompleteItem) => void;
-  /** Whether the dropdown should be shown at all */
-  visible: boolean;
 }
-
-// ============================================================================
-// Helpers
-// ============================================================================
 
 const TRIGGER_PREFIX: Record<AutocompleteMode, string> = {
   path: './',
   skill: '/',
+  conversation: '@',
 };
 
 const MODE_HINT: Record<AutocompleteMode, string> = {
   path: 'path reference',
   skill: 'skill invocation',
+  conversation: 'recent open conversations · title or UUID',
 };
 
-// ============================================================================
-// Component
-// ============================================================================
-
-export function InlineAutocomplete({
-  mode,
-  query,
-  items,
-  selectedIndex,
-  onSelect,
-  visible,
-}: InlineAutocompleteProps) {
+export function InlineAutocomplete({ mode, items, selectedIndex, onSelect }: InlineAutocompleteProps) {
   const listRef = useRef<HTMLDivElement>(null);
+  const selectedId = items[selectedIndex]?.id;
 
-  // Filter and rank items using fuzzy matching
-  const filtered = fuzzyMatch(items, query, (item) => item.label);
-
-  // Scroll selected item into view
   useEffect(() => {
-    if (!listRef.current) return;
-    const selected = listRef.current.querySelector<HTMLElement>('.iac-item.selected');
+    const selected = listRef.current?.querySelector<HTMLElement>('.iac-item.selected');
     selected?.scrollIntoView({ block: 'nearest' });
-  }, [selectedIndex]);
-
-  if (!visible || filtered.length === 0) {
-    return null;
-  }
+  }, [selectedIndex, selectedId]);
 
   const prefix = TRIGGER_PREFIX[mode];
-  const hint = MODE_HINT[mode];
 
   return (
     <div className="iac-dropdown" role="listbox" aria-label={`${prefix} autocomplete`}>
       <div className="iac-header">
         <span className="iac-trigger-prefix">{prefix}</span>
-        <span className="iac-hint">{hint}</span>
+        <span className="iac-hint">{MODE_HINT[mode]}</span>
       </div>
       <div className="iac-list" ref={listRef}>
-        {filtered.map((item, idx) => (
+        {items.map((item, idx) => (
           <button
             key={item.id}
             className={`iac-item ${idx === selectedIndex ? 'selected' : ''}`}
@@ -115,7 +63,7 @@ export function InlineAutocomplete({
           >
             <span className="iac-item-label">{item.label}</span>
             {item.subtitle !== undefined && (
-              <span className="iac-item-subtitle">{item.subtitle}</span>
+              <span className="iac-item-subtitle" title={mode === 'conversation' ? item.subtitle : undefined}>{item.subtitle}</span>
             )}
           </button>
         ))}
@@ -124,115 +72,44 @@ export function InlineAutocomplete({
   );
 }
 
-// ============================================================================
-// Trigger detection utilities
-// ============================================================================
-
-/** Result of scanning the textarea value for an active trigger */
 export interface TriggerState {
   mode: AutocompleteMode;
-  /** The partial query typed after the trigger character */
   query: string;
-  /**
-   * Start index (inclusive) of the trigger token (including the trigger char)
-   * in the textarea value string.
-   */
   triggerStart: number;
-  /**
-   * End index (exclusive) of the trigger token — equals the current cursor position.
-   */
   triggerEnd: number;
 }
 
-/**
- * Detect whether the text before `cursorPos` ends in an active trigger pattern.
- *
- * Returns `null` when no trigger is active.
- *
- * Rules:
- *   - `/<partial>` at start or after whitespace (no whitespace in partial) → skill mode
- *   - `<word_boundary>./<partial>` anywhere                                → path mode
- *
- * Skill trigger is checked first: `/` at start or after whitespace takes precedence.
- */
+/** Inspect the token before the caret; a new path or skill token ends an @ title query. */
 export function detectTrigger(value: string, cursorPos: number): TriggerState | null {
   const beforeCursor = value.slice(0, cursorPos);
-
-  // ---- / skill trigger (at start of value or after whitespace) ----------------
-  // Find the last `/` before the cursor that is at position 0 or preceded by whitespace.
-  // The cursor must still be within the token (no whitespace between `/` and cursor).
-  const slashIdx = findLastTriggerChar(beforeCursor, '/');
-  if (slashIdx !== null) {
-    const slashQuery = beforeCursor.slice(slashIdx + 1);
-    if (!containsWhitespace(slashQuery)) {
-      return {
-        mode: 'skill',
-        query: slashQuery,
-        triggerStart: slashIdx,
-        triggerEnd: cursorPos,
-      };
-    }
+  const token = /(?:^|\s)(\/|\.\/)([^\s]*)$/u.exec(beforeCursor);
+  if (token?.[1]) {
+    return {
+      mode: token[1] === '/' ? 'skill' : 'path',
+      query: token[2] ?? '',
+      triggerStart: cursorPos - token[1].length - (token[2]?.length ?? 0),
+      triggerEnd: cursorPos,
+    };
   }
 
-  // ---- ./ path trigger -------------------------------------------------------
-  const dotSlashIdx = findLastDotSlashTrigger(beforeCursor);
-  if (dotSlashIdx !== null) {
-    const query = beforeCursor.slice(dotSlashIdx + 2); // skip "./"
-    if (!containsWhitespace(query)) {
-      return {
-        mode: 'path',
-        query,
-        triggerStart: dotSlashIdx,
-        triggerEnd: cursorPos,
-      };
-    }
-  }
-
-  return null;
+  // A mention starts at a word boundary, not in an email, escaped text, or a Markdown destination.
+  const mention = /(?:^|\s)@([^@\r\n]*)$/u.exec(beforeCursor);
+  if (!mention) return null;
+  const typed = mention[1] ?? '';
+  if (/^\s/u.test(typed)) return null;
+  return {
+    mode: 'conversation',
+    query: typed.replace(/^conv:/i, '').trim(),
+    triggerStart: cursorPos - typed.length - 1,
+    triggerEnd: cursorPos,
+  };
 }
 
-function containsWhitespace(s: string): boolean {
-  return s.includes(' ') || s.includes('\t') || s.includes('\n');
+export function formatConversationCompletion(title: string, id: string): string {
+  const label = title.replace(/\s+/gu, ' ').trim().replace(/[\\[\]`*_~<>&]/gu, '\\$&');
+  return `[${label || 'Untitled conversation'}](@conv:${id}) `;
 }
 
-/** Find last occurrence of `triggerChar` that is at start or preceded by whitespace */
-function findLastTriggerChar(text: string, triggerChar: string): number | null {
-  let idx = text.lastIndexOf(triggerChar);
-  while (idx !== -1) {
-    const prevChar = idx > 0 ? text[idx - 1] : null;
-    if (prevChar === null || prevChar === ' ' || prevChar === '\t' || prevChar === '\n') {
-      return idx;
-    }
-    idx = text.lastIndexOf(triggerChar, idx - 1);
-  }
-  return null;
-}
-
-/** Find last `./` that is at start or preceded by whitespace */
-function findLastDotSlashTrigger(text: string): number | null {
-  // Search backwards through the text for valid `./` trigger positions
-  let searchEnd = text.length;
-  while (searchEnd > 0) {
-    const slice = text.slice(0, searchEnd);
-    const idx = slice.lastIndexOf('./');
-    if (idx === -1) return null;
-
-    const prevChar = idx > 0 ? text[idx - 1] : null;
-    if (prevChar === null || prevChar === ' ' || prevChar === '\t' || prevChar === '\n') {
-      return idx;
-    }
-    // Not a valid trigger position — move search window back past this occurrence
-    searchEnd = idx;
-  }
-  return null;
-}
-
-/**
- * Replace the trigger token in `value` with `replacement`.
- *
- * `replacement` is the full string to insert including the trigger prefix
- * (e.g. `@src/main.rs` or `./src/main.rs`).
- */
 export function applyCompletion(
   value: string,
   trigger: TriggerState,
@@ -243,4 +120,3 @@ export function applyCompletion(
   const newCursorPos = trigger.triggerStart + replacement.length;
   return { newValue, newCursorPos };
 }
-

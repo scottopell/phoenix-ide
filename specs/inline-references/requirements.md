@@ -2,7 +2,7 @@
 
 ## User Story
 
-As a user, I need to embed skill and path references directly in my message so that I can give the AI precise context — either by explicitly loading a skill's instructions (`/skill`) or by pointing the AI at a path and letting it decide how much to read (`./path`).
+As a user, I need to embed skill and path references directly in my message so that I can give the AI precise context — either by explicitly loading a skill's instructions (`/skill`) by pointing the AI at a path and letting it decide how much to read (`./path`), or by inserting a link to another conversation (`@`).
 
 ## Requirements
 
@@ -144,8 +144,30 @@ This contract concerns expansion rejection only; it does not change transport-fa
 
 ### REQ-IR-010: Deliver `@` Text Literally
 
-WHEN a message contains `@` followed by any token (a path, a name, an email address, a decorator)
-THE SYSTEM SHALL deliver that text to the AI exactly as typed
+WHEN a message contains `@` text, including an inserted conversation link
+THE SYSTEM SHALL preserve it in the message without send-time expansion
 AND SHALL NOT read any file, inject any content, or block the message because of it
 
-**Rationale:** Inlining whole files on every turn spends tokens the agent rarely needs; `./path` lets the agent read only what it needs. Keeping `@` free of meaning also reserves it for a future expansion without colliding with file paths, `@mentions`, or code annotations.
+**Rationale:** Inlining whole files on every turn spends tokens the agent rarely needs; `./path` lets the agent read only what it needs. Autocomplete changes the draft only on explicit selection. Unselected `@` text remains prose, an email address, or code. A completed conversation link does not load the linked conversation into the message.
+
+
+---
+
+### REQ-IR-011: Link Conversations from the Composer
+
+WHEN a user types `@` at the start of the draft or after whitespace in either the new-conversation or in-conversation composer
+THE SYSTEM SHALL offer up to 20 matching suggestions from the 100 most recently updated open conversations in the authorized product conversation list, without requiring a working directory.
+
+WHEN the user types a conversation title (including spaces) or a product conversation UUID after `@` or `@conv:`
+THE SYSTEM SHALL filter the suggestions by title or UUID and show the UUID so equal titles can be distinguished.
+
+WHEN the user selects a suggestion with the pointer, Enter, or Tab
+THE SYSTEM SHALL replace the active `@` query with a Markdown link whose escaped label is the conversation title and whose destination is `@conv:<product-conversation-uuid>`.
+
+WHEN the user presses Escape
+THE SYSTEM SHALL dismiss the suggestions without changing the draft.
+
+WHILE the composer is configured for literal text
+THE SYSTEM SHALL NOT offer inline reference autocomplete.
+
+**Rationale:** Insert a stable, readable link from the draft without navigating away. This picker is for recent open conversations, not for searching History.

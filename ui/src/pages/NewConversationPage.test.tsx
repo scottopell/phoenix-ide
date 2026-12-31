@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { MemoryRouter } from 'react-router-dom';
 import { NewConversationPage } from './NewConversationPage';
 import { setTestViewportWidth } from '../testFixtures/viewport';
+import { composerConversation, RELEASE_CONVERSATION_ID } from '../testFixtures/composerConversations';
 import { recoveryDiscoveryDelay } from './recoveryPolling';
 import { ConversationProvider } from '../conversation';
 import type { ProductConversationCreationObservation } from '../api';
@@ -27,6 +28,7 @@ const { apiMock, creationStoreMock, creationStoreState } = vi.hoisted(() => ({
     validateCwd: vi.fn().mockResolvedValue({ valid: true }),
     listDirectory: vi.fn().mockResolvedValue({ entries: [] }),
     listConversations: vi.fn().mockResolvedValue([]),
+    listProductConversations: vi.fn(),
     listArchivedConversations: vi.fn().mockResolvedValue([]),
     listProductConversationCreations: vi.fn().mockResolvedValue({ product_creations: [] }),
     createProductConversation: vi.fn().mockImplementation(async (request: { request_id: string }) => ({ request_id: request.request_id, product_conversation_id: 'created-product' })),
@@ -70,22 +72,7 @@ vi.mock('../productCreationStore', async () => ({
 vi.mock('../hooks/useMediaQuery', async importOriginal => ({
   ...await importOriginal<typeof import('../hooks/useMediaQuery')>(), useIsDesktop: () => false,
 }));
-vi.mock('../hooks', async () => {
-  const actual = await vi.importActual('../hooks');
-  return {
-    ...actual,
-    useInlineReferences: () => ({
-      dropdown: null,
-      onValueChange: vi.fn(),
-      onKeyDown: vi.fn(() => false),
-      onSelectionChange: vi.fn(),
-      reset: vi.fn(),
-      expansionError: null,
-      setExpansionError: vi.fn(),
-      skillArgumentHint: null,
-    }),
-  };
-});
+const composerPlaceholder = 'What would you like to work on? (@ to link a conversation)';
 
 function seedAcceptedCreation(requestId: string, productConversationId: string): void {
   const stored = { version: 3, kind: 'accepted', requestId, productConversationId };
@@ -173,6 +160,24 @@ describe('NewConversationPage', () => {
     });
   }
 
+  it('links a conversation in the first draft before the directory is ready', async () => {
+    apiMock.validateCwd.mockResolvedValue({ valid: false });
+    apiMock.listProductConversations.mockResolvedValue({
+      product_conversations: [composerConversation(RELEASE_CONVERSATION_ID, 'Release retrospective')],
+      coordinator: null, history_count: 0,
+    });
+    renderPage();
+    await waitFor(() => expect(apiMock.validateCwd).toHaveBeenCalledWith('/home/user/projects'));
+    const field = screen.getAllByPlaceholderText(composerPlaceholder)[0]!;
+    fireEvent.focus(field);
+    fireEvent.change(field, { target: { value: 'Follow up on @Release retrospect' } });
+    const composer = within(document.querySelector<HTMLElement>('.new-conv-card')!);
+    const result = await composer.findByRole('option', { name: /Release retrospective/ });
+    fireEvent.click(result);
+    expect(field).toHaveValue(`Follow up on [Release retrospective](@conv:${RELEASE_CONVERSATION_ID}) `);
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
   it('chooses a language per conversation without inheriting the global default', async () => {
     renderPage();
     await settleInitialPageWork();
@@ -180,7 +185,7 @@ describe('NewConversationPage', () => {
     expect(picker).toHaveValue('phoenix-native');
     fireEvent.change(picker, { target: { value: 'adhd' } });
     expect(screen.getAllByRole('combobox', { name: /Language/ })[1]).toHaveValue('adhd');
-    fireEvent.change(screen.getAllByPlaceholderText('What would you like to work on?')[0]!, {
+    fireEvent.change(screen.getAllByPlaceholderText(composerPlaceholder)[0]!, {
       target: { value: 'Explain this code' },
     });
     await waitFor(() => expect(screen.getAllByRole('button', { name: 'Send' })[0]).toBeEnabled());
@@ -194,14 +199,14 @@ describe('NewConversationPage', () => {
     const page = renderPage();
     await settleInitialPageWork();
     fireEvent.change(screen.getAllByRole('combobox', { name: /Language/ })[0]!, { target: { value: 'adhd' } });
-    fireEvent.change(screen.getAllByPlaceholderText('What would you like to work on?')[0]!, {
+    fireEvent.change(screen.getAllByPlaceholderText(composerPlaceholder)[0]!, {
       target: { value: 'Resume this unsent draft' },
     });
     page.unmount();
 
     renderPage();
     await settleInitialPageWork();
-    expect(screen.getAllByPlaceholderText('What would you like to work on?')[0]).toHaveValue('Resume this unsent draft');
+    expect(screen.getAllByPlaceholderText(composerPlaceholder)[0]).toHaveValue('Resume this unsent draft');
     expect(screen.getAllByRole('combobox', { name: /Language/ })[0]).toHaveValue('adhd');
   });
 
@@ -228,7 +233,7 @@ describe('NewConversationPage', () => {
 
     renderPage();
     await waitFor(() => expect(screen.getAllByRole('textbox', { name: 'Directory' })[0]).toHaveValue(selectedPath));
-    fireEvent.change(screen.getAllByPlaceholderText('What would you like to work on?')[0]!, { target: { value: 'Check the selected directory' } });
+    fireEvent.change(screen.getAllByPlaceholderText(composerPlaceholder)[0]!, { target: { value: 'Check the selected directory' } });
     await waitFor(() => expect(screen.getAllByRole('button', { name: 'Send' })[0]).toBeEnabled());
     fireEvent.click(screen.getAllByRole('button', { name: 'Send' })[0]!);
     await waitFor(() => expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({
@@ -241,7 +246,7 @@ describe('NewConversationPage', () => {
     renderPage();
     await settleInitialPageWork();
     fireEvent.change(screen.getAllByRole('textbox', { name: 'Directory' })[0]!, { target: { value: cwd } });
-    fireEvent.change(screen.getAllByPlaceholderText('What would you like to work on?')[0]!, { target: { value: 'Use the exact path' } });
+    fireEvent.change(screen.getAllByPlaceholderText(composerPlaceholder)[0]!, { target: { value: 'Use the exact path' } });
     await waitFor(() => expect(screen.getAllByRole('button', { name: 'Send' })[0]).toBeEnabled());
     fireEvent.click(screen.getAllByRole('button', { name: 'Send' })[0]!);
     await waitFor(() => expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({
@@ -257,7 +262,7 @@ describe('NewConversationPage', () => {
     expect(managed[0]).toBeChecked();
     expect(screen.getAllByText(/Sharing a checkout does not coordinate simultaneous writes/).length).toBeGreaterThan(0);
     fireEvent.click(screen.getAllByRole('radio', { name: /Use this checkout/ })[0]!);
-    fireEvent.change(screen.getAllByPlaceholderText('What would you like to work on?')[0]!, { target: { value: 'Work alongside the others' } });
+    fireEvent.change(screen.getAllByPlaceholderText(composerPlaceholder)[0]!, { target: { value: 'Work alongside the others' } });
     await waitFor(() => expect(screen.getAllByRole('button', { name: 'Send' })[0]).toBeEnabled());
     fireEvent.click(screen.getAllByRole('button', { name: 'Send' })[0]!);
     await waitFor(() => expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({
@@ -683,7 +688,7 @@ describe('NewConversationPage', () => {
       renderPage();
       await settleInitialPageWork();
       const composer = within(document.querySelector<HTMLElement>(width <= 768 ? '.new-conv-bottom-input' : '.new-conv-card')!);
-      const field = composer.getByPlaceholderText('What would you like to work on?') as HTMLTextAreaElement;
+      const field = composer.getByPlaceholderText(composerPlaceholder) as HTMLTextAreaElement;
       fireEvent.change(field, { target: { value: 'red pencils' } });
       field.setSelectionRange(0, 3);
       for (const name of ['Dictate message', 'Browser service · Live', 'Stop browser speech']) {
@@ -716,7 +721,7 @@ describe('NewConversationPage', () => {
       }] });
       renderPage();
       await settleInitialPageWork();
-      const field = screen.getAllByPlaceholderText('What would you like to work on?')[0]!;
+      const field = screen.getAllByPlaceholderText(composerPlaceholder)[0]!;
       fireEvent.change(field, { target: { value: 'same' } });
       fireEvent.click(screen.getAllByRole('button', { name: 'Dictate message' })[0]!);
       fireEvent.click(screen.getByRole('button', { name: 'Browser service · Live' }));

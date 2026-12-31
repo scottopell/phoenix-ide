@@ -12,6 +12,9 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState } from 'react';
 import { ChatInputAdmissionError, ExpansionError } from '../api';
 import { setTestViewportWidth } from '../testFixtures/viewport';
+import { composerConversation, RELEASE_CONVERSATION_ID } from '../testFixtures/composerConversations';
+import { sendListAgain } from '../conversation/productConversationStreamDouble';
+import { fromMarkdown } from 'mdast-util-from-markdown';
 import type { FileAttachment, ImageData } from '../api';
 function deferredSend() {
   let reject!: (error: Error) => void;
@@ -23,9 +26,10 @@ const rejectedFile: FileAttachment = {
   original_name: 'notes.txt', stored_path: '/uploads/a/notes.txt', media_type: 'text/plain', size_bytes: 42,
 };
 
-function RecoveryHarness({ send, scope = 'a', initialDraft = '  /broken-skill\n', initialImages = [], literalText = false }: {
+function RecoveryHarness({ send, scope = 'a', cwd, initialDraft = '  /broken-skill\n', initialImages = [], literalText = false }: {
   send: (text: string, images: ImageData[], files: FileAttachment[]) => Promise<void>;
   scope?: string;
+  cwd?: string;
   initialDraft?: string;
   initialImages?: ImageData[];
   literalText?: boolean;
@@ -33,7 +37,7 @@ function RecoveryHarness({ send, scope = 'a', initialDraft = '  /broken-skill\n'
   const [draft, setDraft] = useState(initialDraft);
   const [images, setImages] = useState<ImageData[]>(initialImages);
   const [files, setFiles] = useState<FileAttachment[]>([rejectedFile]);
-  return <InputArea literalText={literalText} cwd={undefined} scopeKey={scope} uploadConversationId={scope} convState={idleState}
+  return <InputArea literalText={literalText} cwd={cwd} scopeKey={scope} uploadConversationId={scope} convState={idleState}
     draft={draft} onDraftChange={setDraft} images={images} setImages={setImages}
     files={files} setFiles={setFiles} isOffline={false} failedMessages={[]}
     onSend={send} onCancel={() => {}} onRetry={() => {}} />;
@@ -498,6 +502,116 @@ describe('InputArea controlled-draft contract', () => {
 
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     expect(screen.queryByText('<path>')).not.toBeInTheDocument();
+  });
+});
+
+describe('InputArea conversation autocomplete', () => {
+  const otherId = '2fec338b-cf82-4ad3-aa37-3a8fa7a8db93';
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('keeps the keyboard selection attached to its product UUID when duplicate titles reorder', async () => {
+    const title = 'Release [API] \\ *ops* &amp; audit';
+    const first = composerConversation(RELEASE_CONVERSATION_ID, title);
+    const second = composerConversation(otherId, title);
+    const response = { product_conversations: [first, second], coordinator: null, history_count: 0 };
+    const listing = vi.spyOn(api, 'listProductConversations').mockResolvedValue(response);
+    const send = vi.fn(async () => {});
+    render(<RecoveryHarness send={send} initialDraft="" />);
+    expect(listing).not.toHaveBeenCalled();
+    const field = screen.getByRole('textbox') as HTMLTextAreaElement;
+    const before = 'Compare @release [API]';
+    const after = ' against production.';
+    fireEvent.change(field, { target: { value: before + after, selectionStart: before.length, selectionEnd: before.length } });
+    expect(await screen.findAllByRole('option', { name: /Release \[API\]/ })).toHaveLength(2);
+    expect(listing).toHaveBeenCalledWith(undefined, 'open');
+    fireEvent.keyDown(field, { key: 'ArrowDown' });
+    expect(screen.getByRole('option', { name: new RegExp(otherId), selected: true })).toBeInTheDocument();
+
+    listing.mockResolvedValue({ ...response, product_conversations: [second, first] });
+    await act(sendListAgain);
+    expect(screen.getByRole('option', { name: new RegExp(otherId), selected: true })).toBeInTheDocument();
+    fireEvent.keyDown(field, { key: 'Enter' });
+
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(field.value).toBe(`Compare [Release \\[API\\] \\\\ \\*ops\\* \\&amp; audit](@conv:${otherId}) against production.`);
+    expect(fromMarkdown(field.value).children[0]).toMatchObject({
+      type: 'paragraph',
+      children: [
+        { type: 'text', value: 'Compare ' },
+        { type: 'link', url: `@conv:${otherId}`, children: [{ type: 'text', value: title }] },
+        { type: 'text', value: after },
+      ],
+    });
+  });
+
+  it('bounds discovery to the 100 newest open rows and matches by UUID as well as title', async () => {
+    const recent = Array.from({ length: 99 }, (_, index) => composerConversation(
+      `c547cf60-ab40-4333-87b8-${index.toString(16).padStart(12, '0')}`, `Change ${index + 1}`,
+    ));
+    const older = composerConversation(otherId, 'Older than the search window');
+    const target = composerConversation(RELEASE_CONVERSATION_ID, 'Release retrospective');
+    const closed = { ...composerConversation('e67d2d3b-30d7-4f04-9e9d-22f3dc4dfd0c', 'Closed retrospective'), lifecycle: { state: 'history' } } as const;
+    const listing = vi.spyOn(api, 'listProductConversations').mockResolvedValue({
+      product_conversations: [closed, ...recent, target, older], coordinator: null, history_count: 1,
+    });
+    const send = vi.fn(async () => {});
+    render(<RecoveryHarness send={send} initialDraft="" />);
+    const field = screen.getByRole('textbox');
+    fireEvent.change(field, { target: { value: '@' } });
+    expect(await screen.findAllByRole('option')).toHaveLength(20);
+    fireEvent.change(field, { target: { value: '@Older than' } });
+    expect(screen.queryAllByRole('option')).toEqual([]);
+    fireEvent.change(field, { target: { value: '@Closed retrospective' } });
+    expect(screen.queryAllByRole('option')).toEqual([]);
+    fireEvent.change(field, { target: { value: `@conv:${RELEASE_CONVERSATION_ID.toUpperCase()}` } });
+    expect(screen.getByRole('option', { name: /Release retrospective/ })).toHaveAttribute('aria-selected', 'true');
+    expect(listing).toHaveBeenCalledOnce();
+    fireEvent.keyDown(field, { key: 'Tab' });
+    expect(field).toHaveValue(`[Release retrospective](@conv:${RELEASE_CONVERSATION_ID}) `);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('keeps a subsequent ./ token in file autocomplete and inserts a literal path', async () => {
+    const listing = vi.spyOn(api, 'listProductConversations');
+    const search = vi.spyOn(api, 'searchProjectFiles').mockResolvedValue({
+      items: [{ path: 'src/main.rs', viewer: { kind: 'text', category: 'code' } }],
+    });
+    const send = vi.fn(async () => {});
+    render(<RecoveryHarness cwd="/repo" send={send} initialDraft="" />);
+    const field = screen.getByRole('textbox');
+    fireEvent.change(field, { target: { value: 'Ask @ops to review ./src/m' } });
+    const option = await screen.findByRole('option', { name: 'src/main.rs' });
+    expect(screen.getByRole('listbox', { name: './ autocomplete' })).toContainElement(option);
+    expect(search.mock.calls[0]?.slice(0, 2)).toEqual(['/repo', 'src/m']);
+    expect(listing).not.toHaveBeenCalled();
+    fireEvent.click(option);
+    expect(field).toHaveValue('Ask @ops to review ./src/main.rs ');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('sends @ text unchanged after Escape or from a literal composer (literal=%s)', async literalText => {
+    const listing = vi.spyOn(api, 'listProductConversations').mockResolvedValue({
+      product_conversations: [composerConversation(RELEASE_CONVERSATION_ID, 'Release retrospective')],
+      coordinator: null, history_count: 0,
+    });
+    const send = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    render(<RecoveryHarness send={send} initialDraft="" literalText={literalText} />);
+    const field = screen.getByRole('textbox');
+    fireEvent.change(field, { target: { value: 'Email ops@release' } });
+    expect(listing).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: 'Ask @release' } });
+    if (!literalText) {
+      expect(await screen.findByRole('option', { name: /Release retrospective/ })).toBeInTheDocument();
+      fireEvent.keyDown(field, { key: 'Escape' });
+    } else {
+      expect(listing).not.toHaveBeenCalled();
+    }
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(field).toHaveValue('Ask @release');
+    await act(async () => { fireEvent.keyDown(field, { key: 'Enter' }); });
+    expect(send.mock.calls[0]?.[0]).toBe('Ask @release');
   });
 });
 

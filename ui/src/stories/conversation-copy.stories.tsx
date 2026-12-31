@@ -33,7 +33,7 @@ export function CopyLink() {
     work_in_flight: false,
   };
   return (
-    <ProductConversationFixture scenario={{ ...scenario, snapshot }}>
+    <ProductConversationFixture scenario={{ ...scenario, snapshot, conversationList: [row] }}>
       <aside style={{ position: 'fixed', zIndex: 20, width: 265, left: 0, top: 120 }}>
         <ConversationList productConversations={[row]} showArchived={false} onToggleArchived={() => {}}
           onNewConversation={() => {}} sidebarMode />

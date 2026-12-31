@@ -80,8 +80,8 @@ Both walk the directory with the `ignore` crate (gitignore-aware), cap at
 
 ### REQ-IR-004 Implementation (shared file picker)
 
-The autocomplete engine lives in the `useInlineReferences` hook, scoped to a
-working directory rather than a conversation. Both the in-conversation composer
+The autocomplete engine lives in the `useInlineReferences` hook. File and
+skill suggestions use the working directory. Both the in-conversation composer
 (`InputArea`) and the new-conversation composer consume the hook; this is what
 makes inline references work in the new-conversation composer before any
 conversation exists.
@@ -90,15 +90,17 @@ The hook takes `cwd` and calls the directory-scoped endpoints with it. The
 skill cache and the in-flight staleness guards key on `cwd`, so switching
 directory refetches and a late response for a previous directory is discarded.
 
-The `./` and `/` triggers open the same `InlineAutocomplete` component. Trigger detection inspects the text around the cursor on each `onChange`:
+The `./`, `/`, and `@` triggers open the same `InlineAutocomplete` component. Trigger detection inspects the text around the cursor on each `onChange`:
 
 - `./` followed by any characters anywhere in the text → open in `path` mode
 - `/^<partial>` at start of text → open in `skill` mode (REQ-IR-005)
+- `@` at the start of the draft or after whitespace → open in conversation mode (REQ-IR-011), independent of the working directory.
 
-The component is mode-agnostic: it receives items and a query, renders a filtered fuzzy-matched list, and calls back with the selected value. On selection:
+The component is mode-agnostic: it receives the filtered suggestions from the hook, displays them, and calls back with the selected value. On selection:
 
 - `path` mode: inserts `./resolved/path` — plain text, no send-time processing
 - `skill` mode: inserts `/skill-name ` with `argument_hint` as ghost text
+- Conversation mode: inserts `[escaped title](@conv:<product-conversation-uuid>)` — no send-time processing.
 
 ### REQ-IR-008 Implementation (path reference, no expansion)
 

@@ -3,37 +3,63 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useSyncExternalStore,
   type KeyboardEvent,
   type RefObject,
 } from 'react';
 import { createElement, type ReactNode } from 'react';
 import { api } from '../api';
-import type { ProductCreationResolution } from '../api';
-import type { SkillEntry } from '../api';
+import type { ProductConversationListRow, ProductCreationResolution, SkillEntry } from '../api';
+import {
+  getProductConversationListSnapshot,
+  subscribeProductConversationList,
+} from '../conversation/productConversationList';
 import { useScopedState } from './useScopedState';
 import {
   InlineAutocomplete,
   detectTrigger,
   applyCompletion,
+  formatConversationCompletion,
 } from '../components/InlineAutocomplete';
 import type { AutocompleteItem, TriggerState } from '../components/InlineAutocomplete';
 import { fuzzyMatch } from '../components/CommandPalette/fuzzyMatch';
 
-/**
- * Inline reference autocomplete engine (REQ-IR-004, REQ-IR-005, REQ-IR-008),
- * scoped to a working directory rather than a conversation.
- *
- * A conversation has a single immutable `cwd`, and the new-conversation
- * composer picks a directory before any conversation exists — so the
- * candidate set for `./path` / `/skill` is a pure function of that
- * directory. Keying the engine on `cwd` lets the same composer behaviour run
- * in both places, and resolves candidates against the same root that
- * `message_expander::expand` uses at send time.
- */
+const RECENT_CONVERSATION_LIMIT = 100;
+const CONVERSATION_RESULT_LIMIT = 20;
+const PRODUCT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const noConversationList = () => null;
+const skipConversationSubscription = () => () => {};
+
+function recentConversationItems(rows: readonly ProductConversationListRow[]): AutocompleteItem[] {
+  const items: AutocompleteItem[] = [];
+  // The authorized list is newest first. Ignore cached History rows.
+  for (const row of rows) {
+    const id = row.product_conversation_id;
+    if (row.lifecycle.state !== 'open' || !PRODUCT_UUID.test(id)) continue;
+    const label = row.presentation.display_name;
+    items.push({ mode: 'conversation', id, label, subtitle: id });
+    if (items.length === RECENT_CONVERSATION_LIMIT) break;
+  }
+  return items;
+}
+
+function filterConversationItems(items: AutocompleteItem[], query: string): AutocompleteItem[] {
+  if (!query) return items.slice(0, CONVERSATION_RESULT_LIMIT);
+  const key = query.toLowerCase();
+  const uuidMatches = items.filter((item) => item.id.toLowerCase().startsWith(key));
+  const titleMatches = fuzzyMatch(items, query, (item) => item.label);
+  const matches = /^[0-9a-f]{8}(?:-[0-9a-f-]*)?$/i.test(key)
+    ? [...uuidMatches, ...titleMatches]
+    : [...titleMatches, ...uuidMatches];
+  return [...new Set(matches)].slice(0, CONVERSATION_RESULT_LIMIT);
+}
+
+/** Shared composer autocomplete; only file and skill discovery need a working directory. */
 export interface UseInlineReferencesParams {
   /**
    * Directory to resolve `./path` / `/skill` candidates against.
-   * `undefined`/empty disables fetching (the dropdown simply never populates).
+   * `undefined`/empty disables file and skill fetching, not conversation discovery.
    * The skill/file candidate caches are keyed on this.
    */
   cwd: string | undefined;
@@ -41,6 +67,8 @@ export interface UseInlineReferencesParams {
    * Whether the caller has finished resolving the root represented by `cwd`.
    */
   discoveryReady?: boolean;
+  /** Whether this composer supports inline completions at all. */
+  enabled?: boolean;
   /** Root selection for pre-creation file and skill discovery. */
   resolution?: ProductCreationResolution;
   /**
@@ -87,6 +115,7 @@ export interface InlineReferences {
 export function useInlineReferences({
   cwd,
   discoveryReady = true,
+  enabled = true,
   resolution,
   scopeKey,
   textareaRef,
@@ -100,19 +129,28 @@ export function useInlineReferences({
   const discoveryKey = cwd ? JSON.stringify([cwd, discoveryOpts]) : undefined;
   // Transient UI state is keyed on the composer identity (`scopeKey`) so it
   // resets when the composer switches conversations, even within one `cwd`.
-  /** Active trigger state — null when no trigger is open. */
-  const [activeTrigger, setActiveTrigger] = useScopedState<TriggerState | null>(scopeKey, null);
+  const [trigger, setActiveTrigger] = useScopedState<TriggerState | null>(scopeKey, null);
+  const rootReady = Boolean(cwd) && discoveryReady;
+  const activeTrigger = enabled && (rootReady || trigger?.mode === 'conversation') ? trigger : null;
+  const conversationActive = activeTrigger?.mode === 'conversation';
+  const conversationList = useSyncExternalStore(
+    conversationActive ? subscribeProductConversationList : skipConversationSubscription,
+    conversationActive ? getProductConversationListSnapshot : noConversationList,
+  );
+  const conversationRows = conversationList?.rows;
+  const conversationItems = useMemo(
+    () => conversationRows ? recentConversationItems(conversationRows) : [],
+    [conversationRows],
+  );
   /**
-   * File search results fetched from the server. Skill candidates are NOT
-   * stored here — they're derived during render from `skillItems` (see the
-   * `acItems` useMemo below), avoiding the derived-state-in-effect anti-pattern.
+   * File search results fetched from the server.
    */
   const [fileAcItems, setFileAcItems] = useScopedState<AutocompleteItem[]>(scopeKey, []);
   /** Inline error when a /skill fails to expand (REQ-IR-007). */
   const [expansionError, setExpansionError] = useScopedState<string | null>(scopeKey, null);
   /** Argument hint ghost text shown after a skill is selected (REQ-IR-005). */
   const [skillArgumentHint, setSkillArgumentHint] = useScopedState<string | null>(scopeKey, null);
-  const [acSelectedIndex, setAcSelectedIndex] = useScopedState(scopeKey, 0);
+  const [selectedId, setSelectedId] = useScopedState<string | null>(scopeKey, null);
 
   // The skill catalog is a property of the resolution root (directory + ref),
   // so it is keyed on `discoveryKey` and shared across composers on the same root.
@@ -121,8 +159,6 @@ export function useInlineReferences({
 
   /** Aborts any in-flight file search request. */
   const searchAbortRef = useRef<AbortController | null>(null);
-  /** Debounce timer for file search. */
-  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Guards against duplicate in-flight skill fetches. Holds the `discoveryKey`
    *  of the in-flight request (undefined when idle) so a fetch for root A does
    *  not suppress the fetch for root B after a switch. */
@@ -135,26 +171,26 @@ export function useInlineReferences({
   const latestKeyRef = useRef(discoveryKey);
   latestKeyRef.current = discoveryKey;
 
-  /**
-   * Autocomplete items to display, derived from the active trigger mode: skill
-   * triggers map `skillItems` at render time; file triggers use the results
-   * stored in `fileAcItems` by the debounced fetcher.
-   */
-  const acItems = useMemo<AutocompleteItem[]>(() => {
-    if (!activeTrigger || !discoveryReady) return [];
-    if (activeTrigger.mode === 'skill') {
-      return skillItems.map((s) => ({
-        id: s.name,
-        label: s.name,
-        subtitle: s.description,
-        metadata: s,
-      }));
+  const mode = activeTrigger?.mode;
+  const query = activeTrigger?.query;
+  const filteredItems = useMemo<AutocompleteItem[]>(() => {
+    switch (mode) {
+      case 'conversation':
+        return filterConversationItems(conversationItems, query ?? '');
+      case 'path':
+        return fuzzyMatch(fileAcItems, query ?? '', (item) => item.label);
+      case 'skill':
+        return fuzzyMatch(skillItems, query ?? '', (item) => item.name).map((s) => ({
+          mode: 'skill',
+          id: s.name,
+          label: s.name,
+          subtitle: s.description,
+          argumentHint: s.argument_hint ?? null,
+        }));
+      default:
+        return [];
     }
-    if (activeTrigger.mode === 'path') {
-      return fileAcItems;
-    }
-    return [];
-  }, [activeTrigger, discoveryReady, skillItems, fileAcItems]);
+  }, [mode, query, skillItems, fileAcItems, conversationItems]);
 
   const fetchFileItems = useCallback(
     async (query: string) => {
@@ -167,14 +203,14 @@ export function useInlineReferences({
       try {
         const result = await api.searchProjectFiles(cwd, query, 50, discoveryOpts, controller.signal);
         // Drop the response if the resolution root changed while it was in flight.
-        if (latestKeyRef.current !== discoveryKey) return;
+        if (controller.signal.aborted || latestKeyRef.current !== discoveryKey) return;
         const items: AutocompleteItem[] = result.items.map((entry) => ({
+          mode: 'path',
           id: entry.path,
           label: entry.path,
           // Extension-based hint: anything the viewer can't show as text is
           // flagged binary.
           ...(entry.viewer.kind === 'text' ? {} : { subtitle: 'binary' }),
-          metadata: entry,
         }));
         setFileAcItems(items);
       } catch (err) {
@@ -204,52 +240,26 @@ export function useInlineReferences({
     }
   }, [cwd, discoveryKey, discoveryOpts, setSkillItems]);
 
-  // When autocomplete is disabled (no `cwd`), tear down any open dropdown and
-  // stale file results so candidates fetched against a previous root can't stay
-  // visible or be inserted into a context where they no longer resolve.
+  // Directory discovery doesn't run for @. Conversation candidates come from the shared list.
   useEffect(() => {
-    if (!cwd) {
-      setActiveTrigger(null);
-      setFileAcItems([]);
-    }
-  }, [cwd, setActiveTrigger, setFileAcItems]);
-
-  // Fire side effects (fetch) on trigger change. No state derivation here —
-  // `acItems` is computed during render via the useMemo above.
-  useEffect(() => {
-    if (!activeTrigger || !discoveryReady) {
-      setFileAcItems([]);
-      return;
-    }
-
-    if (activeTrigger.mode === 'skill') {
+    if (mode !== 'path') setFileAcItems([]);
+    if (mode === 'skill') {
       if (skillItems.length === 0) {
         void fetchSkillItems();
       }
       return;
     }
 
-    if (activeTrigger.mode !== 'path') {
-      setFileAcItems([]);
-      return;
-    }
-
-    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
-    searchTimerRef.current = setTimeout(() => {
-      void fetchFileItems(activeTrigger.query);
+    if (mode !== 'path') return;
+    const timer = setTimeout(() => {
+      void fetchFileItems(query ?? '');
     }, 80);
 
     return () => {
-      if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
-    };
-  }, [activeTrigger, discoveryReady, fetchFileItems, fetchSkillItems, skillItems.length, setFileAcItems]);
-
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
+      clearTimeout(timer);
       searchAbortRef.current?.abort();
     };
-  }, []);
+  }, [mode, query, fetchFileItems, fetchSkillItems, skillItems.length, setFileAcItems]);
 
   const onValueChange = useCallback(
     (newValue: string) => {
@@ -273,16 +283,25 @@ export function useInlineReferences({
 
   const handleAcSelect = useCallback(
     (item: AutocompleteItem) => {
-      if (!activeTrigger) return;
+      if (!activeTrigger || activeTrigger.mode !== item.mode) return;
 
       let replacement: string;
-      if (activeTrigger.mode === 'skill') {
-        replacement = `/${item.label} `;
-        const skill = item.metadata as SkillEntry | undefined;
-        setSkillArgumentHint(skill?.argument_hint ?? null);
-      } else {
-        // path mode — trailing space dismisses autocomplete popup
-        replacement = `./${item.label} `;
+      let advanceOverExistingSpace = 0;
+      switch (item.mode) {
+        case 'skill':
+          replacement = `/${item.label} `;
+          setSkillArgumentHint(item.argumentHint);
+          break;
+        case 'path':
+          replacement = `./${item.label} `;
+          break;
+        case 'conversation':
+          replacement = formatConversationCompletion(item.label, item.id);
+          if (value[activeTrigger.triggerEnd] === ' ') {
+            replacement = replacement.trimEnd();
+            advanceOverExistingSpace = 1;
+          }
+          break;
       }
 
       const { newValue, newCursorPos } = applyCompletion(value, activeTrigger, replacement);
@@ -292,7 +311,8 @@ export function useInlineReferences({
       requestAnimationFrame(() => {
         const ta = textareaRef.current;
         if (ta) {
-          ta.setSelectionRange(newCursorPos, newCursorPos);
+          const caret = newCursorPos + advanceOverExistingSpace;
+          ta.setSelectionRange(caret, caret);
           ta.focus();
         }
       });
@@ -312,47 +332,32 @@ export function useInlineReferences({
     }
   }, [value, skillArgumentHint, setSkillArgumentHint]);
 
-  const filteredItems = useMemo(
-    () => fuzzyMatch(acItems, activeTrigger?.query ?? '', (item) => item.label),
-    [acItems, activeTrigger?.query],
-  );
+  const selectedIndex = Math.max(0, filteredItems.findIndex((item) => item.id === selectedId));
 
   useEffect(() => {
-    setAcSelectedIndex(0);
-  }, [activeTrigger?.query, setAcSelectedIndex]);
+    setSelectedId(null);
+  }, [mode, query, activeTrigger?.triggerStart, setSelectedId]);
 
   const onKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
-      if (!activeTrigger || filteredItems.length === 0) return false;
-
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setAcSelectedIndex((i) => Math.min(i + 1, filteredItems.length - 1));
-        return true;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setAcSelectedIndex((i) => Math.max(i - 1, 0));
-        return true;
-      }
-      if (e.key === 'Tab') {
-        const item = filteredItems[acSelectedIndex] ?? filteredItems[0];
-        if (item !== undefined) {
-          e.preventDefault();
-          handleAcSelect(item);
-          return true;
-        }
-      }
-      if (e.key === 'Escape') {
+      if (!activeTrigger) return false;
+      if (e.key === 'Escape' && (conversationActive || filteredItems.length > 0)) {
         e.preventDefault();
         setActiveTrigger(null);
         return true;
       }
-      // Enter with autocomplete open: complete if an item is selected,
-      // otherwise let the caller fall through to send.
-      if (e.key === 'Enter' && !e.shiftKey) {
-        const item = filteredItems[acSelectedIndex] ?? filteredItems[0];
-        if (item !== undefined) {
+      if (filteredItems.length === 0) return false;
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        const nextIndex = Math.max(0, Math.min(selectedIndex + step, filteredItems.length - 1));
+        setSelectedId(filteredItems[nextIndex]?.id ?? null);
+        e.preventDefault();
+        return true;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        const item = filteredItems[selectedIndex];
+        if (item) {
           e.preventDefault();
           handleAcSelect(item);
           return true;
@@ -360,7 +365,7 @@ export function useInlineReferences({
       }
       return false;
     },
-    [activeTrigger, filteredItems, acSelectedIndex, handleAcSelect, setAcSelectedIndex, setActiveTrigger],
+    [activeTrigger, conversationActive, filteredItems, selectedIndex, handleAcSelect, setSelectedId, setActiveTrigger],
   );
 
   const reset = useCallback(() => {
@@ -368,14 +373,12 @@ export function useInlineReferences({
     setSkillArgumentHint(null);
   }, [setActiveTrigger, setSkillArgumentHint]);
 
-  const dropdown = createElement(InlineAutocomplete, {
-    mode: activeTrigger?.mode ?? 'path',
-    query: activeTrigger?.query ?? '',
-    items: acItems,
-    selectedIndex: acSelectedIndex,
+  const dropdown = mode && filteredItems.length > 0 ? createElement(InlineAutocomplete, {
+    mode,
+    items: filteredItems,
+    selectedIndex,
     onSelect: handleAcSelect,
-    visible: activeTrigger !== null,
-  });
+  }) : null;
 
   return {
     active: activeTrigger !== null,

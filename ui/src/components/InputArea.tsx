@@ -59,8 +59,8 @@ interface InputAreaProps {
   /**
    * Working directory the conversation operates in. Scopes inline reference
    * autocomplete (`./path`, `/skill`) to the same root that
-   * `message_expander::expand` resolves against at send time. `undefined`
-   * disables autocomplete fetching.
+   * `message_expander::expand` resolves against at send time. Conversation links
+   * use the product conversation list even without a working directory.
    */
   cwd: string | undefined;
   /**
@@ -241,13 +241,13 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
 
   const ir = useInlineReferences({
     cwd,
-    discoveryReady: !literalText,
+    enabled: !literalText,
     scopeKey,
     textareaRef,
     value: draft,
     setValue: setDraft,
   });
-  // Inline expansion-error surface is shared between @ref/skill expansion and
+  // Inline expansion-error surface is shared between skill expansion and
   // attachment-upload failures, so the file-drop handlers reuse it.
   const { reset: resetRefs, setExpansionError, expansionError } = ir;
 
@@ -570,7 +570,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
 
   // Cycle placeholder hint each time the input clears (e.g., after send).
   // Advances only when draft goes empty, not on a timer.
-  const placeholderHints = ['', '/ for skills', '@ to include files', '? for shortcuts'];
+  const placeholderHints = ['', '@ to link a conversation', '/ for skills', './ for paths', '? for shortcuts'];
   const [hintIndex, setHintIndex] = useState(0);
   const prevDraftRef = useRef(draft);
 
@@ -584,7 +584,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draft]);
 
-  const hint = placeholderHints[hintIndex];
+  const hint = literalText ? undefined : placeholderHints[hintIndex];
   const isPhoneWidth = useMediaQuery('(width <= 480px)');
   const isExplore = convModeLabel?.toLowerCase() === 'explore';
   const baseText = isExplore
