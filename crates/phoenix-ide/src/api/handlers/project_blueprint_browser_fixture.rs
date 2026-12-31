@@ -11628,7 +11628,7 @@ async fn managed_edit_journey_restart_recovery() {
     let parent = std::path::Path::new(&managed_root).parent().unwrap();
     assert_eq!(
         std::fs::read_dir(parent).unwrap().count(),
-        marker["parent_entry_count"].as_u64().unwrap() as usize
+        usize::try_from(marker["parent_entry_count"].as_u64().unwrap()).unwrap()
     );
     assert!(std::path::Path::new(&managed_root).is_dir());
     eprintln!("managed journey: fresh-process acceptance, captured roots and workspace verified");

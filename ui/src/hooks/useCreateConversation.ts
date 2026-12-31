@@ -256,6 +256,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
       return;
     }
     suppressEmptyDraftWrite.current = false;
+    const active = activeRequestRef.current;
+    if (active && active.kind !== 'accepted' && active.managedProjectId) return;
     writeNewConversationDraft(draft);
   }, [draft]);
 
@@ -389,15 +391,21 @@ export function useCreateConversation(navigate: (path: string) => void) {
             return;
           }
           if (!isCurrent()) return;
+          const publishedRequest = activeRequestRef.current;
+          const managed = publishedRequest !== null && publishedRequest.kind !== 'accepted'
+            && !!publishedRequest.managedProjectId;
           activeRequestRef.current = null;
           setObservedRequest(null);
           setCreating(false);
-          if (!readManagedRecoveryDraft()) setDraft('');
+          if (!readManagedRecoveryDraft()) {
+            if (managed) suppressEmptyDraftWrite.current = true;
+            setDraft('');
+          }
           setImages([]);
           setFiles([]);
           setSelectedLlmLanguage('phoenix-native');
           setSelectedWorkspace('managed_worktree');
-          clearNewConversationDraft();
+          if (!managed) clearNewConversationDraft();
           try {
             localStorage.removeItem(DRAFT_LLM_LANGUAGE_KEY);
           } catch { /* publication is already durable */ }
@@ -421,6 +429,12 @@ export function useCreateConversation(navigate: (path: string) => void) {
         }
         if (err instanceof ApiResponseError && err.status === 404) {
           const active = activeRequestRef.current;
+          if (sessionStorage.getItem('phoenix-creation-deletion-ack') === observedRequestId) {
+            const released = await releaseCreation('This conversation creation was deleted. You can start a new conversation.');
+            if (released) sessionStorage.removeItem('phoenix-creation-deletion-ack');
+            else timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
+            return;
+          }
           if (active?.kind === 'managed-accepted') {
             setError('The accepted Project request is not observable yet. Continuing to check the same request.');
             timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
@@ -484,6 +498,18 @@ export function useCreateConversation(navigate: (path: string) => void) {
 
   const resumeCreationObservation = useCallback((requestId: string) => {
     if (!activeRequestRef.current || creationRequestId(activeRequestRef.current) !== requestId) return;
+    setCreationObservation(null);
+    setCreating(true);
+    setObservationVersion((version) => version + 1);
+  }, []);
+
+  const acknowledgeCreationDeletion = useCallback((requestId: string) => {
+    const active = activeRequestRef.current;
+    if (!active || creationRequestId(active) !== requestId) return;
+    sessionStorage.setItem('phoenix-creation-deletion-ack', requestId);
+    const next = { ...active };
+    activeRequestRef.current = next;
+    setObservedRequest(next);
     setCreationObservation(null);
     setCreating(true);
     setObservationVersion((version) => version + 1);
@@ -738,6 +764,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     creationObservation,
     activeCreationRequestId: activeRequestRef.current ? creationRequestId(activeRequestRef.current) : null,
     resumeCreationObservation,
+    acknowledgeCreationDeletion,
     forgetCreationObservation,
   };
 }

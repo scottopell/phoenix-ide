@@ -437,7 +437,10 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
     try {
       if (action === 'cancel') await api.cancelProductConversationCreation(row.request_id);
       if (action === 'retry_delivery') await api.retryProductConversationDelivery(row.request_id);
-      if (action === 'delete') await api.deleteProductConversationCreation(row.request_id);
+      if (action === 'delete') {
+        await api.deleteProductConversationCreation(row.request_id);
+        conv.acknowledgeCreationDeletion(row.request_id);
+      }
     } catch (error) {
       setRecoveryActionErrors((errors) => ({
         ...errors,

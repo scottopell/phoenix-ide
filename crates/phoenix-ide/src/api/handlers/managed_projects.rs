@@ -294,7 +294,15 @@ async fn create_member(
                 });
                 if let Some(error) = unavailable() { return Err(error); }
                 crate::project_root_observation::validate_project_capture(&project)
-                    .map_err(|error| unavailable().unwrap_or(AppError::BadRequest(error)))
+                    .map_err(|error| {
+                        unavailable().or_else(|| missing_checkout_index(&project).map(|index| {
+                            let role = ["Git checkout 1", "Git checkout 2", "shared folder"][index];
+                            AppError::TypedBadRequest {
+                                message: format!("{role} is unavailable on the server. Restore {} and retry this same request.", project.roots[index].location),
+                                error_type: "managed_root_unavailable".into(),
+                            }
+                        })).unwrap_or(AppError::BadRequest(error))
+                    })
             })
             .await
             .map_err(|error| AppError::Internal(error.to_string()))??,
@@ -319,6 +327,23 @@ async fn create_member(
             },
         ),
     ))
+}
+
+#[cfg(unix)]
+fn missing_checkout_index(project: &ProjectBlueprint) -> Option<usize> {
+    use crate::project_root_observation::{
+        validate_blueprint, BlueprintValidationError, RootObservation,
+    };
+    let Err(BlueprintValidationError::Root { root, .. }) = validate_blueprint(project) else {
+        return None;
+    };
+    crate::project_root_observation::observe_blueprint(project)
+        .iter()
+        .position(|observed| {
+            observed.configured_kind == ProjectRootKind::GitCheckout
+                && observed.configured_location == root.configured_location
+                && observed.observation == RootObservation::NonGitDirectory
+        })
 }
 
 #[cfg(not(unix))]
@@ -363,6 +388,51 @@ mod tests {
             .ends_with("token-0"));
         assert!(older.next_before.is_none());
         assert!(newest.guidance.contains("?before=<next_before>"));
+    }
+
+    #[test]
+    fn empty_remaining_checkout_is_missing_but_other_invalid_roots_are_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let shared = temp.path().join("shared");
+        for path in [&first, &second, &shared] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let mut project = ProjectBlueprint {
+            id: "id".into(),
+            name: "name".into(),
+            roots: vec![
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::GitCheckout,
+                    location: first.to_str().unwrap().into(),
+                },
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::GitCheckout,
+                    location: second.to_str().unwrap().into(),
+                },
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::Directory,
+                    location: shared.to_str().unwrap().into(),
+                },
+            ],
+        };
+        assert_eq!(missing_checkout_index(&project), Some(0));
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&first)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(missing_checkout_index(&project), Some(1));
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&second)
+            .status()
+            .unwrap()
+            .success());
+        project.roots[2].location = first.to_str().unwrap().into();
+        assert_eq!(missing_checkout_index(&project), None);
     }
 
     #[tokio::test]
