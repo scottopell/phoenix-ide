@@ -350,10 +350,12 @@ export function ConversationList({
   const memberListKey = productConversations.map(row => row.product_conversation_id).join('\0');
   useEffect(() => {
     const controller = new AbortController();
+    let generation = 0;
     const load = () => {
+      const request = ++generation;
       void fetch('/api/managed-projects/member-groups', { signal: controller.signal })
         .then(async response => response.ok ? response.json() as Promise<unknown> : null)
-        .then(value => { if (Array.isArray(value)) setManagedMembers(value); })
+        .then(value => { if (!controller.signal.aborted && request === generation && Array.isArray(value)) setManagedMembers(value); })
         .catch(() => {});
     };
     load();

@@ -182,6 +182,7 @@ try {
   assert.equal((await refused.json()).error_type, 'managed_recipe_changed');
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
+  await page.getByText('Final Project name · Archived', { exact: true }).waitFor();
   console.log(JSON.stringify({ phase: 'single-project-edited-archived', oldRequest: firstBody.request_id, newRequest: newBody.request_id, staleEditRefused: true, explicitReview: true, secondStaleRefused: true, replayAccepted: true, archivedRefused: true }));
   await context.close();
 } finally { await browser.close(); }

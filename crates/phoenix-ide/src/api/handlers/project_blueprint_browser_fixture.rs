@@ -11500,12 +11500,7 @@ async fn managed_project_real_browser_first_response() {
             .enumerate()
             .map(|(i, path)| {
                 (
-                    if i == 2 {
-                        "shared_folder"
-                    } else {
-                        "git_checkout"
-                    }
-                    .into(),
+                    if i == 2 { "directory" } else { "git_checkout" }.into(),
                     path.to_string_lossy().into_owned(),
                 )
             })

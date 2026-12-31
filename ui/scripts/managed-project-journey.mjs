@@ -222,7 +222,7 @@ try {
   await page.goto('/new');
   await panel.getByRole('combobox').selectOption(project.id);
   await panel.getByRole('button', { name: 'Edit Project' }).click();
-  const form = panel.locator('form.managed-project-form');
+  const form = panel.locator('form').filter({ has: panel.getByRole('button', { name: 'Save changes' }) });
   await form.getByLabel('Git checkout 1', { exact: true }).fill(second);
   await form.getByLabel('Git checkout 2', { exact: true }).fill(first);
   const updated = page.waitForResponse(r => r.url().endsWith(`/api/managed-projects/${project.id}`) && r.request().method() === 'PUT');
@@ -235,7 +235,7 @@ try {
   assert.equal(launched.status(), 202, await launched.text());
   const nextPayload = launched.request().postDataJSON();
   const nextBody = await launched.json();
-  assert.deepEqual(nextPayload.expected_roots, [['git_checkout', second], ['git_checkout', first], ['shared_folder', shared]]);
+  assert.deepEqual(nextPayload.expected_roots, [['git_checkout', second], ['git_checkout', first], ['directory', shared]]);
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
   assert.equal(readFileSync(join(managedFirst, 'original'), 'utf8'), 'edited first content');
@@ -255,6 +255,7 @@ try {
   assert.equal((await refused.json()).error_type, 'managed_recipe_changed');
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
+  await page.getByText('Managed journey · Archived', { exact: true }).waitFor();
   console.log(JSON.stringify({ phase: 'managed-project-edited-archived', oldRequest: body.request_id, newRequest: nextBody.request_id, replayAccepted: true, archivedRefused: true }));
   await context.close();
 } finally {
