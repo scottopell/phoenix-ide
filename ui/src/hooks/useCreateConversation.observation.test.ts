@@ -717,7 +717,7 @@ describe('exact-request creation observation', () => {
     apiMock.createProductConversation.mockResolvedValueOnce({ request_id: 'request-1', product_conversation_id: 'product-1' });
     await act(async () => { await reloaded.result.current.retryMissingRoot(); });
     expect(apiMock.createProductConversation).toHaveBeenCalledTimes(2);
-    expect(apiMock.createProductConversation.mock.calls[1][0]).toEqual(apiMock.createProductConversation.mock.calls[0][0]);
+    expect(apiMock.createProductConversation.mock.calls[1]?.[0]).toEqual(apiMock.createProductConversation.mock.calls[0]?.[0]);
   });
 
   it('observes a paused request without automatically posting after a 404 and retains it after a retry rejection', async () => {
@@ -735,6 +735,61 @@ describe('exact-request creation observation', () => {
     expect(hook.result.current.canSend).toBe(false);
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+  });
+
+  it('retains the durable original request if saving missing-root guidance fails', async () => {
+    creationStoreMock.storeProductCreationRequest
+      .mockImplementationOnce(async (stored: { request?: { request_id: string } }) => {
+        creationStoreState.records.set(stored.request!.request_id, stored);
+      })
+      .mockRejectedValueOnce(new Error('disk unavailable'));
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Restore first', 400, 'managed_root_unavailable'));
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    act(() => hook.result.current.selectManagedProject({ id: 'project-1', name: 'Project', checkout_one: '/repo', checkout_two: '/two', shared_folder: '/shared' }));
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(storedCreation()).toMatchObject({ kind: 'paused', managedProjectId: 'project-1', request: { request_id: 'request-1' } });
+    expect(hook.result.current.canSend).toBe(false);
+    hook.unmount();
+    const reloaded = mountCreation();
+    await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
+    expect(reloaded.result.current.missingRootRecovery?.request.request_id).toBe('request-1');
+    expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+  });
+
+  it('ignores a paused observation 404 that arrives after explicit retry acceptance', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    const expectedRoots = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
+    seedStoredCreation('request-1', { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots, guidance: 'Restore first' });
+    const oldGet = deferred<ProductConversationCreationObservation>();
+    apiMock.getProductConversationCreation.mockReturnValueOnce(oldGet.promise).mockResolvedValue(pending);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    await act(async () => {
+      await hook.result.current.retryMissingRoot();
+      oldGet.reject(new ApiResponseError('Not found', 404));
+      await Promise.resolve();
+    });
+    expect(storedCreation()).toMatchObject({ kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    expect(creationStoreMock.clearProductCreationRequest).not.toHaveBeenCalled();
+    expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+  });
+
+  it('does not resend a managed uncertain request when recovery storage fails and reload sees 404', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    const expectedRoots = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
+    seedStoredCreation('request-1', { version: 3, kind: 'uncertain', request, managedProjectId: 'project-1', expectedRoots });
+    creationStoreMock.storeProductCreationRequest.mockRejectedValueOnce(new Error('disk unavailable'));
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
+    expect(storedCreation()).toMatchObject({ kind: 'uncertain', request });
+    hook.unmount();
+    mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(storedCreation()).toMatchObject({ kind: 'paused', request, expectedRoots });
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
 
   it('observes a concurrent acceptance after reload of a paused request', async () => {

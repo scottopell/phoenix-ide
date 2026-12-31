@@ -349,6 +349,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     const isCurrent = () => !controller.signal.aborted && activeRequestRef.current !== null
       && creationRequestId(activeRequestRef.current) === observedRequestId;
     const check = async () => {
+      const issuedFor = activeRequestRef.current;
       try {
         const result = await api.getProductConversationCreation(observedRequestId, controller.signal);
         if (!isCurrent()) return;
@@ -397,7 +398,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
           return;
         }
       } catch (err) {
-        if (!isCurrent()) return;
+        if (!isCurrent() || activeRequestRef.current !== issuedFor) return;
         if (err instanceof ApiResponseError && err.status === 404) {
           const active = activeRequestRef.current;
           if (active?.kind === 'accepted') {
@@ -416,8 +417,10 @@ export function useCreateConversation(navigate: (path: string) => void) {
               try {
                 await storeProductCreationRequest(paused);
                 if (!isCurrent() || activeRequestRef.current !== active) return;
+                activeRequestRef.current = paused;
                 setObservedRequest(paused);
-                await submitCreationRequest(active, false, paused);
+                setCreating(false);
+                setError(paused.guidance);
               } catch (storageError) {
                 setError(`Unable to save the original request for recovery. ${storageError instanceof Error ? storageError.message : ''}`);
               }
@@ -569,7 +572,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         llm_language: selectedLlmLanguage,
         ...(images.length > 0 ? { images: images.map((image) => ({ ...image })) } : {}),
       };
-      const uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: createRequest, ...(managedProjectId ? { managedProjectId, expectedRoots } : {}) };
+      const uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: createRequest, ...(managedProjectId && expectedRoots ? { managedProjectId, expectedRoots } : {}) };
       const durable: PendingCreationRequest = managedProjectId && expectedRoots
         ? { version: 3, kind: 'paused', request: createRequest, managedProjectId, expectedRoots, guidance: 'The original Project request may have been accepted. Observe it or explicitly retry the same request.' }
         : uncertain;
