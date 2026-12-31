@@ -10,6 +10,7 @@ import {
   activateProductCreationRequest,
   clearProductCreationRequest,
   creationRequestId,
+  pauseProductCreationRequest,
   readProductCreationRequest,
   storeProductCreationRequest,
 } from '../productCreationStore';
@@ -302,7 +303,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       if ((recovery || (err instanceof ApiResponseError && (err.code === 'managed_root_unavailable' || err.code === 'managed_recipe_changed'))) && uncertain.managedProjectId && uncertain.expectedRoots) {
         const paused: Extract<PendingCreationRequest, { kind: 'paused' }> = { ...uncertain, kind: 'paused', managedProjectId: uncertain.managedProjectId, expectedRoots: uncertain.expectedRoots, guidance: err instanceof Error ? err.message : 'Unable to retry the original request.' };
         try {
-          await storeProductCreationRequest(paused);
+          await pauseProductCreationRequest(paused);
           if (!isCurrent()) return;
           activeRequestRef.current = paused;
           setObservedRequest(paused);
@@ -439,7 +440,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
                 guidance: 'The original Project request may have been accepted. Restore its saved roots before retrying.',
               };
               try {
-                await storeProductCreationRequest(paused);
+                await pauseProductCreationRequest(paused);
                 if (!isCurrent() || activeRequestRef.current !== active) return;
                 activeRequestRef.current = paused;
                 setObservedRequest(paused);

@@ -160,6 +160,24 @@ export async function storeProductCreationRequest(pending: PendingCreationReques
   await transactionComplete(transaction);
 }
 
+export async function pauseProductCreationRequest(pending: Extract<PendingCreationRequest, { kind: 'paused' }>): Promise<void> {
+  const requestId = creationRequestId(pending);
+  const database = await openDatabase();
+  const transaction = database.transaction(REQUEST_STORE, 'readwrite');
+  const store = transaction.objectStore(REQUEST_STORE);
+  let written = false;
+  const existing = store.get(requestId);
+  existing.onsuccess = () => {
+    const previous = parsePendingCreationRequest(existing.result);
+    if (previous && (previous.kind === 'uncertain' || previous.kind === 'paused')) {
+      store.put(pending, requestId);
+      written = true;
+    }
+  };
+  await transactionComplete(transaction);
+  if (!written) throw new Error('Creation recovery state changed before it could be paused.');
+}
+
 export async function clearProductCreationRequest(requestId: string): Promise<void> {
   const database = await openDatabase();
   const transaction = database.transaction(REQUEST_STORE, 'readwrite');

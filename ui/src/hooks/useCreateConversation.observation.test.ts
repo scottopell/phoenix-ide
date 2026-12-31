@@ -38,6 +38,7 @@ vi.mock('../utils/uuid', () => ({ generateUUID: generateUUIDMock }));
 vi.mock('../productCreationStore', async () => ({
   ...await vi.importActual<typeof import('../productCreationStore')>('../productCreationStore'),
   ...creationStoreMock,
+  pauseProductCreationRequest: creationStoreMock.storeProductCreationRequest,
 }));
 
 function deferred<T>() {
