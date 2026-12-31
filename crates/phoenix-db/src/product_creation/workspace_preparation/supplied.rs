@@ -9,6 +9,17 @@ struct Root {
     directory: Option<String>,
 }
 
+fn unambiguous_checkout(root: &Root, roots: &[Root]) -> bool {
+    let Some(name) = root.path.file_name() else {
+        return false;
+    };
+    roots
+        .iter()
+        .filter(|other| other.path.file_name() == Some(name))
+        .count()
+        == 1
+}
+
 impl Database {
     async fn supplied_roots(&self, request: &str) -> DbResult<Vec<Root>> {
         type Row = (
@@ -91,10 +102,11 @@ impl Database {
         self.verify_supplied_for_lifecycle(request, None, 2).await?;
         let roots = self.supplied_roots(request).await?;
         roots
-            .into_iter()
+            .iter()
             .enumerate()
+            .filter(|(_, root)| unambiguous_checkout(root, &roots))
             .filter_map(|(ordinal, root)| {
-                root.checkout.map(|identity| {
+                root.checkout.as_ref().map(|identity| {
                     let path = root
                         .path
                         .to_str()
@@ -102,7 +114,7 @@ impl Database {
                         .to_owned();
                     let ordinal = i64::try_from(ordinal)
                         .map_err(|_| DbError::Serialization("invalid root ordinal".into()))?;
-                    Ok((ordinal, path, identity.checkout))
+                    Ok((ordinal, path, identity.checkout.clone()))
                 })
             })
             .collect()
@@ -469,5 +481,37 @@ impl Database {
         }
         self.verify_supplied_for_lifecycle(request, Some(claim), 0)
             .await
+    }
+}
+
+#[cfg(test)]
+mod supplied_name_tests {
+    use super::*;
+
+    fn root(path: &str) -> Root {
+        Root {
+            kind: String::new(),
+            path: path.into(),
+            configured: path.into(),
+            checkout: None,
+            directory: None,
+        }
+    }
+
+    #[test]
+    fn supplied_checkout_names_refuse_collisions_with_any_root() {
+        let roots = vec![root("/a/repo"), root("/b/repo"), root("/c/shared")];
+        assert!(!unambiguous_checkout(&roots[0], &roots));
+        assert!(!unambiguous_checkout(&roots[1], &roots));
+        assert!(unambiguous_checkout(&roots[2], &roots));
+        let shared_collision = vec![root("/a/repo"), root("/b/other"), root("/c/repo")];
+        assert!(!unambiguous_checkout(
+            &shared_collision[0],
+            &shared_collision
+        ));
+        assert!(unambiguous_checkout(
+            &shared_collision[1],
+            &shared_collision
+        ));
     }
 }

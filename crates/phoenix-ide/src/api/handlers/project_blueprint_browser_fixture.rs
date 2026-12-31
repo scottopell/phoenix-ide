@@ -13083,6 +13083,69 @@ async fn managed_opening_recovers_across_process_restart() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn assert_supplied_database_guards(
+    db: &phoenix_db::Database,
+    request: &str,
+    two: bool,
+    destination: &std::path::Path,
+) {
+    let binding: (i64, Option<String>) = sqlx::query_as("SELECT count(*), max(destination) FROM valid_project_workspace_bindings WHERE request_id=?1")
+        .bind(request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(binding, (1, Some(destination.to_str().unwrap().to_owned())));
+    let root_error = sqlx::query("UPDATE product_creation_project_roots SET location='/substituted' WHERE request_id=?1 AND ordinal=0")
+        .bind(request).execute(db.pool()).await.unwrap_err().to_string();
+    assert!(
+        root_error.contains("preserve supplied roots"),
+        "{root_error}"
+    );
+    if two {
+        let link_error = sqlx::query("UPDATE project_supplied_links SET link_identity='substituted' WHERE request_id=?1 AND ordinal=0")
+            .bind(request).execute(db.pool()).await.unwrap_err().to_string();
+        assert!(
+            link_error.contains("preserve supplied links"),
+            "{link_error}"
+        );
+    }
+    let owner_error = sqlx::query("INSERT INTO project_unowned_preparations(request_id,destination,parent_identity,generation,worker_id,claim_token) VALUES (?1,'/incompatible-owner','x',1,'other','other')")
+        .bind(request).execute(db.pool()).await.unwrap_err().to_string();
+    assert!(
+        owner_error.contains("conflicting supplied preparation"),
+        "{owner_error}"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_supplied_composition(
+    destination: &std::path::Path,
+    first: &std::path::Path,
+    second: &std::path::Path,
+    shared: &std::path::Path,
+) {
+    for (name, source) in [
+        ("0-direct", first),
+        ("1-direct", second),
+        ("2-shared", shared),
+    ] {
+        assert_eq!(
+            std::fs::canonicalize(destination.join(name)).unwrap(),
+            std::fs::canonicalize(source).unwrap()
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(destination.join("0-direct/original")).unwrap(),
+        "first sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("1-direct/original")).unwrap(),
+        "second sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("2-shared/live")).unwrap(),
+        "live shared content"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_lines)]
 async fn supplied_project_browser_journey(two: bool) {
     use std::os::unix::fs::DirBuilderExt;
@@ -13226,6 +13289,10 @@ async fn supplied_project_browser_journey(two: bool) {
         .verify_published_direct_project_workspace(request)
         .await
         .unwrap();
+    assert_supplied_database_guards(&db, request, two, &destination).await;
+    if two {
+        assert_supplied_composition(&destination, &first, &second, &shared);
+    }
     let handle = state
         .runtime
         .private_project_test_handle(&runtime_id)
@@ -13292,6 +13359,10 @@ async fn supplied_project_browser_journey(two: bool) {
             .unwrap(),
         destination
     );
+    assert_supplied_database_guards(&db, request, two, &destination).await;
+    if two {
+        assert_supplied_composition(&destination, &first, &second, &shared);
+    }
     let provider = std::sync::Arc::new(ManagedJourneyLlm {
         expected_read: if two {
             "second sentinel"
