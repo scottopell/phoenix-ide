@@ -183,6 +183,17 @@ try {
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
   await page.getByText('Final Project name · Archived', { exact: true }).waitFor();
-  console.log(JSON.stringify({ phase: 'single-project-edited-archived', oldRequest: firstBody.request_id, newRequest: newBody.request_id, staleEditRefused: true, explicitReview: true, secondStaleRefused: true, replayAccepted: true, archivedRefused: true }));
+  const originalRow = page.locator(`[data-product-conversation-id="${firstBody.product_conversation_id}"]`);
+  await originalRow.getByRole('button', { name: /^Actions for conversation/ }).click();
+  await originalRow.getByRole('button', { name: /^Close conversation/ }).click();
+  const closeDialog = page.getByRole('dialog', { name: 'Close Conversation' });
+  await closeDialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await closeDialog.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: /^History/ }).first().click();
+  const historyRow = page.locator(`[data-product-conversation-id="${firstBody.product_conversation_id}"]`);
+  await historyRow.waitFor();
+  await historyRow.locator('button').first().click();
+  await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
+  console.log(JSON.stringify({ phase: 'single-project-edited-archived', oldRequest: firstBody.request_id, newRequest: newBody.request_id, staleEditRefused: true, explicitReview: true, secondStaleRefused: true, replayAccepted: true, archivedRefused: true, historyReopened: true }));
   await context.close();
 } finally { await browser.close(); }
