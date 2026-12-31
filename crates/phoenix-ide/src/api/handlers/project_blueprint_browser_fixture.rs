@@ -10314,6 +10314,11 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             }
             13 => {
                 assert!(results[12].1);
+                assert!(
+                    results[12].2.contains("unknown checkout name"),
+                    "{}",
+                    results[12].2
+                );
                 (
                     "managed_create",
                     "shared-checkout",
@@ -10322,6 +10327,13 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             }
             14 => {
                 assert!(results[13].1);
+                assert!(
+                    results[13]
+                        .2
+                        .contains("shared folder is not a managed checkout"),
+                    "{}",
+                    results[13].2
+                );
                 ("managed_recovery", "both-recovery", serde_json::json!({}))
             }
             15 => {
@@ -11405,6 +11417,12 @@ async fn managed_edit_journey_restart_recovery() {
         assert_eq!(record["outcome"], "exchanged");
     }
     assert_eq!(page["records"][0]["outcome"], "exchanged");
+    let first_retained = std::path::Path::new(
+        page["records"][0]["candidate_path_on_server"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_eq!(std::fs::read(first_retained).unwrap(), b"first sentinel");
     assert_eq!(
         page["records"][1]["candidate_path_on_server"],
         retained.to_str().unwrap()
@@ -11446,6 +11464,10 @@ async fn managed_edit_journey_restart_recovery() {
     assert_eq!(
         std::fs::read(moved.join(retained.file_name().unwrap())).unwrap(),
         b"second sentinel"
+    );
+    assert_eq!(
+        std::fs::read(moved.join(first_retained.file_name().unwrap())).unwrap(),
+        b"first sentinel"
     );
     std::fs::remove_dir(custody_workspace).unwrap();
     std::fs::rename(&moved, custody_workspace).unwrap();
