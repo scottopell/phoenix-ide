@@ -390,12 +390,12 @@ mod tests {
         assert!(config.permits_predecessor_history("helper"));
         assert!(!config.permits_predecessor_history("other"));
         files.set_user(
-            r#"
+            r"
             version = 1
             [coordinators.helper]
             enabled = false
             predecessor_history = true
-            "#,
+            ",
         );
         assert!(!files.snapshot().permits_predecessor_history("helper"));
     }
