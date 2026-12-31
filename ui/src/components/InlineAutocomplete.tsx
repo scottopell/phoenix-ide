@@ -115,8 +115,8 @@ export function detectTrigger(value: string, cursorPos: number): TriggerState | 
 }
 
 export function formatConversationCompletion(title: string, id: string): string {
-  // Escaping token starts keeps a link label from invoking another reference.
-  const label = title.replace(/\s+/gu, ' ').trim().replace(/[\\[\]`*_~<>&]|(?<= )[@/]|(?<= )\.(?=\/)/gu, '\\$&');
+  // A title is display text, not a /skill or ./path token, even after Unicode whitespace.
+  const label = title.replace(/[\s\p{White_Space}]+/gu, ' ').trim().replace(/[\\[\]`*_~<>&/]|(?<= )@/gu, '\\$&');
   return `[${label || 'Untitled conversation'}](@conv:${id}) `;
 }
 

@@ -561,6 +561,19 @@ describe('InputArea conversation autocomplete', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it('keeps a slash command after Unicode whitespace inside the link label', async () => {
+    const title = 'Review\u0085/rollout ./results';
+    vi.spyOn(api, 'listProductConversations').mockResolvedValue({
+      product_conversations: [composerConversation(RELEASE_CONVERSATION_ID, title)],
+      coordinator: null, history_count: 0,
+    });
+    render(<RecoveryHarness send={vi.fn(async () => {})} initialDraft="" />);
+    const field = screen.getByRole('textbox');
+    fireEvent.change(field, { target: { value: `See @${RELEASE_CONVERSATION_ID}` } });
+    fireEvent.click(await screen.findByRole('option', { name: new RegExp(RELEASE_CONVERSATION_ID) }));
+    expect(field).toHaveValue(`See [Review \\/rollout .\\/results](@conv:${RELEASE_CONVERSATION_ID}) `);
+  });
+
   it('does not search inside a plain email or an existing link destination', () => {
     const listing = vi.spyOn(api, 'listProductConversations');
     render(<RecoveryHarness send={vi.fn(async () => {})} initialDraft="" />);

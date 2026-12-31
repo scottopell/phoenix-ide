@@ -3169,6 +3169,19 @@ mod tests {
         let mut message = phoenix_core::domain::db_schema::UserContent::new(expanded.display_text);
         message.llm_text = expanded.llm_text;
         assert_eq!(message.llm_text(), draft);
+
+        // Prove the fixture activates skill expansion for a real /rollout token.
+        let invocation = super::expand_message_with_home(
+            &db,
+            &ember.id,
+            &ember.cwd,
+            "/rollout notes",
+            MessageExpansionPolicy::ExpandReferences,
+            Some(home.path()),
+        )
+        .await
+        .unwrap();
+        assert!(invocation.skill_invocation.is_some());
     }
 
     #[tokio::test]
