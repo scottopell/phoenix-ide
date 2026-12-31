@@ -1,10 +1,12 @@
 //! Durable Coordinator identities. Only Ember owns the singleton marker and home.
 
+use std::collections::HashMap;
+
 use phoenix_core::domain::product_conversation::ProductConversationId;
 use phoenix_core::llm_language::LlmLanguage;
 use sqlx::{Executor, Row, Sqlite, SqliteConnection, Transaction};
 
-use crate::{conv_state_kind, ConvState, Database, DbError, DbResult};
+use crate::{conv_state_kind, ConvState, Conversation, Database, DbError, DbResult};
 
 pub const EMBER_COORDINATOR_NAME: &str = "ember";
 
@@ -183,6 +185,62 @@ impl Database {
             .is_some_and(|(id, name, current)| {
                 id == product_conversation_id.as_str() && name.is_some() && current
             }))
+    }
+
+    /// Read a named head's saved predecessors in root-to-leaf order. Head admission
+    /// and lineage share a snapshot; this does not read the head's messages,
+    /// opening or pending steering. Returns `None` for an invalid head or chain.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot read the lineage.
+    pub async fn named_coordinator_predecessors(
+        &self,
+        product_id: &ProductConversationId,
+        head: &str,
+    ) -> DbResult<Option<Vec<Conversation>>> {
+        let mut tx = self.pool.begin().await?;
+        if !named_coordinator_admission_on(&mut *tx, head)
+            .await?
+            .is_some_and(|(id, name, current)| {
+                id == product_id.as_str() && name.is_some() && current
+            })
+        {
+            return Ok(None);
+        }
+        let members: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT id, continued_in_conv_id FROM conversations
+             WHERE product_conversation_id = ?1 AND runtime_role = 'coordinator'
+                AND parent_conversation_id IS NULL AND id <> ?2",
+        )
+        .bind(product_id.as_str())
+        .bind(head)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut by_successor = HashMap::with_capacity(members.len());
+        for (id, successor) in members {
+            let Some(successor) = successor else {
+                return Ok(None);
+            };
+            if by_successor.insert(successor, id).is_some() {
+                return Ok(None);
+            }
+        }
+        let mut ids = vec![head.to_owned()];
+        while let Some(id) = ids
+            .last()
+            .and_then(|successor| by_successor.remove(successor))
+        {
+            ids.push(id);
+        }
+        if !by_successor.is_empty() {
+            return Ok(None);
+        }
+        let mut predecessors = Vec::with_capacity(ids.len() - 1);
+        for id in ids.into_iter().skip(1).rev() {
+            predecessors.push(Self::get_conversation_on(&mut *tx, &id).await?);
+        }
+        tx.commit().await?;
+        Ok(Some(predecessors))
     }
 
     /// Look up a named steering send at its original address, even when the

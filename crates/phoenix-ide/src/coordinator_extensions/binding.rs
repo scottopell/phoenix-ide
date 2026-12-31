@@ -181,6 +181,10 @@ impl ExtensionRuntime {
         self.named.model_pin(name)
     }
 
+    pub(crate) fn predecessor_history(&self, name: &str) -> bool {
+        self.named.permits_predecessor_history(name)
+    }
+
     pub(crate) fn follows_user_mcp_catalog(&self, name: &str) -> bool {
         self.named.follows_user_mcp_catalog(name)
     }
