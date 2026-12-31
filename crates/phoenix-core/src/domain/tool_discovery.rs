@@ -31,6 +31,46 @@ impl ToolDiscoveryMode {
 pub enum ToolDiscoveryProtocol {
     Function,
     OpenAiClient,
+    OpenAiHosted,
+}
+
+/// Deterministic `tool_call_id` used to identify the durable hosted-search
+/// discovery record owned by `owner_message_id`.
+#[must_use]
+pub fn hosted_search_call_id(owner_message_id: &str) -> String {
+    format!("hosted-search:{owner_message_id}")
+}
+
+/// Extract unique tool names loaded by server-executed `tool_search_output`
+/// items in a Responses API output list, preserving first-seen order.
+#[must_use]
+pub fn hosted_search_loaded_tool_names(output_items: &[serde_json::Value]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut names = Vec::new();
+    for item in output_items {
+        if item.get("type").and_then(serde_json::Value::as_str) != Some("tool_search_output")
+            || item.get("execution").and_then(serde_json::Value::as_str) != Some("server")
+            || item.get("status").and_then(serde_json::Value::as_str) != Some("completed")
+            || item.get("call_id").is_some_and(|id| !id.is_null())
+        {
+            continue;
+        }
+        let Some(tools) = item.get("tools").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for tool in tools {
+            if let Some(name) = tool
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty() && *name != TOOL_SEARCH_NAME)
+            {
+                if seen.insert(name.to_owned()) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    names
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -284,5 +324,51 @@ mod tests {
         let catalog = vec![eager, tool_search_definition()];
         let query = ToolSearchQuery::parse_input(&serde_json::json!({"query":"find"})).unwrap();
         assert!(search_tools(&catalog, &query).is_empty());
+    }
+
+    #[test]
+    fn hosted_search_loaded_tool_names_deduplicates_completed_server_outputs() {
+        let items = vec![
+            serde_json::json!({"type":"reasoning","id":"rs_1"}),
+            serde_json::json!({
+                "type":"tool_search_output",
+                "execution":"server",
+                "call_id":null,
+                "status":"completed",
+                "tools":[
+                    {"type":"function","name":"alpha"},
+                    {"type":"function","name":"beta"},
+                    {"type":"function","name":TOOL_SEARCH_NAME}
+                ]
+            }),
+            serde_json::json!({
+                "type":"tool_search_output",
+                "execution":"client",
+                "call_id":"call-1",
+                "status":"completed",
+                "tools":[{"type":"function","name":"client_only"}]
+            }),
+            serde_json::json!({
+                "type":"tool_search_output",
+                "execution":"server",
+                "call_id":null,
+                "status":"in_progress",
+                "tools":[{"type":"function","name":"incomplete"}]
+            }),
+            serde_json::json!({
+                "type":"tool_search_output",
+                "execution":"server",
+                "call_id":null,
+                "status":"completed",
+                "tools":[
+                    {"type":"function","name":"beta"},
+                    {"type":"function","name":"gamma"}
+                ]
+            }),
+        ];
+        assert_eq!(
+            hosted_search_loaded_tool_names(&items),
+            vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()]
+        );
     }
 }

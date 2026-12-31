@@ -4,7 +4,7 @@
 
 use "./llm.allium" as llm
 
-enum DiscoveryProtocol { function | openai_client }
+enum DiscoveryProtocol { function | openai_client | openai_hosted }
 enum DiscoveryOutcome { success | error }
 enum DiscoveryReceiptStatus { proposed | committed }
 
@@ -100,7 +100,11 @@ contract QualifiedToolDiscovery {
     @invariant NativeWirePlacementPreservesMeaning
         -- Hosted OpenAI server search is consumed by provider-native replay,
         -- never dispatched as a local ToolUse. Accepted whole output envelopes
-        -- retain search_call/search_output within the unsettled exchange.
+        -- retain search_call/search_output within the unsettled exchange, and
+        -- settled turns after Idle replay clears reconstruct server
+        -- tool_search_call/tool_search_output inline at the owning assistant
+        -- message from durable catalog-authenticated openai_hosted rows while
+        -- keeping the leading declaration prefix unchanged.
         -- Native Codex client results emit typed schemas in tool_search_output
         -- at discovery, not in newly prepended deferred declarations. Ordinary
         -- local function results expose names; subsequent function declarations
