@@ -45,9 +45,9 @@ export function usesGfmSyntax(text: string): boolean {
   return false;
 }
 
-export function prepareMarkdown(source: string, mode: MarkdownMode): Root {
+export function prepareMarkdown(source: string, mode: MarkdownMode, enableMath = true): Root {
   const gfm = usesGfmSyntax(source);
-  const math = source.includes('$');
+  const math = enableMath && source.includes('$');
   const definitions = new Map<string, Extract<Nodes, { type: 'definition' }>>();
   let tree: Root;
   if (mode === 'conversation') {

@@ -78,3 +78,30 @@ it('keeps an unfinished streaming equation readable and typesets it when closed'
   rerender(streaming(display));
   await waitFor(() => expectDisplay(container));
 });
+
+it.each([conversation, file])('a price does not consume the next formula or a Markdown link', (surface) => {
+  const { container } = render(surface('Cost ($5) + ($x$). A $5 fee (see [prices](https://example.com)) and then **$x^2$**.'));
+  expect(container.textContent).toContain('Cost ($5) + (');
+  expect(container.textContent).toContain('A $5 fee');
+  expect(screen.getByRole('link', { name: 'prices' })).toBeVisible();
+  expect(container.querySelectorAll('.katex')).toHaveLength(2);
+  expect(container.querySelector('strong .katex')).toBeInTheDocument();
+});
+
+it.each([conversation, file])('supports escaped dollars inside TeX and prose beside a display equation', (surface) => {
+  const inline = String.raw`$\text{Price: \$5}$`;
+  const { container } = render(surface(`Before\n${display}\nAfter ${inline}.`));
+  expectDisplay(container);
+  expect(container.querySelector('.markdown-math-inline .katex-html')?.textContent).toContain('Price: $5');
+});
+
+it('preserves document heading anchors and allows Find on visible literal fallback', () => {
+  const unsupported = String.raw`$\notKnown{needle}$`;
+  const { container, rerender } = render(file(`# Energy $E=mc^2$\n\n[Jump](#energy-emc2)\n\nBefore ${unsupported} after.`, 'needle'));
+  expect(screen.getByRole('heading')).toHaveAttribute('id', 'energy-emc2');
+  expect(screen.getByRole('link', { name: 'Jump' })).toHaveAttribute('href', '#energy-emc2');
+  expect(container.querySelector('.markdown-math-source mark')?.textContent).toBe('needle');
+  rerender(file('red$x$blue', 'redblue'));
+  expect(container.querySelector('mark')).toBeNull();
+  expect(container.querySelector('.katex')).toBeInTheDocument();
+});

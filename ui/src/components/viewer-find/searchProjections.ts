@@ -1,3 +1,5 @@
+import type { Nodes } from 'mdast';
+import { mathSource } from '../markdownMathSyntax';
 import { eventCardFragments } from '../ConversationEventCard';
 import { prepareMarkdown, type MarkdownMode } from '../prepareMarkdown';
 
@@ -341,20 +343,6 @@ export type ConversationSearchProjection = SearchableSourceProjection<
   ConversationSearchSource
 >;
 
-interface MarkdownNodePosition {
-  start?: { line?: number; offset?: number | undefined };
-  end?: { line?: number; offset?: number | undefined };
-}
-
-interface MarkdownNode {
-  type: string;
-  position?: MarkdownNodePosition | undefined;
-  children?: MarkdownNode[];
-  value?: string | undefined;
-  alt?: string | null | undefined;
-  lang?: string | null | undefined;
-}
-
 export interface MarkdownDisplayBlock {
   id: string;
   lineNumber: number;
@@ -364,22 +352,23 @@ export interface MarkdownDisplayBlock {
   language?: string;
 }
 
-function renderedMarkdownText(node: MarkdownNode): string {
+function renderedMarkdownText(node: Nodes): string {
   const text: string[] = [];
   const stack = [node];
   while (stack.length) {
     const current = stack.pop()!;
-    if (current.type === 'image' || current.type === 'imageReference' || current.type === 'inlineMath') continue;
-    if (typeof current.value === 'string') text.push(current.value);
-    else if (current.children) for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]!);
+    if (current.type === 'image' || current.type === 'imageReference') continue;
+    if (current.type === 'inlineMath') text.push(mathSource(current));
+    else if ('value' in current && typeof current.value === 'string') text.push(current.value);
+    else if ('children' in current) for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]!);
   }
   return text.join('');
 }
 
-export function buildMarkdownDisplayBlocks(markdown: string, mode: MarkdownMode): readonly MarkdownDisplayBlock[] {
-  const tree: MarkdownNode = prepareMarkdown(markdown, mode);
+export function buildMarkdownDisplayBlocks(markdown: string, mode: MarkdownMode, enableMath = true): readonly MarkdownDisplayBlock[] {
+  const tree = prepareMarkdown(markdown, mode, enableMath);
   const blocks: MarkdownDisplayBlock[] = [];
-  const stack: { node: MarkdownNode; path: number[] }[] = [{ node: tree, path: [] }];
+  const stack: { node: Nodes; path: number[] }[] = [{ node: tree, path: [] }];
   while (stack.length) {
     const { node, path } = stack.pop()!;
     if (node.type !== 'root' && node.position?.start?.line && node.position.start.offset !== undefined && node.position.end?.offset !== undefined) {
@@ -393,12 +382,12 @@ export function buildMarkdownDisplayBlocks(markdown: string, mode: MarkdownMode)
             sourceRange: { start: node.position.start.offset, end: node.position.end.offset },
             searchableText,
             kind: node.type,
-            ...(node.lang ? { language: node.lang } : {}),
+            ...(node.type === 'code' && node.lang ? { language: node.lang } : {}),
           });
         }
       }
     }
-    if (node.children) for (let i = node.children.length - 1; i >= 0; i--) stack.push({ node: node.children[i]!, path: [...path, i] });
+    if ('children' in node) for (let i = node.children.length - 1; i >= 0; i--) stack.push({ node: node.children[i]!, path: [...path, i] });
   }
   return blocks;
 }
