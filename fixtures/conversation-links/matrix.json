@@ -101,6 +101,85 @@
       "ios_action": "in_app_document_sheet"
     },
     {
+      "id": "niche-extension-sibling-blood",
+      "label": "main.blood",
+      "href": "main.blood",
+      "web_kind": "file_path",
+      "web_file_path": "main.blood",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "main.blood",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "niche-extension-sibling-blood-with-line",
+      "label": "proof.blood",
+      "href": "proof.blood:42",
+      "web_kind": "file_path",
+      "web_file_path": "proof.blood",
+      "web_line": 42,
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "./proof.blood:42",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "parent-relative-allium-with-line-anchor",
+      "label": "Rule",
+      "href": "../../other-repo/specs/bedrock/bedrock.allium#L1788",
+      "web_kind": "file_path",
+      "web_file_path": "../../other-repo/specs/bedrock/bedrock.allium",
+      "web_line": 1788,
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "../../other-repo/specs/bedrock/bedrock.allium#L1788",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "relative-known-extensionless-makefile",
+      "label": "Build rules",
+      "href": "./Makefile:12",
+      "web_kind": "file_path",
+      "web_file_path": "./Makefile",
+      "web_line": 12,
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "./Makefile:12",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "dotfile-gitignore",
+      "label": "Ignore rules",
+      "href": ".gitignore",
+      "web_kind": "file_path",
+      "web_file_path": ".gitignore",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": ".gitignore",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "binary-extension-candidate-checked-by-server",
+      "label": "Manual PDF",
+      "href": "docs/manual.pdf",
+      "web_kind": "file_path",
+      "web_file_path": "docs/manual.pdf",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "docs/manual.pdf",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "schemeless-www-domain-rejected",
+      "label": "Forgotten scheme",
+      "href": "www.example.com",
+      "web_kind": "unsupported",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text"
+    },
+    {
+      "id": "numeric-version-not-a-file",
+      "label": "Version",
+      "href": "1.2",
+      "web_kind": "unsupported",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text"
+    },
+    {
       "id": "typed-conv-uuid",
       "label": "Product conversation",
       "href": "@conv:58cff20d-81c3-4655-b9d8-61fe615bda28",

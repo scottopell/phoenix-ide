@@ -61,17 +61,10 @@ struct ConversationFileTarget: Equatable, Hashable, Identifiable {
         self.endLine = resolvedLines?.1
     }
 
-    private static let allowedExtensions: Set<String> = [
-        "md", "markdown", "rs", "ts", "tsx", "js", "jsx", "py", "go", "json", "yaml", "yml",
-        "toml", "txt", "css", "scss", "html", "htm", "vue", "svelte", "sh", "bash", "sql",
-        "graphql", "proto", "xml", "ini", "env", "conf", "cfg", "lock", "c", "h", "cpp", "hpp",
-        "java", "kt", "swift", "rb", "php", "ex", "exs", "hs", "ml", "zig", "scala", "mod",
-        "sum", "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "bmp", "tiff", "tif",
-    ]
-
     private static let knownExtensionlessFiles: Set<String> = [
         "Makefile", "Dockerfile", "Justfile", "README", "LICENSE",
-        "Gemfile", "Rakefile", ".gitignore", ".gitattributes", ".dockerignore", ".editorconfig",
+        "CHANGELOG", "NOTICE", "AUTHORS", "Gemfile", "Rakefile",
+        "Brewfile", "Procfile", "Vagrantfile", "BUILD", "WORKSPACE",
     ]
 
     private static let excludedAbsoluteNamespaces: Set<String> = [
@@ -85,14 +78,43 @@ struct ConversationFileTarget: Equatable, Hashable, Identifiable {
         return (v >= 0x30 && v <= 0x39)
             || (v >= 0x41 && v <= 0x5A)
             || (v >= 0x61 && v <= 0x7A)
-            || v == 0x5F || v == 0x2E || v == 0x2D
+            || v == 0x5F || v == 0x2E || v == 0x2B || v == 0x2D
+    }
+
+    private static func isASCIILetter(_ scalar: UnicodeScalar) -> Bool {
+        guard scalar.isASCII else { return false }
+        let v = scalar.value
+        return (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+    }
+
+    private static func isASCIIExtChar(_ scalar: UnicodeScalar) -> Bool {
+        guard scalar.isASCII else { return false }
+        let v = scalar.value
+        return (v >= 0x30 && v <= 0x39)
+            || (v >= 0x41 && v <= 0x5A)
+            || (v >= 0x61 && v <= 0x7A)
+            || v == 0x5F || v == 0x2B
     }
 
     private static func parsePositiveLine(_ value: Substring) -> Int? {
-        guard !value.isEmpty, value.unicodeScalars.allSatisfy({ $0.isASCII && $0.value >= 0x30 && $0.value <= 0x39 }),
+        guard !value.isEmpty,
+              !value.hasPrefix("0"),
+              value.unicodeScalars.allSatisfy({ $0.isASCII && $0.value >= 0x30 && $0.value <= 0x39 }),
               let number = Int(value), number > 0
         else { return nil }
         return number
+    }
+
+    private static func parseLineWithOptionalColumn(_ value: Substring) -> Int? {
+        if let colMarker = value.firstIndex(of: "C") {
+            let lineStr = value[..<colMarker]
+            let colStr = value[value.index(after: colMarker)...]
+            guard let line = parsePositiveLine(lineStr),
+                  parsePositiveLine(colStr) != nil
+            else { return nil }
+            return line
+        }
+        return parsePositiveLine(value)
     }
 
     private static func parseLineHash(_ fragment: String) -> (Int, Int?)? {
@@ -102,13 +124,13 @@ struct ConversationFileTarget: Equatable, Hashable, Identifiable {
             let startStr = rest[..<dash]
             var endStr = rest[rest.index(after: dash)...]
             if endStr.hasPrefix("L") { endStr = endStr.dropFirst() }
-            guard let start = parsePositiveLine(startStr),
-                  let end = parsePositiveLine(endStr),
+            guard let start = parseLineWithOptionalColumn(startStr),
+                  let end = parseLineWithOptionalColumn(endStr),
                   end >= start
             else { return nil }
             return (start, end)
         }
-        guard let start = parsePositiveLine(rest) else { return nil }
+        guard let start = parseLineWithOptionalColumn(rest) else { return nil }
         return (start, nil)
     }
 
@@ -140,11 +162,51 @@ struct ConversationFileTarget: Equatable, Hashable, Identifiable {
         return (path, (line, nil))
     }
 
-    private static func hasRecognizedExtension(_ filename: Substring) -> Bool {
+    private static func isFileNameCandidate(_ filename: Substring, isBareSingleSegment: Bool) -> Bool {
+        if knownExtensionlessFiles.contains(String(filename)) {
+            return true
+        }
+        if filename.hasPrefix(".") {
+            let afterDot = filename.dropFirst()
+            guard !afterDot.hasSuffix("."),
+                  !afterDot.contains(".."),
+                  let first = afterDot.unicodeScalars.first,
+                  isASCIILetter(first),
+                  afterDot.unicodeScalars.allSatisfy({ scalar in
+                      guard scalar.isASCII else { return false }
+                      let v = scalar.value
+                      return (v >= 0x30 && v <= 0x39)
+                          || (v >= 0x41 && v <= 0x5A)
+                          || (v >= 0x61 && v <= 0x7A)
+                          || v == 0x5F || v == 0x2E || v == 0x2D
+                  })
+            else { return false }
+            return true
+        }
         guard let dot = filename.lastIndex(of: ".") else { return false }
         let stem = filename[..<dot]
-        let ext = filename[filename.index(after: dot)...].lowercased()
-        return !stem.isEmpty && allowedExtensions.contains(ext)
+        let ext = filename[filename.index(after: dot)...]
+        guard !stem.isEmpty,
+              !stem.hasPrefix("."),
+              !stem.hasSuffix("."),
+              stem.unicodeScalars.contains(where: { scalar in
+                  guard scalar.isASCII else { return false }
+                  let v = scalar.value
+                  return (v >= 0x30 && v <= 0x39)
+                      || (v >= 0x41 && v <= 0x5A)
+                      || (v >= 0x61 && v <= 0x7A)
+                      || v == 0x5F || v == 0x2D
+              })
+        else { return false }
+        guard !ext.isEmpty,
+              ext.count <= 20,
+              ext.unicodeScalars.allSatisfy(isASCIIExtChar),
+              ext.unicodeScalars.contains(where: isASCIILetter)
+        else { return false }
+        if isBareSingleSegment && filename.lowercased().hasPrefix("www.") {
+            return false
+        }
+        return true
     }
 
     private static func isValidFilePathCore(_ path: String) -> Bool {
@@ -156,17 +218,20 @@ struct ConversationFileTarget: Equatable, Hashable, Identifiable {
                 !seg.isEmpty && seg != "." && seg != ".." && seg.unicodeScalars.allSatisfy(isPathChar)
             }) else { return false }
             let last = segments[segments.count - 1]
-            return hasRecognizedExtension(last) || knownExtensionlessFiles.contains(String(last))
+            return isFileNameCandidate(last, isBareSingleSegment: false)
         }
         let segments = path.split(separator: "/", omittingEmptySubsequences: false)
         guard let last = segments.last,
               !last.isEmpty, last != ".", last != "..",
               last.unicodeScalars.allSatisfy(isPathChar)
         else { return false }
+        if segments.count > 1 && segments[0].lowercased().hasPrefix("www.") {
+            return false
+        }
         let leadingValid = segments.dropLast().allSatisfy { seg in
             !seg.isEmpty && seg.unicodeScalars.allSatisfy(isPathChar)
         }
-        return leadingValid && hasRecognizedExtension(last)
+        return leadingValid && isFileNameCandidate(last, isBareSingleSegment: segments.count == 1)
     }
 }
 

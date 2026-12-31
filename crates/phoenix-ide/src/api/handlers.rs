@@ -20783,6 +20783,135 @@ mod file_read_tests {
         }
     }
 
+    #[tokio::test]
+    async fn read_file_opens_niche_extensions_and_parent_relative_paths_inside_root_and_distinguishes_inaccessible_vs_binary(
+    ) {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("outside");
+
+        let turn_dir = workspace.path().join("project").join("turn");
+        let bedrock_dir = workspace
+            .path()
+            .join("other-repo")
+            .join("specs")
+            .join("bedrock");
+        std::fs::create_dir_all(&turn_dir).expect("turn dir");
+        std::fs::create_dir_all(&bedrock_dir).expect("bedrock dir");
+
+        let main_blood = turn_dir.join("main.blood");
+        let proof_blood = turn_dir.join("proof.blood");
+        let allium_path = bedrock_dir.join("bedrock.allium");
+        let pdf_path = turn_dir.join("manual.pdf");
+        let binary_blood = turn_dir.join("raw.blood");
+        let outside_allium = outside.path().join("secret.allium");
+
+        std::fs::write(&main_blood, "fn main() -> Int { 0 }\n").expect("main.blood");
+        std::fs::write(&proof_blood, "theorem ok : True := trivial\n").expect("proof.blood");
+        let mut allium_lines = String::new();
+        for n in 1..=1787 {
+            use std::fmt::Write as _;
+            let _ = writeln!(allium_lines, "// line {n}");
+        }
+        allium_lines.push_str("rule TargetRule {\n    when: Trigger()\n}\n");
+        std::fs::write(&allium_path, &allium_lines).expect("bedrock.allium");
+        std::fs::write(&pdf_path, b"%PDF-1.7\n").expect("manual.pdf");
+        std::fs::write(&binary_blood, b"\x00\x01\x02binary").expect("raw.blood");
+        std::fs::write(&outside_allium, "rule Secret {}\n").expect("outside.allium");
+
+        let state = state_with_root(workspace.path()).await;
+
+        // 1. Niche sibling `.blood` files open as UTF-8 text (Unknown category fallback).
+        for (path, expected_snippet) in [
+            (&main_blood, "fn main() -> Int"),
+            (&proof_blood, "theorem ok : True"),
+        ] {
+            let Json(resp) = read_file(
+                State(state.clone()),
+                Query(PathQuery {
+                    path: path.to_string_lossy().to_string(),
+                    cwd: None,
+                }),
+            )
+            .await
+            .expect("niche extension text file must open");
+            match resp {
+                ReadFileResponse::Text {
+                    content,
+                    encoding,
+                    category,
+                } => {
+                    assert!(content.contains(expected_snippet));
+                    assert_eq!(encoding, "utf-8");
+                    assert_eq!(category, crate::api::TextCategory::Unknown);
+                }
+                other @ ReadFileResponse::Image { .. } => {
+                    panic!("expected text response, got {other:?}")
+                }
+            }
+        }
+
+        // 2. Parent-relative `../../other-repo/specs/bedrock/bedrock.allium` resolved from
+        // `/<workspace>/project/turn` stays inside the authorized workspace and opens with line 1788 intact.
+        let parent_relative = turn_dir
+            .join("..")
+            .join("..")
+            .join("other-repo")
+            .join("specs")
+            .join("bedrock")
+            .join("bedrock.allium");
+        let Json(resp) = read_file(
+            State(state.clone()),
+            Query(PathQuery {
+                path: parent_relative.to_string_lossy().to_string(),
+                cwd: None,
+            }),
+        )
+        .await
+        .expect("in-workspace parent-relative allium file must open");
+        match resp {
+            ReadFileResponse::Text {
+                content, category, ..
+            } => {
+                assert_eq!(category, crate::api::TextCategory::Unknown);
+                assert_eq!(content.lines().nth(1787), Some("rule TargetRule {"));
+            }
+            other @ ReadFileResponse::Image { .. } => {
+                panic!("expected text response, got {other:?}")
+            }
+        }
+
+        // 3. Inaccessible path outside authorized roots returns NotFound (distinct from binary BadRequest).
+        let err = read_file(
+            State(state.clone()),
+            Query(PathQuery {
+                path: outside_allium.to_string_lossy().to_string(),
+                cwd: None,
+            }),
+        )
+        .await
+        .expect_err("outside-root file must be rejected");
+        assert!(matches!(err, AppError::NotFound(_)));
+
+        // 4. Known opaque binary extension and NUL-byte text-extension files return BadRequest binary error.
+        for path in [&pdf_path, &binary_blood] {
+            let err = read_file(
+                State(state.clone()),
+                Query(PathQuery {
+                    path: path.to_string_lossy().to_string(),
+                    cwd: None,
+                }),
+            )
+            .await
+            .expect_err("binary file must be rejected");
+            match err {
+                AppError::BadRequest(msg) => {
+                    assert!(msg.contains("binary"), "unexpected binary error: {msg}");
+                }
+                other => panic!("expected BadRequest binary error, got {other:?}"),
+            }
+        }
+    }
+
     /// A file under a globally-discovered skill tree (`$HOME/.claude/skills`)
     /// must be previewable, even though it lives under no conversation cwd:
     /// `read_file` admits skill-tree files via `canonicalize_within_roots`, so
