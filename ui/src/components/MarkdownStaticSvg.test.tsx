@@ -51,6 +51,38 @@ describe.each([['message', makeMessage], ['viewer', makeFile]] as const)('static
     expect(fetchSvg).not.toHaveBeenCalled();
   });
 
+  it('does not promote inline HTML in a tight list to an illustration', () => {
+    const inline = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"/>';
+    const { container } = render(<MemoryRouter>{surface(`- Compare ${inline} with the original.\n- \`${inline}\``)}</MemoryRouter>);
+    expect(container.querySelector('li')?.textContent).toBe(`Compare ${inline} with the original.`);
+    expect(container.querySelector('code')?.textContent).toBe(inline);
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    expect(fetchSvg).not.toHaveBeenCalled();
+  });
+
+  it('renders a real HTML block in a list item', async () => {
+    const list = `- ${svg.replaceAll('\n', '\n  ')}\n- Another item`;
+    render(<MemoryRouter>{surface(list)}</MemoryRouter>);
+    expect((await screen.findByRole('img', { name: 'SVG illustration' })).closest('li')).not.toBeNull();
+    expect(fetchSvg).toHaveBeenCalledOnce();
+  });
+
+  it('leaves an SVG followed by other text in the same HTML block literal', () => {
+    const source = `${svg}\nNot a standalone illustration.`;
+    const { container } = render(<MemoryRouter>{surface(source)}</MemoryRouter>);
+    expect(container.textContent).toContain(source);
+    expect(fetchSvg).not.toHaveBeenCalled();
+  });
+
+  it('waits until an illustration is complete in a streamed message', async () => {
+    const { container, rerender } = render(<MemoryRouter>{surface(svg.slice(0, -6))}</MemoryRouter>);
+    expect(container.textContent).toContain(svg.slice(0, -6).trimEnd());
+    expect(fetchSvg).not.toHaveBeenCalled();
+    rerender(<MemoryRouter>{surface(svg)}</MemoryRouter>);
+    expect(await screen.findByRole('img', { name: 'SVG illustration' })).toBeVisible();
+    expect(fetchSvg).toHaveBeenCalledOnce();
+  });
+
   it('offers source for rejected SVG without interpreting it as markup', async () => {
     const rejected = svg.replace('</svg>', '  <script>not an illustration</script>\n</svg>');
     fetchSvg.mockImplementationOnce(async () => new Response('Rejected', { status: 400 }));

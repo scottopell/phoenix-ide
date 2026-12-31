@@ -20,7 +20,7 @@ function conversationImage(markdown: string, rootDir?: string) {
 it('resolves Markdown file images from the document directory, not the workspace root', () => {
   render(
     <MarkdownViewerBody
-      content={'![Sibling](./chart%20one.svg)\n\n![Parent](../assets/overview.png)'}
+      content={'![Sibling](./chart%20one.svg?rev=2#detail)\n\n![Parent](../assets/overview.png#top)\n\n![Punctuation](./what%3F%23.svg#detail)'}
       rootDir="/workspace"
       baseFilePath="/workspace/docs%20archive/guides/reference.md"
       modifiedLines={new Set()}
@@ -29,8 +29,9 @@ it('resolves Markdown file images from the document directory, not the workspace
     />,
   );
 
-  expect(screen.getByRole('img', { name: 'Sibling' })).toHaveAttribute('src', '/preview/workspace/docs%2520archive/guides/chart%20one.svg');
-  expect(screen.getByRole('img', { name: 'Parent' })).toHaveAttribute('src', '/preview/workspace/docs%2520archive/assets/overview.png');
+  expect(screen.getByRole('img', { name: 'Sibling' })).toHaveAttribute('src', '/preview/workspace/docs%2520archive/guides/chart%20one.svg?rev=2#detail');
+  expect(screen.getByRole('img', { name: 'Parent' })).toHaveAttribute('src', '/preview/workspace/docs%2520archive/assets/overview.png#top');
+  expect(screen.getByRole('img', { name: 'Punctuation' })).toHaveAttribute('src', '/preview/workspace/docs%2520archive/guides/what%3F%23.svg#detail');
 });
 
 describe('conversation Markdown images', () => {
@@ -52,6 +53,28 @@ describe('conversation Markdown images', () => {
     const { container } = render(conversationImage(`![Graph](${src})`));
     expect(container.querySelector('img')).toBeNull();
     expect(screen.getByText('Image unavailable: Graph.')).toBeVisible();
+  });
+
+  it('preserves query and fragment on absolute local image targets', () => {
+    render(conversationImage('![Chart](/workspace/what%3F%23.svg?rev=2#detail)', '/workspace'));
+    expect(screen.getByRole('img', { name: 'Chart' })).toHaveAttribute('src', '/preview/workspace/what%3F%23.svg?rev=2#detail');
+  });
+
+  it('does not forward the preview access parameter from an ordinary file URL', () => {
+    render(conversationImage('![Chart](./chart.svg?%63wd=/other&rev=2#detail)', '/workspace'));
+    expect(screen.getByRole('img', { name: 'Chart' })).toHaveAttribute('src', '/preview/workspace/chart.svg?rev=2#detail');
+  });
+
+  it('replaces both failed preview placeholders with named, readable fallbacks', () => {
+    render(conversationImage('## First drawing\n\n![First](/tmp/first.svg)\n\n## Second drawing\n\n![Second](/tmp/second.svg)', '/workspace'));
+    for (const name of ['First', 'Second']) {
+      expect(screen.getByRole('heading', { name: `${name} drawing` })).toBeVisible();
+      const image = screen.getByRole('img', { name });
+      expect(image).toHaveAttribute('src', `/preview/tmp/${name.toLowerCase()}.svg`);
+      fireEvent.error(image);
+      expect(screen.queryByRole('img', { name })).not.toBeInTheDocument();
+      expect(screen.getByText(`Image unavailable: ${name}. Check that the file exists in a folder Phoenix can preview.`)).toBeVisible();
+    }
   });
 
   it('explains a failed local preview and tries a new source after the failure', () => {

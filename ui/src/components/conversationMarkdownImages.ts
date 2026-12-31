@@ -119,19 +119,29 @@ export function resolveConversationMarkdownImageSrc(
     return undefined;
   }
 
-  if (trimmed === '/preview' || trimmed.startsWith('/preview/')) {
-    return trimmed;
-  }
+  const [, path, query = '', fragment = ''] = /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(trimmed) ?? [];
+  if (!path) return undefined;
+  if (path === '/preview' || path.startsWith('/preview/')) return trimmed;
 
-  if (trimmed.startsWith('/')) {
-    return rootDir ? encodedPreviewUrlForAbsolutePath(trimmed) : undefined;
+  // Preview's reserved cwd parameter expands its search roots. Don't turn an
+  // ordinary Markdown file URL's query into a request for that extra access.
+  const parameters = new URLSearchParams(query);
+  let previewQuery = query;
+  if (parameters.has('cwd')) {
+    parameters.delete('cwd');
+    previewQuery = parameters.size > 0 ? `?${parameters}` : '';
+  }
+  const suffix = previewQuery + fragment;
+
+  if (path.startsWith('/')) {
+    return rootDir ? encodedPreviewUrlForAbsolutePath(path) + suffix : undefined;
   }
 
   const baseDir = baseFilePath?.startsWith('/')
     ? baseFilePath.slice(0, baseFilePath.lastIndexOf('/') + 1)
     : rootDir;
   if (!baseDir) return undefined;
-  return encodedPreviewUrlForAbsolutePath(resolveFilePathAgainstRoot(trimmed, baseDir.replaceAll('%', '%25')));
+  return encodedPreviewUrlForAbsolutePath(resolveFilePathAgainstRoot(path, baseDir.replaceAll('%', '%25'))) + suffix;
 }
 
 export interface ConversationMarkdownContext {

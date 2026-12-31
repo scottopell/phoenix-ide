@@ -15,7 +15,7 @@ import { CONVERSATION_MARKDOWN_URL_TRANSFORM, remarkConversationTranscriptLinks,
 import { FileExplorerContext } from '../FileExplorer/fileExplorerTypes';
 import { resolveFilePathAgainstRoot } from '../../utils/filePathTarget';
 import { MarkdownMath } from '../MarkdownMath';
-import { MarkdownStaticSvg, rehypeStaticSvg } from '../MarkdownStaticSvg';
+import { MarkdownStaticSvg, remarkStaticSvg } from '../MarkdownStaticSvg';
 import { markdownMathProperties } from '../markdownMathPresentation';
 import { remarkMathSyntax } from '../markdownMathSyntax';
 import { useScopedFootnoteProps } from '../../utils/footnoteScope';
@@ -25,7 +25,7 @@ import { decorateMarkdownTextNodes, type HastNode } from '../viewer-find/markdow
 
 // Stable plugin reference — a fresh array each render defeats ReactMarkdown's
 // internal memoization and forces a full re-parse.
-const REMARK_PLUGINS = [remarkGfm, remarkMathSyntax, remarkConversationTranscriptLinks];
+const REMARK_PLUGINS = [remarkGfm, remarkMathSyntax, remarkConversationTranscriptLinks, remarkStaticSvg];
 
 function textFromChildren(node: React.ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
@@ -168,7 +168,7 @@ export function MarkdownViewerBody({
 
   const headingSlugs = useMemo(() => baselineHeadingSlugs(content), [content]);
   const rehypePlugins = useMemo(() => {
-    const plugins = [...(scopedFootnotes.rehypePlugins ?? []), rehypeStaticSvg];
+    const plugins = [...(scopedFootnotes.rehypePlugins ?? [])];
     if (matchesBySourceOffset.size === 0) return plugins;
     const decorate = () => (tree: HastNode) => {
       const stack = [tree];
