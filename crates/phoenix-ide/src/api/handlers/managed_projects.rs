@@ -58,6 +58,7 @@ fn enabled() -> Result<(), StatusCode> {
 pub(super) fn routes() -> RecordedRouter<AppState> {
     RecordedRouter::new()
         .route("/api/managed-projects", get(list).post(save))
+        .route("/api/managed-projects/member-groups", get(member_groups))
         .route(
             "/api/managed-projects/{project_id}",
             axum::routing::put(edit),
@@ -65,10 +66,6 @@ pub(super) fn routes() -> RecordedRouter<AppState> {
         .route(
             "/api/managed-projects/{project_id}/archive",
             super::post(archive),
-        )
-        .route(
-            "/api/managed-projects/conversations/{conversation_id}/project",
-            get(member_project),
         )
         .route(
             "/api/managed-projects/{project_id}/members",
@@ -286,22 +283,23 @@ async fn archive(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Serialize)]
-struct MemberProject {
+#[derive(Serialize, sqlx::FromRow)]
+struct MemberGroupRow {
+    project_id: String,
     name: String,
     archived: bool,
+    product_conversation_id: String,
 }
 
-async fn member_project(
+async fn member_groups(
     _owner: OwnerAuthenticated,
     State(state): State<AppState>,
-    axum::extract::Path(conversation_id): axum::extract::Path<String>,
-) -> Result<Json<MemberProject>, StatusCode> {
+) -> Result<Json<Vec<MemberGroupRow>>, StatusCode> {
     enabled()?;
-    let row: Option<(String, bool)> = sqlx::query_as("SELECT project.name, project.archived FROM conversations conversation JOIN work_scopes scope ON scope.id=conversation.work_scope_id JOIN managed_project_members member ON member.request_id=scope.project_mapping_request_id JOIN product_creation_projects capture ON capture.request_id=member.request_id JOIN named_projects project ON project.id=capture.project_id WHERE conversation.id=?1")
-        .bind(conversation_id).fetch_optional(state.db.pool()).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let (name, archived) = row.ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(MemberProject { name, archived }))
+    let rows = sqlx::query_as::<_, MemberGroupRow>(
+        "SELECT p.id AS project_id, p.name, p.archived, j.product_conversation_id          FROM managed_project_members m          JOIN product_creation_projects c ON c.request_id = m.request_id          JOIN named_projects p ON p.id = c.project_id          JOIN product_creation_jobs j ON j.request_id = m.request_id",
+    ).fetch_all(state.db.pool()).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
 }
 
 #[derive(Deserialize)]

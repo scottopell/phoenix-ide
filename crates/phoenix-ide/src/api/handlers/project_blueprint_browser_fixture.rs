@@ -11483,6 +11483,36 @@ async fn managed_project_real_browser_first_response() {
     }
     assert!(status.success(), "browser failed: {status}; {remaining}");
     assert!(remaining.contains("managed-cold-followup"));
+    let lifecycle: serde_json::Value = remaining
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["phase"] == "managed-project-edited-archived")
+        .expect("multi-root lifecycle witness");
+    for (key, expected) in [
+        ("oldRequest", vec![&first, &second, &shared]),
+        ("newRequest", vec![&second, &first, &shared]),
+    ] {
+        let actual: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal",
+        ).bind(lifecycle[key].as_str().unwrap()).fetch_all(db.pool()).await.unwrap();
+        let expected: Vec<(String, String)> = expected
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                (
+                    if i == 2 {
+                        "shared_folder"
+                    } else {
+                        "git_checkout"
+                    }
+                    .into(),
+                    path.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
     assert!(
         reopened_provider
             .calls
@@ -11851,7 +11881,23 @@ async fn managed_single_project_real_browser() {
         "single browser failed: {status}; {remaining}"
     );
     assert!(remaining.contains("single-cold-followup"));
-    assert!(remaining.contains("single-project-edited-archived"));
+    let lifecycle: serde_json::Value = remaining
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["phase"] == "single-project-edited-archived")
+        .expect("single lifecycle witness");
+    for (key, expected) in [("oldRequest", &source), ("newRequest", &alternate)] {
+        let captured: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal",
+        ).bind(lifecycle[key].as_str().unwrap()).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(
+            captured,
+            vec![(
+                "git_checkout".into(),
+                expected.to_string_lossy().into_owned()
+            )]
+        );
+    }
     server.abort();
 }
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ManagedProjectRecoveryReview, ManagedProjects } from './ManagedProjects';
 
 const roots: [string, string][] = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
@@ -52,12 +52,83 @@ describe('managed Project lifecycle', () => {
     render(<ManagedProjects onSelect={() => {}} />);
     fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
     fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
-    const name = screen.getByDisplayValue('Original');
+    const name = screen.getByRole('textbox', { name: 'Name' });
     fireEvent.change(name, { target: { value: 'My unsaved draft' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Your draft was not saved');
     fireEvent.click(screen.getByRole('button', { name: 'Review current Project' }));
     expect(await screen.findByText(/Current: Changed elsewhere/)).toBeInTheDocument();
     expect(screen.getByDisplayValue('My unsaved draft')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Use reviewed version as save baseline' }));
+    expect(screen.getByDisplayValue('My unsaved draft')).toBeInTheDocument();
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 409 });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    const calls = fetchMock.mock.calls as unknown as [string, { body: string }][];
+    const request = JSON.parse(calls[3][1].body);
+    expect(request.expected.name).toBe('Changed elsewhere');
+    expect(request.replacement.name).toBe('My unsaved draft');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your draft was not saved');
+    expect(screen.getByDisplayValue('My unsaved draft')).toBeInTheDocument();
+  });
+
+  it('clears the old editor and archive confirmation when a new Project is saved', async () => {
+    const a = { id: 'a', name: 'A', checkout_one: '/a', checkout_two: null, shared_folder: null };
+    const b = { ...a, id: 'b', name: 'B', checkout_one: '/b' };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [a] }).mockResolvedValueOnce({ ok: true, json: async () => b }));
+    const onSelect = vi.fn();
+    render(<ManagedProjects onSelect={onSelect} />);
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'a' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Project' }));
+    fireEvent.click(screen.getByText('Save a Project'));
+    const create = screen.getByRole('button', { name: 'Save Project' }).closest('form')!;
+    const inputs = create.querySelectorAll('input');
+    fireEvent.change(inputs[0], { target: { value: 'B' } });
+    fireEvent.change(inputs[1], { target: { value: '/b' } });
+    fireEvent.submit(create);
+    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith(b));
+    expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Confirm archive' })).not.toBeInTheDocument();
+    expect(screen.getByRole('combobox')).toHaveValue('b');
+  });
+
+  it('does not retarget the parent after the editor unmounts during a save', async () => {
+    const project = { id: 'a', name: 'A', checkout_one: '/a', checkout_two: null, shared_folder: null };
+    let resolveSave!: (value: unknown) => void;
+    const pending = new Promise(resolve => { resolveSave = resolve; });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [project] }).mockReturnValueOnce(pending));
+    const onSelect = vi.fn();
+    const view = render(<ManagedProjects onSelect={onSelect} />);
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'a' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    view.unmount();
+    await act(async () => { resolveSave({ ok: true, json: async () => project }); await pending; });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps selection bound while a save is pending and rejects duplicate submissions', async () => {
+    const a = { id: 'a', name: 'A', checkout_one: '/a', checkout_two: null, shared_folder: null };
+    const b = { ...a, id: 'b', name: 'B', checkout_one: '/b' };
+    let resolveSave!: (value: unknown) => void;
+    const pending = new Promise(resolve => { resolveSave = resolve; });
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [a, b] }).mockReturnValueOnce(pending);
+    const onSelect = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    render(<ManagedProjects onSelect={onSelect} />);
+    const selector = await screen.findByRole('combobox');
+    fireEvent.change(selector, { target: { value: 'a' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    const form = screen.getByRole('button', { name: 'Save changes' }).closest('form')!;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    expect(selector).toBeDisabled();
+    fireEvent.change(selector, { target: { value: 'b' } });
+    expect(onSelect).toHaveBeenLastCalledWith(a);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await act(async () => { resolveSave({ ok: true, json: async () => a }); await pending; });
+    fireEvent.change(selector, { target: { value: 'b' } });
+    expect(onSelect).toHaveBeenLastCalledWith(b);
   });
 });

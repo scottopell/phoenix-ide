@@ -3,6 +3,7 @@ import { readFileSync, existsSync, readdirSync, renameSync, mkdirSync, rmdirSync
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
+import { randomUUID } from 'node:crypto';
 
 const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password,
   PHOENIX_PROJECT_GIT_ROOT: first, PHOENIX_PROJECT_GIT_ROOT_TWO: second,
@@ -217,6 +218,44 @@ try {
   assert.equal((await anonymousContext.request.get(recoveryUrl)).status(), 401);
   await anonymousContext.close();
   console.log(JSON.stringify({ phase: 'managed-cold-followup', requestId: body.request_id }));
+  const memberUrl = page.url();
+  await page.goto('/new');
+  await panel.getByRole('combobox').selectOption(project.id);
+  await panel.getByRole('button', { name: 'Edit Project' }).click();
+  const form = panel.locator('form.managed-project-form');
+  await form.getByLabel('Git checkout 1', { exact: true }).fill(second);
+  await form.getByLabel('Git checkout 2', { exact: true }).fill(first);
+  const updated = page.waitForResponse(r => r.url().endsWith(`/api/managed-projects/${project.id}`) && r.request().method() === 'PUT');
+  await form.getByRole('button', { name: 'Save changes' }).click();
+  assert.equal((await updated).status(), 200);
+  await page.locator('textarea.new-conv-textarea:visible').fill('Analyze the reordered Project journey.');
+  const nextLaunch = memberResponse();
+  await page.locator('button.new-conv-send:visible').click();
+  const launched = await nextLaunch;
+  assert.equal(launched.status(), 202, await launched.text());
+  const nextPayload = launched.request().postDataJSON();
+  const nextBody = await launched.json();
+  assert.deepEqual(nextPayload.expected_roots, [['git_checkout', second], ['git_checkout', first], ['shared_folder', shared]]);
+  await page.goto(memberUrl);
+  await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
+  assert.equal(readFileSync(join(managedFirst, 'original'), 'utf8'), 'edited first content');
+  assert.equal(readFileSync(join(managedSecond, 'original'), 'utf8'), 'edited managed content');
+  await page.goto('/new');
+  await panel.getByRole('combobox').selectOption(project.id);
+  await panel.getByRole('button', { name: 'Archive Project' }).click();
+  const archived = page.waitForResponse(r => r.url().endsWith(`/api/managed-projects/${project.id}/archive`) && r.request().method() === 'POST');
+  await panel.getByRole('button', { name: 'Confirm archive' }).click();
+  assert.equal((await archived).status(), 204);
+  const replayArchived = await context.request.post(memberPath, { data: originalRequest, headers: { origin: baseURL } });
+  assert.equal(replayArchived.status(), 202, await replayArchived.text());
+  assert.deepEqual(await replayArchived.json(), body);
+  nextPayload.creation.request_id = randomUUID();
+  const refused = await context.request.post(memberPath, { data: nextPayload, headers: { origin: baseURL } });
+  assert.equal(refused.status(), 400, await refused.text());
+  assert.equal((await refused.json()).error_type, 'managed_recipe_changed');
+  await page.goto(memberUrl);
+  await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
+  console.log(JSON.stringify({ phase: 'managed-project-edited-archived', oldRequest: body.request_id, newRequest: nextBody.request_id, replayAccepted: true, archivedRefused: true }));
   await context.close();
 } finally {
   await browser.close();
