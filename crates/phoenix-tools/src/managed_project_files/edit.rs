@@ -448,11 +448,10 @@ fn exchange_retaining_displaced_with_hook(
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
         )
-        .map_err(|error| {
+        .inspect_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 may_remain.set(true);
             }
-            error
         })?;
         may_remain.set(true);
         #[cfg(target_os = "macos")]
