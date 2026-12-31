@@ -228,6 +228,41 @@ fn links_into_phoenix_take_the_webs_forms() {
 }
 
 #[test]
+fn niche_extension_and_parent_relative_file_links_match_contract() {
+    let cases: [(&str, Option<&str>); 16] = [
+        ("main.blood", Some("main.blood")),
+        ("proof.blood:42", Some("./proof.blood:42")),
+        (
+            "../../other-repo/specs/bedrock/bedrock.allium#L1788",
+            Some("../../other-repo/specs/bedrock/bedrock.allium#L1788"),
+        ),
+        (
+            "../../other-repo/specs/bedrock/bedrock.allium#L1788C5-L1800C10",
+            Some("../../other-repo/specs/bedrock/bedrock.allium#L1788C5-L1800C10"),
+        ),
+        ("./Makefile:12", Some("./Makefile:12")),
+        (".gitignore", Some(".gitignore")),
+        (".env.local", Some(".env.local")),
+        ("docs/manual.pdf", Some("docs/manual.pdf")),
+        ("www.example.com", None),
+        ("1.2", None),
+        ("..md", None),
+        (".gitignore.", None),
+        (".env..", None),
+        ("+.rs", None),
+        ("proof.blood:01", None),
+        ("foo/bar", None),
+    ];
+    for (url, expected) in cases {
+        assert_eq!(conversation_link(url).as_deref(), expected, "{url}");
+        let document = parse(&format!("[t](<{url}>)"), 0);
+        let text = texts(&document.blocks)[0];
+        assert_eq!(text.targets.first().map(String::as_str), expected, "{url}");
+        assert_eq!(text.spans.is_empty(), expected.is_none(), "{url}");
+    }
+}
+
+#[test]
 fn shared_conversation_link_matrix_matches_phoenix_markdown_contract() {
     #[derive(serde::Deserialize)]
     struct Matrix {

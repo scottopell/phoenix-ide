@@ -4,53 +4,66 @@
  * Kept dependency-free so link classification, prose linkification, Markdown
  * sanitization, and viewers share one exact syntax contract (REQ-CONV-002).
  * Path-shape recognition only identifies candidates; the server remains the
- * authority on whether the resolved path is allowlisted and viewer-openable.
+ * authority on whether the resolved path is allowlisted and viewer-openable
+ * (`FileViewerKind::for_path` + UTF-8 text validation).
  */
 
-// Includes viewer-openable text, code, and image extensions kept in sync with
-// `FileViewerKind::for_path` on the server.
-export const FILE_EXTENSIONS =
-  'md|markdown|rs|ts|tsx|js|jsx|py|go|json|yaml|yml|toml|txt|css|scss|html|htm|vue|svelte|sh|bash|sql|graphql|proto|xml|ini|env|conf|cfg|lock|c|h|cpp|hpp|java|kt|swift|rb|php|ex|exs|hs|ml|zig|scala|mod|sum|png|jpg|jpeg|gif|svg|webp|ico|bmp|tiff|tif';
+export const KNOWN_EXTENSIONLESS_FILES: readonly string[] = [
+  'Makefile',
+  'Dockerfile',
+  'Justfile',
+  'README',
+  'LICENSE',
+  'CHANGELOG',
+  'NOTICE',
+  'AUTHORS',
+  'Gemfile',
+  'Rakefile',
+  'Brewfile',
+  'Procfile',
+  'Vagrantfile',
+  'BUILD',
+  'WORKSPACE',
+];
 
-// Core path without line/range suffix:
-//   1. Absolute multi-segment paths: /foo/bar (no extension required)
-//   2. Relative paths with extension: ./file.ext, ../dir/file.ext
-//   3. Project-relative paths with extension: src/api/mod.rs
-const FILE_PATH_CORE_PATTERN =
+const KNOWN_EXTENSIONLESS_FILE_SET = new Set(KNOWN_EXTENSIONLESS_FILES);
+
+const PATH_SEGMENT_RE = /^[A-Za-z0-9_.+-]+$/;
+const DOTFILE_NAME_RE = /^\.[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*$/;
+const FILE_EXTENSION_RE = /^[A-Za-z0-9_+]{1,20}$/;
+const HAS_ASCII_LETTER_RE = /[A-Za-z]/;
+const POSITIVE_INT_RE = /^[1-9]\d*$/;
+const HASH_LINE_RE = /^L([1-9]\d*)(?:C[1-9]\d*)?(?:-L?([1-9]\d*)(?:C[1-9]\d*)?)?$/;
+
+// Optional line / line:col / line-endLine / #Lline[Ccol][-L?endLine[Ccol]] anchor.
+const FILE_LINE_SUFFIX_PATTERN =
+  '(?::([1-9]\\d*)(?::[1-9]\\d*|-([1-9]\\d*))?|#L([1-9]\\d*)(?:C[1-9]\\d*)?(?:-L?([1-9]\\d*)(?:C[1-9]\\d*)?)?)';
+
+// Prose/inline-code auto-linkification stays conservative: it NEVER matches bare
+// single-segment words without a slash (so code identifiers like `self.value` or
+// `obj.method` are never linkified), while supporting any slash-containing path
+// with a plausible extension, dotfile, or known extensionless filename (e.g.
+// `./main.blood`, `../../other-repo/specs/bedrock/bedrock.allium#L1788`,
+// `specs/bedrock/bedrock.allium:1788`, `/example/project/turn/main.blood`).
+const PROSE_GENERIC_EXT_PATTERN = '(?=[A-Za-z0-9_+]{1,20}(?![A-Za-z0-9_+]))[A-Za-z0-9_+]*[A-Za-z][A-Za-z0-9_+]*';
+const PROSE_KNOWN_FILES_PATTERN = KNOWN_EXTENSIONLESS_FILES.join('|');
+const PROSE_FILENAME_PATTERN =
+  `(?:[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*\\.${PROSE_GENERIC_EXT_PATTERN}|\\.[A-Za-z][A-Za-z0-9_-]*(?:\\.[A-Za-z0-9_-]+)*|(?:${PROSE_KNOWN_FILES_PATTERN}))`;
+
+// Single linear-time relative branch covers `./`, `../`, `../../`, and `dir/file.ext`
+// without overlapping prefixes that could trigger quadratic backtracking.
+const PROSE_FILE_PATH_CORE_PATTERN =
   '(?:' +
-  '(?:\\/[\\w.-]+(?:\\/[\\w.-]+)+)' +
+  '(?:\\/[A-Za-z0-9_.+-]+(?:\\/[A-Za-z0-9_.+-]*[A-Za-z0-9_+-])+)' +
   '|' +
-  '(?:\\.\\.\\/[\\w./-]+|\\.\\/[\\w./-]+)\\.(?:' + FILE_EXTENSIONS + ')' +
-  '|' +
-  '(?:[\\w.-]+\\/[\\w./-]+)\\.(?:' + FILE_EXTENSIONS + ')' +
+  `(?:(?:[A-Za-z0-9_.+-]+\\/)+${PROSE_FILENAME_PATTERN})` +
   ')';
 
-// Optional line / line:col / line-endLine / #Lline / #Lline-LendLine anchor.
-const FILE_LINE_SUFFIX_PATTERN =
-  '(?::(\\d+)(?::\\d+|-(\\d+))?|#L(\\d+)(?:-L?(\\d+))?)';
-
-export const FILE_PATH_PATTERN = `${FILE_PATH_CORE_PATTERN}${FILE_LINE_SUFFIX_PATTERN}?`;
+export const FILE_PATH_PATTERN = `${PROSE_FILE_PATH_CORE_PATTERN}${FILE_LINE_SUFFIX_PATTERN}?`;
 
 export const FILE_PATH_REGEX = new RegExp(
   '(?:^|(?<=[\\s`"\'(\\[]))' + FILE_PATH_PATTERN + '(?=[\\s`"\'\\)\\],:;!?]|\\.(?=[\\s\\)\\]]|$)|$)',
   'g',
-);
-
-const BARE_FILENAME_PATTERN = `[\\w-]+(?:\\.[\\w-]+)*\\.(?:${FILE_EXTENSIONS})`;
-
-const WHOLE_FILE_PATH_REGEX = new RegExp(
-  `^(${FILE_PATH_CORE_PATTERN}|${BARE_FILENAME_PATTERN})(?:${FILE_LINE_SUFFIX_PATTERN})?$`,
-  'i',
-);
-
-const DOCUMENT_RELATIVE_FILE_REGEX = new RegExp(
-  `^((?:\\.{1,2}\\/)?[\\w.-]+(?:\\/[\\w.-]+)*\\.(?:${FILE_EXTENSIONS}))(?:${FILE_LINE_SUFFIX_PATTERN})?$`,
-  'i',
-);
-
-export const BARE_FILENAME_LINE_REGEX = new RegExp(
-  `^${BARE_FILENAME_PATTERN}:\\d+(?::\\d+|-\\d+)?$`,
-  'i',
 );
 
 const EXCLUDED_SERVER_HTTP_PATH_REGEX = /^\/(?:api|preview|assets|share)(?:\/|$)/i;
@@ -65,21 +78,149 @@ export function isExcludedServerHttpPath(path: string): boolean {
   return EXCLUDED_SERVER_HTTP_PATH_REGEX.test(path);
 }
 
-function parseLineNumbers(
-  colonStart: string | undefined,
-  colonEnd: string | undefined,
-  hashStart: string | undefined,
-  hashEnd: string | undefined,
-): { line?: number; endLine?: number } {
-  const rawStart = colonStart ?? hashStart;
-  if (!rawStart) return {};
-  const start = Number.parseInt(rawStart, 10);
-  if (!Number.isSafeInteger(start) || start <= 0) return {};
-  const rawEnd = colonEnd ?? hashEnd;
-  if (!rawEnd) return { line: start };
-  const end = Number.parseInt(rawEnd, 10);
-  if (!Number.isSafeInteger(end) || end < start) return { line: start };
-  return { line: start, endLine: end };
+/**
+ * Whether a single path segment looks like a plausible filename (known extensionless
+ * file, dotfile like `.gitignore`, or `<stem>.<ext>` whose extension contains at
+ * least one ASCII letter — accepting niche source extensions like `.blood` and
+ * `.allium` while rejecting numeric versions like `1.2`, `..md`, or bare `www.*`).
+ */
+export function isFileNameCandidate(segment: string, isBareSingleSegment: boolean): boolean {
+  if (!segment || segment === '.' || segment === '..' || !PATH_SEGMENT_RE.test(segment)) {
+    return false;
+  }
+  if (KNOWN_EXTENSIONLESS_FILE_SET.has(segment)) {
+    return true;
+  }
+  if (DOTFILE_NAME_RE.test(segment)) {
+    return true;
+  }
+  const lastDot = segment.lastIndexOf('.');
+  if (lastDot <= 0 || lastDot === segment.length - 1) {
+    return false;
+  }
+  const stem = segment.slice(0, lastDot);
+  const ext = segment.slice(lastDot + 1);
+  if (stem.startsWith('.') || stem.endsWith('.') || !/[A-Za-z0-9_-]/.test(stem)) {
+    return false;
+  }
+  if (!FILE_EXTENSION_RE.test(ext) || !HAS_ASCII_LETTER_RE.test(ext)) {
+    return false;
+  }
+  if (isBareSingleSegment && segment.toLowerCase().startsWith('www.')) {
+    return false;
+  }
+  return true;
+}
+
+function parsePositiveInt(raw: string): number | undefined {
+  if (!POSITIVE_INT_RE.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function parseColonLineSuffix(value: string): { corePath: string; line?: number; endLine?: number } | null {
+  const firstColon = value.indexOf(':');
+  if (firstColon === -1) {
+    return { corePath: value };
+  }
+  const corePath = value.slice(0, firstColon);
+  const suffix = value.slice(firstColon + 1);
+  if (!corePath || !suffix || corePath.includes(':')) return null;
+
+  const secondColon = suffix.indexOf(':');
+  if (secondColon !== -1) {
+    const line = parsePositiveInt(suffix.slice(0, secondColon));
+    const col = parsePositiveInt(suffix.slice(secondColon + 1));
+    if (line === undefined || col === undefined) return null;
+    return { corePath, line };
+  }
+
+  const dash = suffix.indexOf('-');
+  if (dash !== -1) {
+    const start = parsePositiveInt(suffix.slice(0, dash));
+    const end = parsePositiveInt(suffix.slice(dash + 1));
+    if (start === undefined || end === undefined || end < start) return null;
+    return { corePath, line: start, endLine: end };
+  }
+
+  const line = parsePositiveInt(suffix);
+  if (line === undefined) return null;
+  return { corePath, line };
+}
+
+function splitPathAndAnchor(value: string): { corePath: string; line?: number; endLine?: number } | null {
+  if (!value || value.startsWith('//') || value.includes('?') || value.includes('\\')) {
+    return null;
+  }
+  const hashIndex = value.indexOf('#');
+  const beforeHash = hashIndex === -1 ? value : value.slice(0, hashIndex);
+  const hash = hashIndex === -1 ? undefined : value.slice(hashIndex + 1);
+
+  let hashLine: number | undefined;
+  let hashEndLine: number | undefined;
+  if (hash !== undefined) {
+    const match = HASH_LINE_RE.exec(hash);
+    if (!match?.[1]) return null;
+    hashLine = parsePositiveInt(match[1]);
+    if (hashLine === undefined) return null;
+    if (match[2]) {
+      hashEndLine = parsePositiveInt(match[2]);
+      if (hashEndLine === undefined || hashEndLine < hashLine) return null;
+    }
+  }
+
+  const colonParsed = parseColonLineSuffix(beforeHash);
+  if (!colonParsed) return null;
+  if (hash !== undefined && colonParsed.line !== undefined) return null;
+
+  const line = colonParsed.line ?? hashLine;
+  const endLine = colonParsed.endLine ?? hashEndLine;
+  return {
+    corePath: colonParsed.corePath,
+    ...(line !== undefined ? { line } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+  };
+}
+
+/**
+ * Whether a single-segment string is a bare filename with an explicit `:line`,
+ * `:line:col`, or `:line-end` suffix (e.g. `main.blood:42`, `README.md:10-24`,
+ * `Makefile:12`), so URL-scheme checks do not confuse it with an unsupported scheme.
+ * Never matches real schemes like `tel:1`, `javascript:1`, or `file:///...`.
+ */
+export function isBareFilenameWithLine(value: string): boolean {
+  if (!value || value.includes('/') || value.includes('#') || value.includes('?')) {
+    return false;
+  }
+  const parsed = parseColonLineSuffix(value);
+  if (!parsed || parsed.line === undefined) return false;
+  return isFileNameCandidate(parsed.corePath, true);
+}
+
+function isValidRelativeFileCore(corePath: string): boolean {
+  if (!corePath || corePath.startsWith('/') || corePath.endsWith('/')) return false;
+  const segments = corePath.split('/');
+  if (segments.length === 0) return false;
+  const last = segments[segments.length - 1] ?? '';
+  if (!isFileNameCandidate(last, segments.length === 1)) return false;
+  if (segments.length > 1 && (segments[0] ?? '').toLowerCase().startsWith('www.')) {
+    return false;
+  }
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i] ?? '';
+    if (!seg || !PATH_SEGMENT_RE.test(seg)) return false;
+  }
+  return true;
+}
+
+function isValidAbsoluteFileCore(corePath: string): boolean {
+  if (!corePath.startsWith('/') || corePath.startsWith('//') || corePath.endsWith('/')) {
+    return false;
+  }
+  if (isExcludedServerHttpPath(corePath)) return false;
+  const segments = corePath.slice(1).split('/');
+  if (segments.length < 2) return false;
+  return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..' && PATH_SEGMENT_RE.test(seg));
 }
 
 /**
@@ -87,22 +228,23 @@ function parseLineNumbers(
  * optional `:line`, `:line:col`, `:line-end`, `#Lline`, or `#Lline-Lend` suffix.
  */
 export function parseFilePathTarget(value: string): ParsedFilePathTarget | null {
-  const match = WHOLE_FILE_PATH_REGEX.exec(value);
-  if (!match?.[1]) return null;
-  const filePath = match[1];
-  if (filePath === '.' || filePath === '..') return null;
-  if (isExcludedServerHttpPath(filePath)) return null;
-  const lines = parseLineNumbers(match[2], match[3], match[4], match[5]);
+  const split = splitPathAndAnchor(value);
+  if (!split) return null;
+  const { corePath, line, endLine } = split;
+  const valid = corePath.startsWith('/')
+    ? isValidAbsoluteFileCore(corePath)
+    : isValidRelativeFileCore(corePath);
+  if (!valid) return null;
   return {
-    filePath,
-    ...(lines.line !== undefined ? { line: lines.line } : {}),
-    ...(lines.endLine !== undefined ? { endLine: lines.endLine } : {}),
+    filePath: corePath,
+    ...(line !== undefined ? { line } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
   };
 }
 
 /**
  * Whether a complete string has one of the local-path shapes recognized in
- * conversation prose (including optional line/range suffix).
+ * conversation prose or explicit Markdown links (including optional line/range suffix).
  */
 export function isConversationFilePath(value: string): boolean {
   return parseFilePathTarget(value) !== null;
@@ -141,8 +283,9 @@ export function resolveFilePathAgainstRoot(filePath: string, rootDir: string): s
 }
 
 /**
- * Resolve a Markdown document-relative link (e.g. `other.md`, `./notes.md`,
- * `../shared/spec.md#L12`) against the directory of the currently viewed file.
+ * Resolve a Markdown document-relative link (e.g. `main.blood`, `./notes.md`,
+ * `../../other-repo/specs/bedrock/bedrock.allium#L1788`) against the directory
+ * of the currently viewed file.
  */
 export function resolveRelativeDocumentPath(
   baseFilePath: string,
@@ -154,21 +297,20 @@ export function resolveRelativeDocumentPath(
     || relativeHref.startsWith('/')
     || relativeHref.startsWith('#')
     || relativeHref.startsWith('?')
-    || (/^[a-z][a-z0-9+.-]*:/i.test(relativeHref) && !BARE_FILENAME_LINE_REGEX.test(relativeHref))
+    || (/^[a-z][a-z0-9+.-]*:/i.test(relativeHref) && !isBareFilenameWithLine(relativeHref))
   ) {
     return null;
   }
-  const match = DOCUMENT_RELATIVE_FILE_REGEX.exec(relativeHref);
-  if (!match?.[1]) return null;
+  const split = splitPathAndAnchor(relativeHref);
+  if (!split || !isValidRelativeFileCore(split.corePath)) return null;
   const lastSlash = baseFilePath.lastIndexOf('/');
   const baseDir = lastSlash > 0 ? baseFilePath.slice(0, lastSlash) : '/';
-  const resolved = normalizePosixPath(`${baseDir}/${match[1]}`);
+  const resolved = normalizePosixPath(`${baseDir}/${split.corePath}`);
   if (isExcludedServerHttpPath(resolved)) return null;
-  const lines = parseLineNumbers(match[2], match[3], match[4], match[5]);
   return {
     filePath: resolved,
-    ...(lines.line !== undefined ? { line: lines.line } : {}),
-    ...(lines.endLine !== undefined ? { endLine: lines.endLine } : {}),
+    ...(split.line !== undefined ? { line: split.line } : {}),
+    ...(split.endLine !== undefined ? { endLine: split.endLine } : {}),
   };
 }
 

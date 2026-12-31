@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -831,5 +831,221 @@ describe('Secondary Markdown surfaces, SPA route precedence, and security bounda
     expect(screen.getByTestId('location')).toHaveTextContent('/c/alpha#message-turn-4');
     fireEvent.click(forwardButton());
     expect(screen.getByTestId('location')).toHaveTextContent('/transcript?source_transcript=row-1#message-m');
+  });
+
+  it('opens niche-extension sibling and parent-relative links with exact line focus from a viewed README in FileViewer', async () => {
+    const workspaceRoot = '/example';
+    const readmePath = '/example/project/turn/README.md';
+    const mainBloodPath = '/example/project/turn/main.blood';
+    const proofBloodPath = '/example/project/turn/proof.blood';
+    const alliumPath = '/example/other-repo/specs/bedrock/bedrock.allium';
+    const binaryPdfPath = '/example/project/turn/manual.pdf';
+    const outsidePath = '/outside/secret.allium';
+
+    const alliumContent = Array.from({ length: 1792 }, (_, idx) =>
+      idx === 1787 ? 'rule TargetRule {' : `// bedrock line ${idx + 1}`,
+    ).join('\n');
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `/api/files/read?path=${encodeURIComponent(readmePath)}`) {
+        return new Response(
+          JSON.stringify({
+            kind: 'text',
+            content: [
+              '# Turn Artifact README',
+              '',
+              '- [main.blood](main.blood)',
+              '- [proof.blood](proof.blood)',
+              '- [Rule](../../other-repo/specs/bedrock/bedrock.allium#L1788)',
+              '- [Manual PDF](manual.pdf)',
+              '- [Escaped](../../../outside/secret.allium)',
+              '- [Legacy file URL](file:///example/project/turn/main.blood)',
+            ].join('\n'),
+            encoding: 'utf-8',
+            category: 'markdown',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === `/api/files/read?path=${encodeURIComponent(mainBloodPath)}`) {
+        return new Response(
+          JSON.stringify({
+            kind: 'text',
+            content: 'fn main() -> Int { 0 }\n',
+            encoding: 'utf-8',
+            category: 'unknown',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === `/api/files/read?path=${encodeURIComponent(proofBloodPath)}`) {
+        return new Response(
+          JSON.stringify({
+            kind: 'text',
+            content: 'theorem ok : True := trivial\n',
+            encoding: 'utf-8',
+            category: 'unknown',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === `/api/files/read?path=${encodeURIComponent(alliumPath)}`) {
+        return new Response(
+          JSON.stringify({
+            kind: 'text',
+            content: alliumContent,
+            encoding: 'utf-8',
+            category: 'unknown',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === `/api/files/read?path=${encodeURIComponent(binaryPdfPath)}`) {
+        return new Response(
+          JSON.stringify({ error: 'File appears to be binary or has invalid encoding' }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === `/api/files/read?path=${encodeURIComponent(outsidePath)}`) {
+        return new Response(
+          JSON.stringify({ error: 'File does not exist' }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ error: 'Unexpected path' }), { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/c/work']}>
+        <ReviewNotesProvider scopeKey="rc60-readme-repro">
+          <ViewerSlotProvider browserSessionActive={false}>
+            <FileExplorerProvider>
+              <ActiveFileViewerHost
+                markdown="Open [Turn README](project/turn/README.md)."
+                rootDir={workspaceRoot}
+              />
+            </FileExplorerProvider>
+          </ViewerSlotProvider>
+        </ReviewNotesProvider>
+      </MemoryRouter>,
+    );
+
+    // 1. Open /example/project/turn/README.md from the conversation message.
+    fireEvent.click(screen.getByRole('button', { name: 'Turn README' }));
+    expect(await screen.findByRole('heading', { name: 'Turn Artifact README' })).toBeInTheDocument();
+
+    // Unsupported file:// syntax inside the README stays non-navigable (never an <a> or file button).
+    expect(screen.queryByRole('link', { name: 'Legacy file URL' })).not.toBeInTheDocument();
+    expect(screen.getByText('Legacy file URL')).toHaveAttribute('data-unsupported-scheme', 'file');
+
+    // 2. Click sibling [main.blood](main.blood) -> opens /example/project/turn/main.blood.
+    fireEvent.click(screen.getByRole('button', { name: 'main.blood' }));
+    await waitFor(() => {
+      expect(screen.queryByText('Loading file...')).not.toBeInTheDocument();
+      expect(screen.getByRole('region', { name: 'File viewer: main.blood' })).toBeInTheDocument();
+      expect(screen.queryByText(/Failed to load file/i)).not.toBeInTheDocument();
+    });
+    expect(fetchSpy).toHaveBeenCalledWith(`/api/files/read?path=${encodeURIComponent(mainBloodPath)}`);
+    expect(screen.getByTestId('location')).toHaveTextContent(encodeURIComponent(mainBloodPath));
+
+    // Re-open README, then click sibling [proof.blood](proof.blood) -> opens /example/project/turn/proof.blood.
+    fireEvent.click(screen.getByRole('button', { name: 'Turn README' }));
+    expect(await screen.findByRole('heading', { name: 'Turn Artifact README' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'proof.blood' }));
+    await waitFor(() => {
+      expect(screen.queryByText('Loading file...')).not.toBeInTheDocument();
+      expect(screen.getByRole('region', { name: 'File viewer: proof.blood' })).toBeInTheDocument();
+      expect(screen.queryByText(/Failed to load file/i)).not.toBeInTheDocument();
+    });
+    expect(fetchSpy).toHaveBeenCalledWith(`/api/files/read?path=${encodeURIComponent(proofBloodPath)}`);
+
+    // 3. Re-open README, click parent-relative [Rule](../../other-repo/specs/bedrock/bedrock.allium#L1788)
+    // -> resolves to /example/other-repo/specs/bedrock/bedrock.allium with exact line=1788 focus.
+    fireEvent.click(screen.getByRole('button', { name: 'Turn README' }));
+    expect(await screen.findByRole('heading', { name: 'Turn Artifact README' })).toBeInTheDocument();
+    const ruleButton = screen.getByRole('button', { name: 'Rule' });
+    expect(ruleButton).toHaveAttribute('data-file-path', alliumPath);
+    expect(ruleButton).toHaveAttribute('data-file-line', '1788');
+    fireEvent.click(ruleButton);
+    await waitFor(() => {
+      expect(screen.queryByText('Loading file...')).not.toBeInTheDocument();
+      expect(screen.getByRole('region', { name: 'File viewer: bedrock.allium' })).toBeInTheDocument();
+      expect(screen.queryByText(/Failed to load file/i)).not.toBeInTheDocument();
+    });
+    expect(fetchSpy).toHaveBeenCalledWith(`/api/files/read?path=${encodeURIComponent(alliumPath)}`);
+    expect(screen.getByTestId('location')).toHaveTextContent(`file=${encodeURIComponent(alliumPath)}`);
+    expect(screen.getByTestId('location')).toHaveTextContent('line=1788');
+
+    // 4. Unsupported binary file is valid syntax that surfaces explicit binary viewer error (HTTP 400).
+    fireEvent.click(screen.getByRole('button', { name: 'Turn README' }));
+    expect(await screen.findByRole('heading', { name: 'Turn Artifact README' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Manual PDF' }));
+    expect(await screen.findByText(/File appears to be binary or has invalid encoding/i)).toBeInTheDocument();
+
+    // 5. Inaccessible out-of-root file is valid syntax that surfaces explicit 404 error (distinct from binary & syntax).
+    fireEvent.click(screen.getByRole('button', { name: 'Turn README' }));
+    expect(await screen.findByRole('heading', { name: 'Turn Artifact README' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Escaped' }));
+    expect(await screen.findByText(/File does not exist/i)).toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledWith(`/api/files/read?path=${encodeURIComponent(outsidePath)}`);
+  });
+
+  it('linkifies slash-containing niche-extension paths in inline code and prose without blindly turning bare prose or identifiers into links', () => {
+    const onOpenFile = vi.fn();
+    const message: Message = {
+      message_id: 'msg-inline-code-paths',
+      sequence_id: 1,
+      conversation_id: 'conv-paths',
+      message_type: 'agent',
+      content: [{
+        type: 'text',
+        text: [
+          'Inspect `specs/bedrock/bedrock.allium#L1788`, `./main.blood:42`, and `../../other-repo/specs/bedrock/bedrock.allium#L1788`.',
+          'Also see project/turn/proof.blood:10-24, ./.gitignore, and /example/project/turn/main.blood.',
+          'Do not linkify bare main.blood, `self.value`, `obj.method`, foo/bar, true/false, or v1.0/v2.0.',
+        ].join(' '),
+      }],
+      created_at: '2026-12-28T00:00:00Z',
+      event_presentation: null,
+    };
+
+    render(
+      <MemoryRouter initialEntries={['/c/conv-paths']}>
+        <AgentMessage message={message} toolResults={new Map()} onOpenFile={onOpenFile} filePathRootDir="/example" />
+      </MemoryRouter>,
+    );
+
+    const alliumBtn = screen.getByRole('button', { name: 'specs/bedrock/bedrock.allium#L1788' });
+    fireEvent.click(alliumBtn);
+    expect(onOpenFile).toHaveBeenCalledWith('specs/bedrock/bedrock.allium', new Set(), 1788, undefined);
+
+    const bloodBtn = screen.getByRole('button', { name: './main.blood:42' });
+    fireEvent.click(bloodBtn);
+    expect(onOpenFile).toHaveBeenCalledWith('./main.blood', new Set(), 42, undefined);
+
+    const parentBtn = screen.getByRole('button', { name: '../../other-repo/specs/bedrock/bedrock.allium#L1788' });
+    fireEvent.click(parentBtn);
+    expect(onOpenFile).toHaveBeenCalledWith('../../other-repo/specs/bedrock/bedrock.allium', new Set(), 1788, undefined);
+
+    const rangeBtn = screen.getByRole('button', { name: 'project/turn/proof.blood:10-24' });
+    fireEvent.click(rangeBtn);
+    expect(onOpenFile).toHaveBeenCalledWith('project/turn/proof.blood', new Set(), 10, 24);
+
+    const gitignoreBtn = screen.getByRole('button', { name: './.gitignore' });
+    fireEvent.click(gitignoreBtn);
+    expect(onOpenFile).toHaveBeenCalledWith('./.gitignore', new Set(), 0);
+
+    const absBtn = screen.getByRole('button', { name: '/example/project/turn/main.blood' });
+    fireEvent.click(absBtn);
+    expect(onOpenFile).toHaveBeenCalledWith('/example/project/turn/main.blood', new Set(), 0);
+
+    // Bare prose filenames, code identifiers, extensionless ratios, and numeric versions are NOT turned into links.
+    for (const nonLink of ['main.blood', 'self.value', 'obj.method', 'foo/bar', 'true/false', 'v1.0/v2.0']) {
+      expect(screen.queryByRole('button', { name: nonLink })).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: nonLink })).not.toBeInTheDocument();
+    }
+    expect(screen.getByText('self.value').tagName).toBe('CODE');
+    expect(screen.getByText('obj.method').tagName).toBe('CODE');
   });
 });

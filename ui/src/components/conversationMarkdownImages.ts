@@ -5,7 +5,7 @@ import { transcriptReferenceHref } from '../transcriptReference';
 import { defaultUrlTransform, type Components } from 'react-markdown';
 import { ConversationMarkdownAnchor, ConversationMarkdownImage } from './conversationMarkdown';
 import { extractUnsupportedScheme } from '../utils/conversationLinks';
-import { BARE_FILENAME_LINE_REGEX, encodedPreviewUrlForAbsolutePath } from '../utils/filePathTarget';
+import { encodedPreviewUrlForAbsolutePath, isBareFilenameWithLine } from '../utils/filePathTarget';
 
 const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,/i;
 const BROWSER_SCREENSHOT_ATTACHMENT = /^attachment:\/\/\/(tmp\/phoenix-screenshot-[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.png)$/i;
@@ -33,7 +33,7 @@ function conversationMarkdownUrlTransform(url: string, key: string): string | nu
   if (key === 'href') {
     const conversation = CONVERSATION_UUID_REF.exec(trimmed);
     if (conversation) return `/c/${conversation[1]}`;
-    if (BARE_FILENAME_LINE_REGEX.test(trimmed)) return trimmed;
+    if (isBareFilenameWithLine(trimmed)) return trimmed;
     const colon = trimmed.indexOf(':');
     if (colon !== -1) {
       const firstDelimiter = trimmed.search(/[/?#]/);
