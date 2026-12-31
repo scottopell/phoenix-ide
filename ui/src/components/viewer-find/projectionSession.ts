@@ -47,9 +47,9 @@ export function conversationProjectionSessionMatches(
       if (block.kind === 'code' && block.language !== 'mermaid') continue;
       const source = raw.slice(block.sourceRange.start, block.sourceRange.end);
       const offset = source.indexOf(block.searchableText);
-      // Links, images, HTML, escapes and entities can hide raw text that happens
+      // Links, math, images, HTML, escapes and entities can hide raw text that happens
       // to equal rendered prose; substring uniqueness cannot prove provenance.
-      const hasHiddenOrTransformedText = /[[\]<>\\&`]/.test(source);
+      const hasHiddenOrTransformedText = /[[\]<>\\&`]/.test(source) || (block.searchBreaks.length > 0 && source.includes('$'));
       if (!hasHiddenOrTransformedText && offset >= 0 && source.indexOf(block.searchableText, offset + 1) === -1) {
         mapped.push({ semanticStart, semanticEnd: semanticStart + block.searchableText.length, rawStart: block.sourceRange.start + offset });
       }

@@ -356,7 +356,7 @@ export function TaskApprovalReader({
     )
     : null;
 
-  const markdownDisplayBlocks = useMemo(() => buildMarkdownDisplayBlocks(plan, 'standard'), [plan]);
+  const markdownDisplayBlocks = useMemo(() => buildMarkdownDisplayBlocks(plan, 'standard', false), [plan]);
   const scopedFootnotes = useScopedFootnoteProps();
   const findablePlanBlocks = useMemo(
     () => markdownDisplayBlocks.map((block) => ({ id: block.id, lineNumber: block.lineNumber, text: block.searchableText })),
