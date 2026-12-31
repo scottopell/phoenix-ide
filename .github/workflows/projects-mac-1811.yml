@@ -1,0 +1,139 @@
+name: Projects macOS browser and restart (1811)
+on:
+  push:
+    branches: [qualification/projects-mac-1811-25b1ac5552]
+permissions:
+  contents: read
+jobs:
+  journey:
+    if: >-
+      github.repository_id == '1152151096' && github.actor_id == '996472' &&
+      github.event.created && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+      SOURCE: 25b1ac55525c2681bd0f667b8f294a013340f423
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 25b1ac55525c2681bd0f667b8f294a013340f423
+          persist-credentials: false
+      - name: Verify public PR source and native tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          cmake --version
+          git show -s --format='%H %T' HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 35df3f874f84744cdc16779291611e5e4dd1dd51
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1811/head | cut -f1)" = "$SOURCE"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          rustc +1.95.0 -Vv
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v5
+        with:
+          package_json_file: ui/package.json
+      - name: Build the reviewed UI and install matching Chromium
+        working-directory: ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install chromium
+          pnpm build
+      - name: Build the exact test library without shared caches
+        run: |
+          git diff --exit-code HEAD --
+          cargo +1.95.0 test --locked -p phoenix_ide -p phoenix-tools --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/built.jsonl"
+          git diff --exit-code HEAD --
+      - name: Require enabled Chromium, cold reopen and separate fresh recovery
+        timeout-minutes: 8
+        env:
+          PHOENIX_MANAGED_PROJECTS: '1'
+          PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1811/head | cut -f1)" = "$SOURCE"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          with (root/'built.jsonl').open() as f:
+              bins = [a['executable'] for a in map(json.loads, f) if a.get('executable') and a['target']['name'] == 'phoenix_ide' and 'lib' in a['target']['kind'] and a['profile']['test']]
+          binary, = bins
+          def digest():
+              with open(binary, 'rb') as f:
+                  h = hashlib.sha256()
+                  for block in iter(lambda: f.read(1048576), b''):
+                      h.update(block)
+                  return h.hexdigest()
+          sha = digest()
+          print('libtest sha256:', sha, flush=True)
+          selector = 'runtime::traits::managed_checkout_selection_rejects_shared_and_colliding_basenames'
+          sel = subprocess.run([binary, '--exact', selector], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, check=True)
+          print(sel.stdout, flush=True)
+          if sel.stdout.splitlines().count('test '+selector+' ... ok') != 1:
+              sys.exit('missing checkout refusal proof')
+          test = 'api::handlers::project_blueprint_browser_fixture::managed_project_real_browser_first_response'
+          for key in ('PHOENIX_EDIT_JOURNEY_PROCESS', 'PHOENIX_EDIT_JOURNEY_ROOT'):
+              os.environ.pop(key, None)
+          p = subprocess.run([binary, '--exact', test, '--nocapture'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=420, text=True)
+          print(p.stdout, flush=True)
+          p.check_returncode()
+          markers = [line for line in p.stdout.splitlines() if line.startswith('managed journey: ')]
+          expected = ['initialize repositories', 'open database', 'start creation worker', 'start direct-turn worker', 'launch browser', 'first response received', 'await settled first turn', 'evict and restart runtime', 'resume browser after cold restart', 'verified, stopping servers']
+          if markers != ['managed journey: '+s for s in expected] or p.stdout.splitlines().count('test '+test+' ... ok') != 3 or sha != digest():
+              sys.exit('missing or inconsistent journey evidence')
+          PY
+          git diff --exit-code HEAD --
+      - name: Verify all 18 Mac edit cases on one test binary
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          with (root/'built.jsonl').open() as f:
+              binary, = [a['executable'] for a in map(json.loads, f) if a.get('executable') and a['target']['name'] == 'phoenix_tools' and 'lib' in a['target']['kind'] and a['profile']['test']]
+          def digest():
+              h = hashlib.sha256()
+              with open(binary,'rb') as f:
+                  for block in iter(lambda:f.read(1048576), b''):
+                      h.update(block)
+              return h.hexdigest()
+          sha = digest()
+          print('tools sha256:',sha,flush=True)
+          prefix = 'managed_project_files::edit::tests::'
+          names = """
+          observation_pin_rejects_fifo_substitution_and_cleans_up
+          observation_pin_cleanup_failure_reports_possible_residue
+          observation_rejects_special_entry_substituted_before_pin
+          crossing_fifo_is_retained_with_uncertain_identity
+          missing_or_replaced_retained_leaf_is_uncertain
+          stale_before_exchange_refuses_without_touching_target
+          read_only_target_is_refused_without_staging
+          darwin_xattr_names_allow_only_provenance
+          extended_attributes_are_refused_without_staging
+          foreign_owner_and_special_modes_are_unsupported
+          tightens_normal_git_file_modes_to_owner_only
+          custody_directory_with_group_access_is_refused
+          crossing_replacement_preserves_displaced_and_proposal
+          crossing_symlink_is_retained_without_following_it
+          substituted_workspace_before_or_after_exchange_never_advertises_replacement
+          existing_staging_name_is_uncertain_and_preserved
+          crossing_owner_mode_change_is_conflict
+          retained_inode_accepts_late_writes_through_original_descriptor
+          """.split()
+          p = subprocess.run([binary, prefix, '--test-threads=1'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+          print(p.stdout,flush=True)
+          p.check_returncode()
+          actual = sorted(line for line in p.stdout.splitlines() if line.startswith('test '+prefix))
+          if actual != sorted('test '+prefix+n+' ... ok' for n in names) or len(actual) != 18 or digest() != sha:
+              sys.exit('unexpected edit inventory or binary')
+          PY
+          git diff --exit-code HEAD --
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1811/head | cut -f1)" = "$SOURCE"
