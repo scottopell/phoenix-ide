@@ -24,9 +24,10 @@ function formulas(container: HTMLElement) {
 
 describe.each([['conversation', conversation], ['document', fileViewer]] as const)('math delimiters in %s Markdown', (_name, surface) => {
   it('keeps dollars in Markdown link labels and destinations', () => {
-    const { container } = render(surface('[Label $x](https://example.com/$path) and [math $[a,b]$](https://example.com).'));
+    const { container } = render(surface('[Label $x](https://example.com/$path) and [math $[a,b]$](https://example.com) and [$(0,1]$](https://example.org).'));
     expect(screen.getByRole('link', { name: 'Label $x' })).toHaveAttribute('href', 'https://example.com/$path');
-    expect(formulas(container)).toEqual(['[a,b]']);
+    expect(container.querySelector('a[href="https://example.org"] .katex')).toBeInTheDocument();
+    expect(formulas(container)).toEqual(['[a,b]', '(0,1]']);
   });
 
   it('does not consume Markdown code between double dollars', () => {
@@ -37,9 +38,9 @@ describe.each([['conversation', conversation], ['document', fileViewer]] as cons
   });
 
   it('keeps a price literal before signed math and supports numeric arithmetic', () => {
-    const { container } = render(surface('Price ($5) plus ($-x$), then $2 + 2$ and $2(3+4)$.'));
+    const { container } = render(surface('Price ($5) plus ($-x$), then $2 + 2$, $2(3+4)$, and $2 xy+1$.'));
     expect(container.textContent).toContain('Price ($5) plus (');
-    expect(formulas(container)).toEqual(['-x', '2 + 2', '2(3+4)']);
+    expect(formulas(container)).toEqual(['-x', '2 + 2', '2(3+4)', '2 xy+1']);
   });
 });
 

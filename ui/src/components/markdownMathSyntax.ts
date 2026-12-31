@@ -12,6 +12,7 @@ declare module 'micromark-util-types' {
 const DOLLAR = 36;
 const BACKSLASH = 92;
 const BACKTICK = 96;
+const LEFT_PAREN = 40;
 const LEFT_BRACKET = 91;
 const RIGHT_BRACKET = 93;
 const isDigit = (code: Code) => code !== null && code >= 48 && code <= 57;
@@ -56,10 +57,13 @@ export const mathSyntax: Extension = {
               if (next === LEFT_BRACKET) brackets++;
               if (next === RIGHT_BRACKET) {
                 if (brackets > 0) brackets--;
-                // Leave the outer label's closing bracket to Markdown, not math.
                 else if (this.events.some(([, event]) =>
                   (event.type === 'labelLink' || event.type === 'labelImage') && !event._balanced
-                )) return nok(next);
+                )) {
+                  consumeData(next);
+                  // Keep link destinations outside math, but allow mixed-bound intervals like (0,1].
+                  return (after) => after === LEFT_PAREN || after === LEFT_BRACKET ? nok(after) : body(after);
+                }
               }
             }
             escaped = next === BACKSLASH && !escaped;
@@ -93,7 +97,7 @@ export const mathSyntax: Extension = {
                 const startsWord = next !== null && next > 0 && /[\p{L}\\]/u.test(String.fromCharCode(next));
                 // Reject price-like prose before another dollar without ruling out numeric arithmetic.
                 const afterAmount = tex.slice(amount.length);
-                if (startsWord || /^(?:\s*\)|\s+\p{L}{2})|\($/u.test(afterAmount)) return nok(next);
+                if (startsWord || /^(?:\s*\)|\s+\p{L}{3})|\($/u.test(afterAmount)) return nok(next);
               }
             }
             return ok(next);
