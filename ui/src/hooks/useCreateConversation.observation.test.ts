@@ -792,6 +792,22 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
 
+  it('continues observing a paused request when saving a discovered acceptance fails', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    const expectedRoots = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
+    seedStoredCreation('request-1', { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots, guidance: 'Restore first' });
+    creationStoreMock.storeProductCreationRequest.mockRejectedValueOnce(new Error('disk unavailable'));
+    apiMock.getProductConversationCreation.mockResolvedValue(pending);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(storedCreation()).toMatchObject({ kind: 'paused', request });
+    expect(hook.result.current.error).toContain('disk unavailable');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(storedCreation()).toMatchObject({ kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(2);
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
   it('observes a concurrent acceptance after reload of a paused request', async () => {
     const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
     const expectedRoots = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];

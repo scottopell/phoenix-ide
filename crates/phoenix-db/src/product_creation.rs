@@ -10533,6 +10533,24 @@ mod product_creation_tests {
             .unwrap(),
             ProductCreationAcceptOutcome::Replayed(_)
         ));
+        sqlx::query("UPDATE named_projects SET archived = 1 WHERE id = 'p'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.accept_managed_project_member_classified("managed", "p", &expected, None, |_| Ok(
+                intent.clone()
+            ))
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Replayed(_)
+        ));
+        sqlx::query("UPDATE named_projects SET archived = 0 WHERE id = 'p'")
+            .execute(db.pool())
+            .await
+            .unwrap();
         sqlx::query(
             "UPDATE named_project_roots SET location = ?1 WHERE project_id = 'p' AND ordinal = 1",
         )

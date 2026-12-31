@@ -146,17 +146,19 @@ pub(crate) async fn read_create_status_from_federation(
 }
 
 fn product_creation_db_to_app(error: DbError) -> AppError {
-    match error {
-        DbError::ProductCreationRequestConflict => AppError::Conflict(Box::new(ConflictErrorResponse::new(
+    if matches!(error, DbError::ProductCreationRequestConflict) {
+        return AppError::Conflict(Box::new(ConflictErrorResponse::new(
             "request_id conflicts with immutable creation intent",
             "product_creation_request_conflict",
-        ))),
-        DbError::ManagedProjectRecipeChanged => AppError::TypedBadRequest {
+        )));
+    }
+    if matches!(error, DbError::ManagedProjectRecipeChanged) {
+        return AppError::TypedBadRequest {
             message: "The saved Project is missing, archived, or changed. Review the original request before retrying.".into(),
             error_type: "managed_recipe_changed".into(),
-        },
-        error => db_to_app(error),
+        };
     }
+    db_to_app(error)
 }
 
 fn local_authority_unclassified() -> AppError {

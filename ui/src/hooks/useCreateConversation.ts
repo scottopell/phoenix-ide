@@ -364,9 +364,13 @@ export function useCreateConversation(navigate: (path: string) => void) {
             version: 3, kind: 'accepted', requestId: result.request_id, productConversationId: result.product_conversation_id,
           };
           activeRequestRef.current = acceptedRequest;
-          await storeProductCreationRequest(acceptedRequest);
+          try {
+            await storeProductCreationRequest(acceptedRequest);
+          } catch (error) {
+            if (activeRequestRef.current === acceptedRequest) activeRequestRef.current = active;
+            throw error;
+          }
           if (!isCurrent()) return;
-          setObservedRequest(acceptedRequest);
         }
         setCreationObservation(result);
         setError(null);

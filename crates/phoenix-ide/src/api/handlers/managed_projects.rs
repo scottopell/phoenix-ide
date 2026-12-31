@@ -294,7 +294,7 @@ async fn create_member(
                 });
                 if let Some(error) = unavailable() { return Err(error); }
                 crate::project_root_observation::validate_project_capture(&project)
-                    .map_err(|error| unavailable().unwrap_or_else(|| AppError::BadRequest(error)))
+                    .map_err(|error| unavailable().unwrap_or(AppError::BadRequest(error)))
             })
             .await
             .map_err(|error| AppError::Internal(error.to_string()))??,
