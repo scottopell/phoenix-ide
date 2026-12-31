@@ -114,6 +114,70 @@ impl Database {
         Ok(true)
     }
 
+    /// Replaces an active Project only if the complete recipe still matches the editor's snapshot.
+    ///
+    /// # Errors
+    /// Returns an error on invalid input or persistence failure. A stale or archived recipe returns false.
+    pub async fn compare_replace_project_blueprint(
+        &self,
+        expected: &ProjectBlueprint,
+        replacement: &ProjectBlueprint,
+    ) -> DbResult<bool> {
+        let invalid = |value: &str| value.trim().is_empty() || value.contains('\0');
+        if expected.id != replacement.id
+            || invalid(&replacement.name)
+            || replacement.roots.is_empty()
+            || replacement.roots.iter().any(|r| invalid(&r.location))
+        {
+            return Err(sqlx::Error::Protocol("invalid Project replacement".into()).into());
+        }
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE named_projects SET name = name WHERE id = ?1 AND name = ?2 AND archived = 0",
+        )
+        .bind(&expected.id)
+        .bind(&expected.name)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            return Ok(false);
+        }
+        let rows = sqlx::query(
+            "SELECT kind, location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal",
+        )
+        .bind(&expected.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut actual = Vec::with_capacity(rows.len());
+        for row in rows {
+            actual.push(ProjectBlueprintRoot {
+                kind: ProjectRootKind::parse(row.try_get("kind")?)?,
+                location: row.try_get("location")?,
+            });
+        }
+        if actual != expected.roots {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE named_projects SET name = ?2 WHERE id = ?1")
+            .bind(&expected.id)
+            .bind(&replacement.name)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM named_project_roots WHERE project_id = ?1")
+            .bind(&expected.id)
+            .execute(&mut *tx)
+            .await?;
+        for (ordinal, root) in replacement.roots.iter().enumerate() {
+            let ordinal = i64::try_from(ordinal)
+                .map_err(|_| sqlx::Error::Protocol("too many Project roots".into()))?;
+            sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES (?1, ?2, ?3, ?4)")
+                .bind(&expected.id).bind(ordinal).bind(root.kind.as_str()).bind(&root.location).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Lists active Projects with their ordered roots from one database snapshot.
     ///
     /// # Errors
@@ -138,6 +202,50 @@ impl Database {
             }
         }
         Ok(projects)
+    }
+
+    /// Archives only the active Project whose name and ordered roots match the reviewed recipe.
+    ///
+    /// # Errors
+    /// Returns an error on persistence failure.
+    pub async fn compare_archive_project_blueprint(
+        &self,
+        expected: &ProjectBlueprint,
+    ) -> DbResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        let locked = sqlx::query(
+            "UPDATE named_projects SET name = name WHERE id = ?1 AND name = ?2 AND archived = 0",
+        )
+        .bind(&expected.id)
+        .bind(&expected.name)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if locked == 0 {
+            return Ok(false);
+        }
+        let rows = sqlx::query(
+            "SELECT kind, location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal",
+        )
+        .bind(&expected.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut actual = Vec::with_capacity(rows.len());
+        for row in rows {
+            actual.push(ProjectBlueprintRoot {
+                kind: ProjectRootKind::parse(row.try_get("kind")?)?,
+                location: row.try_get("location")?,
+            });
+        }
+        if actual != expected.roots {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE named_projects SET archived = 1 WHERE id = ?1")
+            .bind(&expected.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Archives an active Project without changing its roots.
@@ -233,6 +341,67 @@ mod tests {
             Some(expected)
         );
         assert_eq!(db.get_project_blueprint("missing").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn compare_archive_refuses_same_name_changed_roots() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.insert_project_blueprint("one", "One", &roots())
+            .await
+            .unwrap();
+        let reviewed = db.get_project_blueprint("one").await.unwrap().unwrap();
+        let mut changed = reviewed.clone();
+        changed.roots[0].location = "/other".into();
+        assert!(db
+            .compare_replace_project_blueprint(&reviewed, &changed)
+            .await
+            .unwrap());
+        assert!(!db
+            .compare_archive_project_blueprint(&reviewed)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_project_blueprint("one").await.unwrap(),
+            Some(changed.clone())
+        );
+        assert!(db
+            .compare_archive_project_blueprint(&changed)
+            .await
+            .unwrap());
+        assert!(!db
+            .compare_archive_project_blueprint(&changed)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn compare_replace_refuses_stale_and_archived_snapshots() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.insert_project_blueprint("one", "One", &roots())
+            .await
+            .unwrap();
+        let original = db.get_project_blueprint("one").await.unwrap().unwrap();
+        let mut replacement = original.clone();
+        replacement.name = "New name".into();
+        replacement.roots.truncate(1);
+        assert!(db
+            .compare_replace_project_blueprint(&original, &replacement)
+            .await
+            .unwrap());
+        assert!(!db
+            .compare_replace_project_blueprint(&original, &original)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_project_blueprint("one").await.unwrap(),
+            Some(replacement.clone())
+        );
+        assert!(db.archive_project_blueprint("one").await.unwrap());
+        assert!(!db
+            .compare_replace_project_blueprint(&replacement, &original)
+            .await
+            .unwrap());
+        assert_eq!(db.get_project_blueprint("one").await.unwrap(), None);
     }
 
     #[tokio::test]

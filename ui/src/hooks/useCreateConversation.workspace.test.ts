@@ -64,6 +64,19 @@ describe('useCreateConversation workspace choice', () => {
   });
   afterEach(() => { cleanup(); });
 
+  it('blocks a known-stale managed selection without falling back to cwd or losing the draft', async () => {
+    const hook = await prepare();
+    const project = { id: 'p', name: 'P', checkout_one: '/first', checkout_two: null, shared_folder: null };
+    act(() => { hook.result.current.selectManagedProject(project); hook.result.current.invalidateManagedProject(); });
+    expect(hook.result.current.canSend).toBe(false);
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    expect(hook.result.current.draft).toBe('Do the thing');
+    act(() => { hook.result.current.selectManagedProject({ ...project, checkout_one: '/new' }); });
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).toHaveBeenCalledTimes(1);
+  });
+
   it('omits workspace by default, even for a Git directory', async () => {
     const hook = await prepare();
     act(() => { hook.result.current.setIsGitDir(true); });

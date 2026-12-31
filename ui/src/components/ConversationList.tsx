@@ -346,6 +346,22 @@ export function ConversationList({
   const navigate = useNavigate();
   const { hasActiveScope } = useFocusScope();
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [managedMembers, setManagedMembers] = useState<Array<{ project_id: string; name: string; archived: boolean; product_conversation_id: string }>>([]);
+  const memberListKey = productConversations.map(row => row.product_conversation_id).join('\0');
+  useEffect(() => {
+    const controller = new AbortController();
+    let generation = 0;
+    const load = () => {
+      const request = ++generation;
+      void fetch('/api/managed-projects/member-groups', { signal: controller.signal })
+        .then(async response => response.ok ? response.json() as Promise<unknown> : null)
+        .then(value => { if (!controller.signal.aborted && request === generation && Array.isArray(value)) setManagedMembers(value); })
+        .catch(() => {});
+    };
+    load();
+    window.addEventListener('managed-projects-changed', load);
+    return () => { controller.abort(); window.removeEventListener('managed-projects-changed', load); };
+  }, [memberListKey]);
   const menuRef = useRef<HTMLDivElement>(null);
   const listRootRef = useRef<HTMLElement>(null);
   const effectiveListDensity = listDensity ?? (sidebarMode ? 'sidebar' : 'full');
@@ -419,13 +435,24 @@ export function ConversationList({
     }
     return { rows: [...working, ...other], workingCount: working.length };
   }, [monitoredSplit.monitored, showMonitoredActivity]);
-  const displayProductList = useMemo(
-    () => (monitoredExpanded
-      ? [...monitoredRows, ...monitoredSplit.own]
-      : monitoredSplit.own),
-    [monitoredExpanded, monitoredRows, monitoredSplit.own],
-  );
   const monitoredCount = monitoredRows.length;
+  const projectGroups = useMemo(() => {
+    const lookup = new Map(managedMembers.map(member => [member.product_conversation_id, member]));
+    const groups = new Map<string, { name: string; archived: boolean; rows: ProductConversationListRow[] }>();
+    const ungrouped: ProductConversationListRow[] = [];
+    for (const row of monitoredSplit.own) {
+      const member = showArchived ? undefined : lookup.get(row.product_conversation_id);
+      if (!member) { ungrouped.push(row); continue; }
+      let group = groups.get(member.project_id);
+      if (!group) { group = { name: member.name, archived: member.archived, rows: [] }; groups.set(member.project_id, group); }
+      group.rows.push(row);
+    }
+    return { groups, ungrouped };
+  }, [managedMembers, monitoredSplit.own, showArchived]);
+  const displayProductList = useMemo(() => {
+    const own = [...projectGroups.groups.values()].flatMap(group => group.rows).concat(projectGroups.ungrouped);
+    return monitoredExpanded ? [...monitoredRows, ...own] : own;
+  }, [monitoredExpanded, monitoredRows, projectGroups]);
 
   useLayoutEffect(() => {
     if (expandedId && !menuRef.current) setExpandedId(null);
@@ -625,7 +652,11 @@ export function ConversationList({
                 </ul>
               </li>
             )}
-            {monitoredSplit.own.map((row) => renderProductRow(row))}
+            {Array.from(projectGroups.groups, ([id, group]) => <li key={id} className="conv-project-group">
+              <div className="conv-project-heading">{group.name}{group.archived ? ' · Archived' : ''}</div>
+              <ul>{group.rows.map(row => renderProductRow(row))}</ul>
+            </li>)}
+            {projectGroups.ungrouped.map((row) => renderProductRow(row))}
           </>
         )}
       </ul>

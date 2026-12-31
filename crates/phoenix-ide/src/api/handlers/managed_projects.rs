@@ -58,6 +58,15 @@ fn enabled() -> Result<(), StatusCode> {
 pub(super) fn routes() -> RecordedRouter<AppState> {
     RecordedRouter::new()
         .route("/api/managed-projects", get(list).post(save))
+        .route("/api/managed-projects/member-groups", get(member_groups))
+        .route(
+            "/api/managed-projects/{project_id}",
+            axum::routing::put(edit),
+        )
+        .route(
+            "/api/managed-projects/{project_id}/archive",
+            super::post(archive),
+        )
         .route(
             "/api/managed-projects/{project_id}/members",
             super::post(create_member),
@@ -176,6 +185,29 @@ async fn save(
     Json(input): Json<NewProject>,
 ) -> Result<(StatusCode, Json<Project>), StatusCode> {
     enabled()?;
+    let project = blueprint(uuid::Uuid::new_v4().to_string(), input)?;
+    let check = project.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::project_root_observation::validate_blueprint(&check)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    state
+        .db
+        .insert_project_blueprint(&project.id, &project.name, &project.roots)
+        .await
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(supported(project).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?),
+    ))
+}
+
+fn blueprint(id: String, input: NewProject) -> Result<ProjectBlueprint, StatusCode> {
+    if input.name.trim().is_empty() || input.name.contains('\0') {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let mut roots = vec![ProjectBlueprintRoot {
         kind: ProjectRootKind::GitCheckout,
         location: input.checkout_one,
@@ -194,26 +226,103 @@ async fn save(
         }
         _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
     }
-    let project = ProjectBlueprint {
-        id: uuid::Uuid::new_v4().to_string(),
+    Ok(ProjectBlueprint {
+        id,
         name: input.name,
         roots,
-    };
-    let check = project.clone();
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditProject {
+    expected: NewProject,
+    replacement: NewProject,
+}
+
+async fn edit(
+    _owner: OwnerAuthenticated,
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(input): Json<EditProject>,
+) -> Result<Json<Project>, StatusCode> {
+    enabled()?;
+    let expected = blueprint(id.clone(), input.expected)?;
+    let replacement = blueprint(id, input.replacement)?;
+    let check = replacement.clone();
     tokio::task::spawn_blocking(move || {
         crate::project_root_observation::validate_blueprint(&check)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-    state
+    if !state
         .db
-        .insert_project_blueprint(&project.id, &project.name, &project.roots)
+        .compare_replace_project_blueprint(&expected, &replacement)
         .await
-        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(supported(project).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?),
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(Json(
+        supported(replacement).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+async fn archive(
+    _owner: OwnerAuthenticated,
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(expected): Json<NewProject>,
+) -> Result<StatusCode, StatusCode> {
+    enabled()?;
+    let expected = blueprint(id, expected)?;
+    if !state
+        .db
+        .compare_archive_project_blueprint(&expected)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct MemberGroupRow {
+    project_id: String,
+    name: String,
+    archived: bool,
+    product_conversation_id: String,
+}
+
+async fn member_groups(
+    _owner: OwnerAuthenticated,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<MemberGroupRow>>, StatusCode> {
+    enabled()?;
+    let rows: Vec<(String, String, bool, String)> = sqlx::query_as(
+        "SELECT DISTINCT p.id, p.name, p.archived, j.product_conversation_id
+         FROM managed_project_members m
+         JOIN product_creation_projects c ON c.request_id = m.request_id
+         JOIN named_projects p ON p.id = c.project_id
+         JOIN product_creation_jobs j ON j.request_id = m.request_id
+         WHERE j.product_conversation_id IS NOT NULL",
+    )
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(project_id, name, archived, product_conversation_id)| MemberGroupRow {
+                    project_id,
+                    name,
+                    archived,
+                    product_conversation_id,
+                },
+            )
+            .collect(),
     ))
 }
 
@@ -413,6 +522,22 @@ mod tests {
             .ends_with("token-0"));
         assert!(older.next_before.is_none());
         assert!(newest.guidance.contains("?before=<next_before>"));
+    }
+
+    #[test]
+    fn invalid_project_name_is_an_input_error() {
+        for name in ["  ", "bad\0name"] {
+            let input = NewProject {
+                name: name.into(),
+                checkout_one: "/repo".into(),
+                checkout_two: None,
+                shared_folder: None,
+            };
+            assert!(matches!(
+                blueprint("id".into(), input),
+                Err(StatusCode::UNPROCESSABLE_ENTITY)
+            ));
+        }
     }
 
     #[test]

@@ -28,6 +28,18 @@ describe('sidebar fixture scenarios', () => {
     }
   });
 
+  it('serves member groups without making a network request and restores fetch', async () => {
+    const originalFetch = window.fetch;
+    const restore = installSidebarFixtureApi(sidebarFixtureData, 'sidebar-visual-normal');
+    try {
+      const response = await fetch('/api/managed-projects/member-groups');
+      expect(await response.json()).toEqual([]);
+    } finally {
+      restore();
+    }
+    expect(window.fetch).toBe(originalFetch);
+  });
+
   it('serves a typed product snapshot for the continued-actions scenario', async () => {
     const restore = installSidebarFixtureApi(sidebarFixtureData, 'product-actions-continued');
     try {

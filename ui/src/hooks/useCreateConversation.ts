@@ -99,6 +99,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [homeDir, setHomeDir] = useState<string>('');
   const [cwd, setCwd] = useState(() => localStorage.getItem(LAST_CWD_KEY) || '');
   const [managedProject, setManagedProject] = useState<ManagedProject | null>(null);
+  const [managedSelectionStale, setManagedSelectionStale] = useState(false);
   const [recoverySelectionRequired, setRecoverySelectionRequired] = useState(() => readManagedRecoveryDraft() !== null);
   const [recoverySelectionVersion, setRecoverySelectionVersion] = useState(0);
   const selectedRecoveryId = useRef<string | null>(null);
@@ -117,6 +118,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     const marker = readManagedRecoveryDraft();
     selectedRecoveryId.current = project && marker?.requestId ? marker.requestId : null;
     setManagedProject(project);
+    setManagedSelectionStale(false);
     setRecoverySelectionRequired(marker !== null && (!project || !marker.requestId));
     if (project) {
       setCwd(project.checkout_one);
@@ -526,6 +528,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const genericFilesEnabled = false;
   const hasMessageContent = draft.trim().length > 0 || images.length > 0 || files.length > 0;
   const canSend = hasMessageContent
+    && !managedSelectionStale
     && !recoverySelectionRequired
     && activeRequestRef.current === null
     && observedRequest === null
@@ -570,7 +573,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     if (!trimmed && images.length === 0 && files.length === 0) return;
     const recovery = readManagedRecoveryDraft();
     if (activeRequestRef.current || submissionInFlightRef.current || creating
-      || recoverySelectionRequired || (recovery !== null && (!managedProject || !recovery.requestId || recovery.requestId !== selectedRecoveryId.current))
+      || managedSelectionStale || recoverySelectionRequired || (recovery !== null && (!managedProject || !recovery.requestId || recovery.requestId !== selectedRecoveryId.current))
       || (!managedProject && (dirStatus === 'invalid' || dirStatus === 'checking'))) return;
 
     submissionInFlightRef.current = true;
@@ -699,6 +702,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setRequestId(generateUUID());
         replayIntentRef.current = null;
         setManagedProject(null);
+        setManagedSelectionStale(false);
         setRecoverySelectionRequired(destination === 'managed');
         setRecoverySelectionVersion((version) => version + 1);
         setCwd(creation.cwd);
@@ -732,6 +736,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     setCwd,
     selectedLlmLanguage,
     selectManagedProject,
+    invalidateManagedProject: () => setManagedSelectionStale(true),
     recoverySelectionRequired,
     recoverySelectionVersion,
     setSelectedLlmLanguage: (language: string) => {

@@ -660,6 +660,7 @@ describe('exact-request creation observation', () => {
     const hook = mountCreation();
     await prepareCreation(hook);
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => hook.result.current.invalidateManagedProject());
     act(() => hook.result.current.startOverFromCreation('request-1', {
       cwd: '/repo', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
     }));
@@ -692,6 +693,11 @@ describe('exact-request creation observation', () => {
     await prepareCreation(reloaded);
     expect(reloaded.result.current.recoverySelectionRequired).toBe(true);
     expect(reloaded.result.current.canSend).toBe(false);
+    act(() => reloaded.result.current.selectManagedProject(null));
+    expect(reloaded.result.current.recoverySelectionRequired).toBe(true);
+    await act(async () => { await reloaded.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    expect(readManagedRecoveryDraft()?.requestId).toBe('request-1');
     // An unrelated tab's publication cannot clear the recovered draft association.
     clearNewConversationDraft();
     expect(readManagedRecoveryDraft()?.requestId).toBe('request-1');

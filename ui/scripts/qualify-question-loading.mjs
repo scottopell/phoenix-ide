@@ -149,6 +149,7 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
     if (p === '/api/coordinator/watches' || p === '/api/coordinator/close-watches' || p === '/api/coordinator/bash/live' || p.endsWith('/fork-proposals')) return json([]);
     if (p === '/api/product-conversations') return json({ product_conversations: [], coordinator: null });
     if (p === '/api/env') return json({ home_dir: '/tmp/question-qualification' });
+    if (p === '/api/managed-projects/member-groups' && route.request().method() === 'GET') return json([]);
     if (p === '/api/managed-projects' && route.request().method() === 'GET') return route.fulfill({ status: 404 });
     if (p === '/api/files/list' && route.request().method() === 'GET') return json({ items: [] });
     if (p === '/api/recent-management-root-suggestions') return json({ suggestions: [] });

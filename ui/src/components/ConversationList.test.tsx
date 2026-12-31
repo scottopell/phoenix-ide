@@ -398,6 +398,55 @@ const defaultProps = {
   onNewConversation: vi.fn(),
 };
 
+describe('ConversationList — managed Project groups', () => {
+  it('navigates in the rendered project-group order and keeps History flat', async () => {
+    const a = makeProductConversation('loose-a');
+    const b = makeProductConversation('project-b');
+    const c = makeProductConversation('loose-c');
+    const click = vi.fn();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => [
+      { project_id: 'p', name: 'Project P', archived: false, product_conversation_id: b.product_conversation_id },
+    ] }));
+    const view = render(<MemoryRouter><ConversationList {...defaultProps} productConversations={[a, b, c]} onProductConversationClick={click} /></MemoryRouter>);
+    await view.findByText('Project P');
+    const visible = Array.from(view.container.querySelectorAll('[data-product-conversation-id]')).map(node => node.getAttribute('data-product-conversation-id'));
+    expect(visible).toEqual([b.product_conversation_id, a.product_conversation_id, c.product_conversation_id]);
+    for (const expected of [b, a, c]) {
+      fireEvent.keyDown(window, { key: 'ArrowDown' });
+      fireEvent.keyDown(window, { key: 'Enter' });
+      expect(click).toHaveBeenLastCalledWith(expected);
+    }
+    view.rerender(<MemoryRouter><ConversationList {...defaultProps} showArchived archivedProductConversations={[a, b, c]} onProductConversationClick={click} /></MemoryRouter>);
+    expect(view.queryByText('Project P')).toBeNull();
+    expect(Array.from(view.container.querySelectorAll('[data-product-conversation-id]')).map(node => node.getAttribute('data-product-conversation-id'))).toEqual([a.product_conversation_id, b.product_conversation_id, c.product_conversation_id]);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    for (const expected of [a, b, c]) {
+      fireEvent.keyDown(window, { key: 'ArrowDown' });
+      fireEvent.keyDown(window, { key: 'Enter' });
+      expect(click).toHaveBeenLastCalledWith(expected);
+    }
+    view.unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it('labels an archived Project only when it has an open member and keeps row controls', async () => {
+    const row = makeProductConversation('managed', { lifecycle: { state: 'open', close_action: { availability: 'available' } } });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => [
+      { project_id: 'p', name: 'Project P', archived: true, product_conversation_id: row.product_conversation_id },
+      { project_id: 'empty', name: 'Empty Project', archived: true, product_conversation_id: 'not-visible' },
+    ] }));
+    const view = render(<MemoryRouter><ConversationList {...defaultProps} productConversations={[row]} onProductConversationRename={vi.fn()} onProductConversationClose={vi.fn()} /></MemoryRouter>);
+    expect(await view.findByText('Project P · Archived')).toBeInTheDocument();
+    expect(view.queryByText(/Empty Project/)).toBeNull();
+    fireEvent.click(view.getByRole('button', { name: 'Actions for conversation Root managed' }));
+    expect(view.getByRole('button', { name: 'Rename conversation Root managed' })).toBeInTheDocument();
+    expect(view.getByRole('button', { name: /^Close conversation/ })).toBeInTheDocument();
+    view.rerender(<MemoryRouter><ConversationList {...defaultProps} productConversations={[]} /></MemoryRouter>);
+    await waitFor(() => expect(view.queryByText('Project P · Archived')).toBeNull());
+    vi.unstubAllGlobals();
+  });
+});
+
 describe('ConversationList — snapshot availability', () => {
   it('does not present unknown uncached rows as an empty successful list', () => {
     const { getByText, queryByText } = render(
@@ -695,6 +744,30 @@ describe('ConversationList — conversations Ember monitors', () => {
       second.getByRole('button', { name: /Ember is handling/ }),
     );
     expect(ids(second.container)).toEqual(['quiet', 'mine', 'asking']);
+  });
+
+  it('navigates only visible monitored rows before the grouped own rows', async () => {
+    const own = makeProductConversation('own');
+    const watched = makeProductConversation('watched', { monitored: true });
+    const click = vi.fn();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => [
+      { project_id: 'p', name: 'Project P', archived: false, product_conversation_id: own.product_conversation_id },
+    ] }));
+    const view = render(<MemoryRouter><ConversationList {...defaultProps} productConversations={[own, watched]} onProductConversationClick={click} /></MemoryRouter>);
+    await view.findByText('Project P');
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    fireEvent.keyDown(window, { key: 'Enter' });
+    expect(click).toHaveBeenLastCalledWith(own);
+    fireEvent.click(view.getByRole('button', { name: /Ember is handling/ }));
+    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    fireEvent.keyDown(window, { key: 'Enter' });
+    expect(click).toHaveBeenLastCalledWith(watched);
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    fireEvent.keyDown(window, { key: 'Enter' });
+    expect(click).toHaveBeenLastCalledWith(own);
+    view.unmount();
+    vi.unstubAllGlobals();
   });
 
   it('updates the collapsed activity and groups working conversations ahead of other watched rows', () => {
