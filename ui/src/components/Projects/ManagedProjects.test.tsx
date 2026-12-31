@@ -114,7 +114,7 @@ describe('managed Project lifecycle', () => {
     fireEvent.change(selector, { target: { value: 'a' } });
     if (operation === 'edit') {
       fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
-      fireEvent.change(screen.getByDisplayValue('A'), { target: { value: 'Draft' } });
+      fireEvent.change(within(screen.getByRole('button', { name: 'Save changes' }).closest('form')!).getByRole('textbox', { name: 'Name' }), { target: { value: 'Draft' } });
       fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     } else {
       fireEvent.click(screen.getByRole('button', { name: 'Archive Project' }));
