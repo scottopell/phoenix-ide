@@ -125,6 +125,7 @@ pub struct ManagedFileEffectAdmission<'a> {
     pub turn_id: TurnAuthorityId,
     pub authority: &'a LocalAttemptAuthority,
     pub tool_use_id: &'a str,
+    pub checkout_ordinal: i64,
     pub checkout_path: &'a str,
     pub checkout_identity: &'a str,
     pub leaf_name: &'a str,
@@ -2275,7 +2276,8 @@ impl WorkflowRepository {
              JOIN private_project_followup_turns private ON private.turn_id = dt.turn_id
              JOIN product_creation_jobs j ON j.request_id = ?2 AND j.published_conversation_id = dt.conversation_id AND j.status = 'published'
              JOIN managed_project_members member ON member.request_id = j.request_id
-             JOIN product_creation_project_root_starts root ON root.request_id = j.request_id AND root.ordinal = 1
+             JOIN product_creation_project_root_starts root ON root.request_id = j.request_id AND root.ordinal = ?18
+             JOIN product_creation_project_roots captured ON captured.request_id = root.request_id AND captured.ordinal = root.ordinal AND captured.kind = 'git_checkout'
              JOIN product_creation_resource_reservations reservation ON reservation.id = root.reservation_id AND reservation.request_id = j.request_id AND reservation.status = 'present'
              JOIN product_creation_project_physical_evidence physical ON physical.reservation_id = reservation.id
              JOIN workflow_receipts receipt ON receipt.workflow_id = dt.workflow_id AND receipt.effect_id = ?8
@@ -2302,6 +2304,7 @@ impl WorkflowRepository {
         .bind(to_i64(DIRECT_TURN_MATERIALIZED_TRANSITION_ID, "transition_id")?)
         .bind(input.content_sha256)
         .bind(to_i64(input.content_length, "content_length")?)
+        .bind(input.checkout_ordinal)
         .execute(&self.pool).await?;
         Ok(result.rows_affected() == 1)
     }
@@ -2322,7 +2325,8 @@ impl WorkflowRepository {
              JOIN private_project_followup_turns private ON private.turn_id = dt.turn_id
              JOIN product_creation_jobs j ON j.request_id = ?2 AND j.published_conversation_id = dt.conversation_id AND j.status = 'published'
              JOIN managed_project_members member ON member.request_id = j.request_id
-             JOIN product_creation_project_root_starts root ON root.request_id = j.request_id AND root.ordinal = 1
+             JOIN product_creation_project_root_starts root ON root.request_id = j.request_id AND root.ordinal = ?22
+             JOIN product_creation_project_roots captured ON captured.request_id = root.request_id AND captured.ordinal = root.ordinal AND captured.kind = 'git_checkout'
              JOIN product_creation_resource_reservations reservation ON reservation.id = root.reservation_id AND reservation.request_id = j.request_id AND reservation.status = 'present'
              JOIN product_creation_project_physical_evidence physical ON physical.reservation_id = reservation.id
              JOIN workflow_receipts receipt ON receipt.workflow_id = dt.workflow_id AND receipt.effect_id = ?8
@@ -2352,6 +2356,7 @@ impl WorkflowRepository {
         .bind(to_i64(effect.content_length, "content_length")?)
         .bind(input.custody_workspace).bind(input.custody_workspace_identity).bind(input.expected_sha256)
         .bind(to_i64(input.expected_length, "expected_length")?)
+        .bind(effect.checkout_ordinal)
         .execute(&self.pool).await?;
         Ok(result.rows_affected() == 1)
     }

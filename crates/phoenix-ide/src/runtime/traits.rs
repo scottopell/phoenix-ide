@@ -3982,11 +3982,83 @@ impl PrivateProjectToolExecutor {
 }
 
 #[cfg(unix)]
+fn resolve_managed_checkout<'a>(
+    roots: &'a [phoenix_db::ManagedProjectRoot],
+    name: &str,
+) -> Result<&'a phoenix_db::ManagedProjectRoot, String> {
+    let mut matching = roots.iter().filter(|root| {
+        let source = match root {
+            phoenix_db::ManagedProjectRoot::Checkout { source, .. }
+            | phoenix_db::ManagedProjectRoot::Shared { source, .. } => source,
+        };
+        source.file_name().and_then(std::ffi::OsStr::to_str) == Some(name)
+    });
+    let root = matching.next().ok_or("unknown checkout name")?;
+    if matching.next().is_some() {
+        return Err("ambiguous checkout name".into());
+    }
+    if !matches!(root, phoenix_db::ManagedProjectRoot::Checkout { .. }) {
+        return Err("shared folder is not a managed checkout".into());
+    }
+    Ok(root)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn managed_checkout_selection_rejects_shared_and_colliding_basenames() {
+    use phoenix_db::ManagedProjectRoot;
+    let checkout = |ordinal, source: &str| ManagedProjectRoot::Checkout {
+        ordinal,
+        source: source.into(),
+        identity: phoenix_db::project_root_observation::CheckoutIdentity {
+            checkout: "checkout".into(),
+            git_dir: "git".into(),
+            common_dir: "common".into(),
+        },
+    };
+    let shared = |source: &str| ManagedProjectRoot::Shared {
+        ordinal: 2,
+        source: source.into(),
+        identity: "shared".into(),
+    };
+    let roots = [
+        checkout(0, "/sources/first"),
+        checkout(1, "/sources/second"),
+        shared("/sources/shared"),
+    ];
+    assert_eq!(
+        resolve_managed_checkout(&roots, "first").unwrap().ordinal(),
+        0
+    );
+    assert_eq!(
+        resolve_managed_checkout(&roots, "second")
+            .unwrap()
+            .ordinal(),
+        1
+    );
+    assert!(resolve_managed_checkout(&roots, "").is_err());
+    assert!(resolve_managed_checkout(&roots, "unknown").is_err());
+    assert!(resolve_managed_checkout(&roots, "shared").is_err());
+    let roots = [
+        checkout(0, "/a/same"),
+        checkout(1, "/b/same"),
+        shared("/sources/shared"),
+    ];
+    assert!(resolve_managed_checkout(&roots, "same").is_err());
+    let roots = [
+        checkout(0, "/a/same"),
+        checkout(1, "/sources/second"),
+        shared("/b/same"),
+    ];
+    assert!(resolve_managed_checkout(&roots, "same").is_err());
+}
+
+#[cfg(unix)]
 fn managed_definitions() -> Vec<phoenix_llm::ToolDefinition> {
     [
-        ("managed_read", "Read a UTF-8 root-level file from managed checkout two.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false})),
-        ("managed_create", "Create a new UTF-8 root-level file in managed checkout two; existing paths are never overwritten.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"content":{"type":"string"}},"required":["name","content"],"additionalProperties":false})),
-        ("managed_edit", "Edit an existing UTF-8 root-level file in checkout two using its exact previously read content; displaced content is retained privately. The replacement is owner-only (original owner permission bits retained; e.g. 0644 becomes 0600 and 0755 becomes 0700); unsupported ownership, permissions or extended metadata are refused; Darwin OS-managed provenance is allowed, not copied.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"expected":{"type":"string"},"content":{"type":"string"}},"required":["name","expected","content"],"additionalProperties":false})),
+        ("managed_read", "Read a UTF-8 root-level file from the explicitly selected managed checkout.", serde_json::json!({"type":"object","properties":{"checkout":{"type":"string"},"name":{"type":"string"}},"required":["checkout","name"],"additionalProperties":false})),
+        ("managed_create", "Create a new UTF-8 root-level file in the explicitly selected managed checkout; existing paths are never overwritten.", serde_json::json!({"type":"object","properties":{"checkout":{"type":"string"},"name":{"type":"string"},"content":{"type":"string"}},"required":["checkout","name","content"],"additionalProperties":false})),
+        ("managed_edit", "Edit an existing UTF-8 root-level file in the explicitly selected managed checkout using its exact previously read content; displaced content is retained privately. The replacement is owner-only (original owner permission bits retained; e.g. 0644 becomes 0600 and 0755 becomes 0700); unsupported ownership, permissions or extended metadata are refused; Darwin OS-managed provenance is allowed, not copied.", serde_json::json!({"type":"object","properties":{"checkout":{"type":"string"},"name":{"type":"string"},"expected":{"type":"string"},"content":{"type":"string"}},"required":["checkout","name","expected","content"],"additionalProperties":false})),
         ("managed_recovery", "List retained or uncertain managed edits, including server-side identity verification guidance. Pass the last sequence to continue.", serde_json::json!({"type":"object","properties":{"after":{"type":"integer","minimum":0}},"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| phoenix_llm::ToolDefinition { name: name.into(), description: description.into(), input_schema, defer_loading: false }).collect()
 }
@@ -3995,6 +4067,7 @@ fn managed_definitions() -> Vec<phoenix_llm::ToolDefinition> {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManagedReadInput {
+    checkout: String,
     name: String,
 }
 
@@ -4002,6 +4075,7 @@ struct ManagedReadInput {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManagedCreateInput {
+    checkout: String,
     name: String,
     content: String,
 }
@@ -4010,6 +4084,7 @@ struct ManagedCreateInput {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManagedEditInput {
+    checkout: String,
     name: String,
     expected: String,
     content: String,
@@ -4346,7 +4421,7 @@ impl PrivateProjectToolExecutor {
                 let args: ManagedRecoveryInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
                 let after = args.after.unwrap_or(0);
                 if after < 0 { return Err("recovery cursor must be nonnegative".into()); }
-                let rows: Vec<(i64, String, String, String, String, String)> = sqlx::query_as("SELECT rowid, effect_token, custody_workspace, custody_workspace_identity, leaf_name, outcome FROM managed_direct_turn_edits WHERE request_id=?1 AND conversation_id=?2 AND rowid>?3 AND outcome != 'refused' ORDER BY rowid LIMIT 100")
+                let rows: Vec<(i64, String, String, String, String, String, String, String)> = sqlx::query_as("SELECT rowid, effect_token, custody_workspace, custody_workspace_identity, leaf_name, outcome, checkout_path, checkout_identity FROM managed_direct_turn_edits WHERE request_id=?1 AND conversation_id=?2 AND rowid>?3 AND outcome != 'refused' ORDER BY rowid LIMIT 100")
                     .bind(&request).bind(&self.conversation_id).bind(after)
                     .fetch_all(manager.db().pool()).await.map_err(|error| error.to_string())?;
                 let dispatch = manager.private_followup_dispatch.lock().await;
@@ -4356,25 +4431,28 @@ impl PrivateProjectToolExecutor {
                     return Err("private Project attempt was stopped or reclaimed; recovery result discarded".into());
                 }
                 let mut result = String::from("Recovery candidates are server-side, not verified paths. Verify each workspace device:inode without following links before inspecting. If moved or mismatched, preserve both objects and locate the recorded identity; do not replay or roll back. Also inspect possible .phoenix-observe-<token>-target and .phoenix-observe-<token>-displaced entries in that workspace; never unlink blindly. Admitted or uncertain effects fence the checkout.\n");
-                for (sequence, token, workspace, identity, leaf, outcome) in &rows {
+                for (sequence, token, workspace, identity, leaf, outcome, checkout_path, checkout_identity) in &rows {
                     use std::fmt::Write as _;
-                    writeln!(result, "sequence {sequence}: {outcome}, checkout leaf {leaf:?}, workspace identity {identity}, candidate {workspace}/.phoenix-edit-{token}").map_err(|error| error.to_string())?;
+                    writeln!(result, "sequence {sequence}: {outcome}, checkout {checkout_path:?} identity {checkout_identity}, leaf {leaf:?}, workspace identity {identity}, candidate {workspace}/.phoenix-edit-{token}").map_err(|error| error.to_string())?;
                 }
                 if rows.len() == 100 { use std::fmt::Write as _; write!(result, "Continue with after={}", rows.last().unwrap().0).map_err(|error| error.to_string())?; }
                 return Ok(ToolOutput::success(result));
             }
             let workspace = manager.db().verify_published_managed_project_workspace(&request).await.map_err(|error| error.to_string())?;
             let plan = manager.db().managed_project_plan(&request).await.map_err(|error| error.to_string())?;
-            let root = plan.roots().iter().find(|root| matches!(root, phoenix_db::ManagedProjectRoot::Checkout { ordinal: 1, .. })).ok_or("checkout two is unavailable")?;
+            let checkout = input.get("checkout").and_then(serde_json::Value::as_str).ok_or("explicit checkout name required")?.to_owned();
+            let root = resolve_managed_checkout(plan.roots(), &checkout)?;
+            let ordinal = root.ordinal();
             let expected = std::path::Path::new(&workspace).join(root.exposure());
-            let (path, identity): (String, String) = sqlx::query_as("SELECT r.resource_identity, e.checkout_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE s.request_id=?1 AND s.ordinal=1")
-                .bind(&request).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
+            let (path, identity): (String, String) = sqlx::query_as("SELECT r.resource_identity, e.checkout_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE s.request_id=?1 AND s.ordinal=?2")
+                .bind(&request).bind(ordinal).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
             if std::path::Path::new(&path) != expected { return Err("managed checkout mapping changed".into()); }
             match name.as_str() {
                 "managed_create" => {
                     use sha2::{Digest, Sha256};
                     use std::fmt::Write as _;
                     let args: ManagedCreateInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
+                    debug_assert_eq!(args.checkout, checkout);
                     crate::tools::managed_project_files::validate_leaf(&args.name).map_err(|error| format!("creation refused: {error}"))?;
                     let owner = Arc::new(manager.acquire_local_authority_pass().map_err(|()| "creation refused: local authority is shutting down")?);
                     let tool_use_id = ctx.tool_use_id().ok_or("managed create requires a tool-use identity")?.to_owned();
@@ -4395,7 +4473,7 @@ impl PrivateProjectToolExecutor {
                         let admitted = custody.established(repository.admit_managed_file_effect_authoritative(&phoenix_db::workflow::ManagedFileEffectAdmission {
                             token: &token, request_id: &request, conversation_id: &conversation_id,
                             turn_id: phoenix_workflow::TurnAuthorityId(turn.0), authority: &authority,
-                            tool_use_id: &tool_use_id, checkout_path: &path, checkout_identity: &identity,
+                            tool_use_id: &tool_use_id, checkout_ordinal: ordinal, checkout_path: &path, checkout_identity: &identity,
                             leaf_name: &args.name, content_sha256: &content_sha256,
                             content_length: args.content.len() as u64,
                         }).await)?;
@@ -4436,7 +4514,7 @@ impl PrivateProjectToolExecutor {
                         };
                         custody.established(repository.settle_managed_file_effect_authoritative(&token, outcome).await)?;
                         if let Some(message) = message { return Err(message.into()); }
-                        Ok(ToolOutput::success("Created the new file in checkout two."))
+                        Ok(ToolOutput::success("Created the new file in the selected checkout."))
                       }.await;
                       custody.finish(result)
                     });
@@ -4456,6 +4534,7 @@ impl PrivateProjectToolExecutor {
                     use std::fmt::Write as _;
                     use crate::tools::managed_project_files::edit::EditOutcome;
                     let args: ManagedEditInput = serde_json::from_value(input).map_err(|error| format!("invalid managed edit arguments: {error}"))?;
+                    debug_assert_eq!(args.checkout, checkout);
                     crate::tools::managed_project_files::validate_leaf(&args.name).map_err(|error| format!("edit refused: {error}"))?;
                     if args.expected.len() > crate::tools::managed_project_files::MAX_FILE_BYTES || args.content.len() > crate::tools::managed_project_files::MAX_FILE_BYTES {
                         return Err("edit refused: content exceeds managed file size limit".to_owned());
@@ -4485,7 +4564,7 @@ impl PrivateProjectToolExecutor {
                         let effect = phoenix_db::workflow::ManagedFileEffectAdmission {
                             token: &token, request_id: &request_id, conversation_id: &conversation_id,
                             turn_id: phoenix_workflow::TurnAuthorityId(turn.0), authority: &authority, tool_use_id: &tool_use_id,
-                            checkout_path: &path, checkout_identity: &identity, leaf_name: &args.name,
+                            checkout_ordinal: ordinal, checkout_path: &path, checkout_identity: &identity, leaf_name: &args.name,
                             content_sha256: &content_digest, content_length: args.content.len() as u64,
                         };
                         let admitted = custody.established(repository.admit_managed_edit_authoritative(&phoenix_db::workflow::ManagedEditAdmission {
@@ -4526,7 +4605,7 @@ impl PrivateProjectToolExecutor {
                         };
                         custody.established(repository.settle_managed_edit_authoritative(&token, outcome).await)?;
                         if let Some(message) = message { return Err(message.into()); }
-                        Ok(ToolOutput::success(format!("Edited checkout two. Replacement permissions are owner-only (original owner permission bits retained; e.g. 0644 becomes 0600 and 0755 becomes 0700). Prior object retained on the server at {recovery}; success describes the commit observation, not later editor saves.")))
+                        Ok(ToolOutput::success(format!("Edited the selected checkout. Replacement permissions are owner-only (original owner permission bits retained; e.g. 0644 becomes 0600 and 0755 becomes 0700). Prior object retained on the server at {recovery}; success describes the commit observation, not later editor saves.")))
                       }.await;
                       custody.finish(result)
                     });
@@ -4543,6 +4622,7 @@ impl PrivateProjectToolExecutor {
                 }
                 "managed_read" => {
                     let args: ManagedReadInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
+                    debug_assert_eq!(args.checkout, checkout);
                     let bytes = crate::tools::managed_project_files::read(&expected, &identity, &args.name).map_err(|error| format!("read refused: {error}"))?;
                     let content = String::from_utf8(bytes).map_err(|_| "file is not UTF-8")?;
                     let dispatch = manager.private_followup_dispatch.lock().await;
@@ -5001,8 +5081,38 @@ impl ToolExecutor for ToolRegistryExecutor {
             }
             #[cfg(unix)]
             ToolExecutionPolicy::ManagedProject(executor) => {
-                if executor.current(None, None).await.is_ok() {
-                    managed_definitions()
+                if let (Ok(request), Some(manager)) = (
+                    executor.current(None, None).await,
+                    executor.manager.upgrade(),
+                ) {
+                    if let Ok(plan) = manager.db().managed_project_plan(&request).await {
+                        let names: Vec<String> = plan
+                            .roots()
+                            .iter()
+                            .filter_map(|root| {
+                                let phoenix_db::ManagedProjectRoot::Checkout { source, .. } = root
+                                else {
+                                    return None;
+                                };
+                                let name = source.file_name()?.to_str()?;
+                                resolve_managed_checkout(plan.roots(), name)
+                                    .ok()
+                                    .map(|_| name.to_owned())
+                            })
+                            .collect();
+                        let mut definitions = managed_definitions();
+                        for definition in &mut definitions {
+                            if definition.name != "managed_recovery" {
+                                definition.description.push_str(&format!(
+                                    " Available checkout names: {}.",
+                                    serde_json::to_string(&names).unwrap_or_default()
+                                ));
+                            }
+                        }
+                        definitions
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
                 }

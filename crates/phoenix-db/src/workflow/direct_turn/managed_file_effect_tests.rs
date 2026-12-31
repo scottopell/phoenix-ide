@@ -18,6 +18,7 @@ async fn fixture_with_pool(
         CREATE TABLE managed_project_members (request_id TEXT);
         CREATE TABLE project_parent_first_preparations (request_id TEXT, destination TEXT, directory_identity TEXT);
         CREATE TABLE product_creation_project_root_starts (request_id TEXT, ordinal INTEGER, reservation_id TEXT);
+        CREATE TABLE product_creation_project_roots (request_id TEXT, ordinal INTEGER, kind TEXT);
         CREATE TABLE product_creation_resource_reservations (id TEXT, request_id TEXT, status TEXT, resource_identity TEXT);
         CREATE TABLE product_creation_project_physical_evidence (reservation_id TEXT, checkout_identity TEXT);
         CREATE TABLE workflow_receipts (workflow_id INTEGER, effect_id INTEGER, attempt_id INTEGER, generation INTEGER, declared_workflow_version INTEGER, process_incarnation INTEGER);
@@ -33,6 +34,7 @@ async fn fixture_with_pool(
         INSERT INTO managed_project_members VALUES ('request');
         INSERT INTO project_parent_first_preparations VALUES ('request', '/workspace', 'workspace-identity');
         INSERT INTO product_creation_project_root_starts VALUES ('request', 1, 'root');
+        INSERT INTO product_creation_project_roots VALUES ('request', 1, 'git_checkout');
         INSERT INTO product_creation_resource_reservations VALUES ('root', 'request', 'present', '/checkout');
         INSERT INTO product_creation_project_physical_evidence VALUES ('root', 'identity');
         INSERT INTO workflow_receipts VALUES (2, 4, 5, 3, 6, 7);
@@ -71,12 +73,36 @@ fn admission(authority: &LocalAttemptAuthority) -> ManagedFileEffectAdmission<'_
         turn_id: TurnAuthorityId(1),
         authority,
         tool_use_id: "call",
+        checkout_ordinal: 1,
         checkout_path: "/checkout",
         checkout_identity: "identity",
         leaf_name: "new",
         content_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
         content_length: 0,
     }
+}
+
+#[tokio::test]
+async fn selected_checkout_admission_rejects_mismatches_and_cross_selector_replay() {
+    let (repo, pool, authority) = fixture().await;
+    sqlx::raw_sql("INSERT INTO product_creation_project_roots VALUES ('request', 0, 'git_checkout'), ('request', 2, 'directory'); INSERT INTO product_creation_project_root_starts VALUES ('request', 0, 'first'), ('request', 2, 'shared'); INSERT INTO product_creation_resource_reservations VALUES ('first', 'request', 'present', '/first'), ('shared', 'request', 'present', '/shared'); INSERT INTO product_creation_project_physical_evidence VALUES ('first', 'first-id'), ('shared', 'shared-id');").execute(&pool).await.unwrap();
+    let mut selected = admission(&authority);
+    selected.checkout_ordinal = 0;
+    assert!(!repo.admit_managed_file_effect(&selected).await.unwrap());
+    selected.checkout_path = "/first";
+    selected.checkout_identity = "first-id";
+    assert!(repo.admit_managed_file_effect(&selected).await.unwrap());
+    repo.settle_managed_file_effect("effect", ManagedFileEffectOutcome::Created)
+        .await
+        .unwrap();
+    let mut replay = admission(&authority);
+    replay.token = "other-effect";
+    assert!(!repo.admit_managed_file_effect(&replay).await.unwrap());
+    replay.checkout_ordinal = 2;
+    replay.checkout_path = "/shared";
+    replay.checkout_identity = "shared-id";
+    replay.tool_use_id = "another-call";
+    assert!(!repo.admit_managed_file_effect(&replay).await.unwrap());
 }
 
 #[tokio::test]
