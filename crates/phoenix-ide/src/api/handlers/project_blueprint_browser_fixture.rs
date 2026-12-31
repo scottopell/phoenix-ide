@@ -10122,7 +10122,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             })
             .expect("user turn");
         let turn = &request.messages[start..];
-        let followup = turn[0].content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Read and create in checkout two." || text == "Read and edit in the named first and second checkouts."));
+        let followup = turn[0].content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Read and create in checkout two." || text == "Read and create in the available checkout." || text == "Read and edit in the named first and second checkouts."));
         if !followup {
             assert!(request.tool_availability.declarations().is_empty());
             return phoenix_llm::LlmService::complete(
