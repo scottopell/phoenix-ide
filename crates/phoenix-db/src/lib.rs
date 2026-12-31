@@ -453,6 +453,8 @@ pub enum DbError {
     ConversationTitleInvalid,
     #[error("the current persisted Global Coordinator transcript is required")]
     CurrentCoordinatorRequired,
+    #[error("managed Project is missing, archived, or its recipe changed")]
+    ManagedProjectRecipeChanged,
     #[error("Invalid product creation intent: {0}")]
     ProductCreationIntentInvalid(String),
     #[error("Conversation already exists: {0}")]

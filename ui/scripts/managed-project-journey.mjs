@@ -16,6 +16,10 @@ try {
   const page = await context.newPage();
   const recentResponses = [];
   const recentPosts = [];
+  let memberPostCount = 0;
+  page.on('request', request => {
+    if (request.method() === 'POST' && /^\/api\/managed-projects\/[^/]+\/members$/.test(new URL(request.url()).pathname)) memberPostCount++;
+  });
   const chatErrors = [];
   const browserErrors = [];
   let latestSnapshot = null;
@@ -64,11 +68,40 @@ try {
   await page.waitForFunction(id => document.querySelector('section[aria-label="Managed Projects"] select')?.value === id, project.id);
   assert.equal(await panel.getByRole('combobox').inputValue(), project.id);
   await page.locator('textarea.new-conv-textarea:visible').fill('Analyze the managed Project journey.');
-  const acceptedPromise = page.waitForResponse(response => new URL(response.url()).pathname === `/api/managed-projects/${project.id}/members` && response.request().method() === 'POST');
-  await page.locator('button.new-conv-send:visible').click();
+  const memberResponse = () => page.waitForResponse(response => new URL(response.url()).pathname === `/api/managed-projects/${project.id}/members` && response.request().method() === 'POST');
+  let originalRequest;
+  for (const [index, root] of [first, second, shared].entries()) {
+    renameSync(root, `${root}.unavailable`);
+    try {
+      const responsePromise = memberResponse();
+      if (index === 0) await page.locator('button.new-conv-send:visible').click();
+      else await page.getByRole('button', { name: 'Retry original request' }).click();
+      const response = await responsePromise;
+      assert.equal(response.status(), 400, await response.text());
+      const payload = response.request().postDataJSON();
+      if (!originalRequest) originalRequest = payload;
+      assert.deepEqual(payload, originalRequest);
+      assert.equal((await response.json()).error_type, 'managed_root_unavailable');
+      await page.getByRole('status', { name: 'Project restoration recovery' }).getByText(['Git checkout 1', 'Git checkout 2', 'shared folder'][index], { exact: false }).first().waitFor();
+      assert.equal((await context.request.get(`/api/product-conversations/creation/${payload.creation.request_id}`)).status(), 404);
+      if (index === 0) {
+        const countBeforeReload = memberPostCount;
+        const observation = page.waitForResponse(response => new URL(response.url()).pathname === `/api/product-conversations/creation/${payload.creation.request_id}` && response.request().method() === 'GET');
+        await page.reload();
+        assert.equal((await observation).status(), 404);
+        await page.getByRole('button', { name: 'Retry original request' }).waitFor();
+        assert.equal(memberPostCount, countBeforeReload);
+        assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), 'Analyze the managed Project journey.');
+      }
+    } finally { renameSync(`${root}.unavailable`, root); }
+  }
+  const acceptedPromise = memberResponse();
+  await page.getByRole('button', { name: 'Retry original request' }).click();
   const accepted = await acceptedPromise;
   assert.equal(accepted.status(), 202, await accepted.text());
+  assert.deepEqual(accepted.request().postDataJSON(), originalRequest);
   const body = await accepted.json();
+  assert.equal(body.request_id, originalRequest.creation.request_id);
   assert.ok(body.request_id && body.product_conversation_id);
   try {
     await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor({ timeout: 120000 });

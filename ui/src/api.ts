@@ -1873,6 +1873,7 @@ export const api = {
   async createProductConversation(
     request: CreateProductConversationRequest,
     managedProjectId?: string,
+    expectedRoots?: [string, string][],
   ): Promise<CreateProductConversationResponse> {
     const endpoint = managedProjectId
       ? `/api/managed-projects/${encodeURIComponent(managedProjectId)}/members`
@@ -1880,7 +1881,7 @@ export const api = {
     const resp = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
+      body: JSON.stringify(managedProjectId ? { creation: request, expected_roots: expectedRoots } : request),
     });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({})) as { error?: string; error_type?: string };

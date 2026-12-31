@@ -10510,6 +10510,19 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
         &state.runtime,
         &project,
         &input,
+        &roots
+            .iter()
+            .map(|root| {
+                (
+                    match root.kind {
+                        ProjectRootKind::GitCheckout => "git_checkout",
+                        ProjectRootKind::Directory => "directory",
+                    }
+                    .to_string(),
+                    root.location.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
         Some(&capture),
     )
     .await
@@ -11647,6 +11660,19 @@ async fn managed_opening_recovers_across_process_restart() {
                     &state.runtime,
                     &project,
                     &input,
+                    &roots
+                        .iter()
+                        .map(|root| {
+                            (
+                                match root.kind {
+                                    ProjectRootKind::GitCheckout => "git_checkout",
+                                    ProjectRootKind::Directory => "directory",
+                                }
+                                .to_string(),
+                                root.location.clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
                     Some(&capture),
                 )
                 .await
@@ -11775,6 +11801,19 @@ async fn managed_opening_recovers_across_process_restart() {
             &state.runtime,
             &project,
             &input,
+            &roots
+                .iter()
+                .map(|root| {
+                    (
+                        match root.kind {
+                            ProjectRootKind::GitCheckout => "git_checkout",
+                            ProjectRootKind::Directory => "directory",
+                        }
+                        .to_string(),
+                        root.location.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
             Some(&capture),
         )
         .await

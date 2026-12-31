@@ -6,11 +6,12 @@ const REQUEST_STORE = 'requests';
 const ACTIVE_REQUEST_KEY = 'phoenix-active-product-create-request';
 
 export type PendingCreationRequest =
-  | { readonly version: 3; readonly kind: 'uncertain'; readonly request: CreateProductConversationRequest; readonly managedProjectId?: string }
+  | { readonly version: 3; readonly kind: 'uncertain'; readonly request: CreateProductConversationRequest; readonly managedProjectId?: string; readonly expectedRoots?: [string, string][] }
+  | { readonly version: 3; readonly kind: 'paused'; readonly request: CreateProductConversationRequest; readonly managedProjectId: string; readonly expectedRoots: [string, string][]; readonly guidance: string }
   | { readonly version: 3; readonly kind: 'accepted'; readonly requestId: string; readonly productConversationId: string };
 
 export function creationRequestId(pending: PendingCreationRequest): string {
-  return pending.kind === 'uncertain' ? pending.request.request_id : pending.requestId;
+  return pending.kind !== 'accepted' ? pending.request.request_id : pending.requestId;
 }
 
 function isCreateRequest(value: unknown): value is CreateProductConversationRequest {
@@ -33,10 +34,16 @@ function isCreateRequest(value: unknown): value is CreateProductConversationRequ
 export function parsePendingCreationRequest(value: unknown): PendingCreationRequest | null {
   if (!value || typeof value !== 'object') return null;
   const stored = value as Record<string, unknown>;
-  if (stored['version'] !== 3 || (stored['kind'] !== 'uncertain' && stored['kind'] !== 'accepted')) return null;
-  if (stored['kind'] === 'uncertain' && isCreateRequest(stored['request'])
+  if (stored['version'] !== 3 || (stored['kind'] !== 'uncertain' && stored['kind'] !== 'accepted' && stored['kind'] !== 'paused')) return null;
+  if ((stored['kind'] === 'uncertain' || stored['kind'] === 'paused') && isCreateRequest(stored['request'])
     && (stored['managedProjectId'] === undefined || (typeof stored['managedProjectId'] === 'string' && stored['managedProjectId'].length > 0))) {
-    return { version: 3, kind: 'uncertain', request: stored['request'], ...(stored['managedProjectId'] ? { managedProjectId: stored['managedProjectId'] as string } : {}) };
+    const roots = stored['expectedRoots'];
+    if (roots !== undefined && (!Array.isArray(roots) || roots.length !== 3 || !roots.every((r: unknown) => Array.isArray(r) && r.length === 2 && r.every((v: unknown) => typeof v === 'string')))) return null;
+    if (roots !== undefined && !stored['managedProjectId']) return null;
+    if (stored['kind'] === 'paused' && (typeof stored['guidance'] !== 'string' || !stored['managedProjectId'] || !roots)) return null;
+    if (stored['kind'] === 'paused') return { version: 3, kind: 'paused', request: stored['request'], managedProjectId: stored['managedProjectId'] as string, expectedRoots: roots as [string, string][], guidance: stored['guidance'] as string };
+    return { version: 3, kind: 'uncertain', request: stored['request'], ...(stored['managedProjectId'] ? { managedProjectId: stored['managedProjectId'] as string, ...(roots ? { expectedRoots: roots as [string, string][] } : {}) } : {}) };
+
   }
   if (stored['kind'] === 'accepted'
     && typeof stored['requestId'] === 'string' && stored['requestId']
@@ -132,8 +139,12 @@ export async function readProductCreationRequest(requestId: string): Promise<Pen
     request.onerror = () => reject(request.error ?? new Error('Unable to read creation recovery state.'));
   });
   await transactionComplete(transaction);
+  if (stored === undefined) return null;
   const pending = parsePendingCreationRequest(stored);
-  return pending && creationRequestId(pending) === requestId ? pending : null;
+  if (!pending || creationRequestId(pending) !== requestId) {
+    throw new Error('Saved creation recovery state is invalid; the original request must remain active.');
+  }
+  return pending;
 }
 
 export async function storeProductCreationRequest(pending: PendingCreationRequest): Promise<void> {

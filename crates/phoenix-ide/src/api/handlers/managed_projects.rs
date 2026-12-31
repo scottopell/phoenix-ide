@@ -205,12 +205,19 @@ async fn save(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedMemberRequest {
+    creation: crate::api::types::CreateProductConversationRequest,
+    expected_roots: Vec<(String, String)>,
+}
+
 #[cfg(unix)]
 async fn create_member(
     _owner: OwnerAuthenticated,
     State(state): State<AppState>,
     axum::extract::Path(project_id): axum::extract::Path<String>,
-    Json(request): Json<crate::api::types::CreateProductConversationRequest>,
+    Json(input): Json<ManagedMemberRequest>,
 ) -> Result<
     (
         StatusCode,
@@ -219,6 +226,18 @@ async fn create_member(
     super::AppError,
 > {
     use super::AppError;
+    let request = input.creation;
+    let expected_roots = input.expected_roots;
+    if expected_roots.len() != 3
+        || expected_roots[0].0 != "git_checkout"
+        || expected_roots[1].0 != "git_checkout"
+        || expected_roots[2].0 != "directory"
+        || expected_roots[0].1 != request.cwd
+    {
+        return Err(AppError::BadRequest(
+            "Invalid expected Project recipe".into(),
+        ));
+    }
     if enabled().is_err() {
         return Err(AppError::NotFound("managed Projects are disabled".into()));
     }
@@ -242,19 +261,43 @@ async fn create_member(
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?
     };
+    if !existing && project.is_none() {
+        return Err(AppError::TypedBadRequest { message: "Project is unavailable or archived. Review the original Project; this request may already have been accepted.".into(), error_type: "managed_recipe_changed".into() });
+    }
     let capture = if let Some(project) = project {
-        if supported(project.clone()).is_none() || project.roots[0].location != request.cwd {
-            return Err(AppError::BadRequest(
-                "Project root does not match the creation request".into(),
-            ));
+        let actual: Vec<(String, String)> = project
+            .roots
+            .iter()
+            .map(|root| {
+                (
+                    match root.kind {
+                        ProjectRootKind::GitCheckout => "git_checkout",
+                        ProjectRootKind::Directory => "directory",
+                    }
+                    .into(),
+                    root.location.clone(),
+                )
+            })
+            .collect();
+        if supported(project.clone()).is_none() || actual != expected_roots {
+            return Err(AppError::TypedBadRequest {
+                message: "Project recipe changed. Review the saved Project; this request remains bound to the original recipe and may already have been accepted.".into(),
+                error_type: "managed_recipe_changed".into(),
+            });
         }
         Some(
             tokio::task::spawn_blocking(move || {
+                let unavailable = || project.roots.iter().enumerate().find_map(|(index, root)| {
+                    if std::fs::metadata(&root.location).is_ok_and(|metadata| metadata.is_dir()) { return None; }
+                    let role = ["Git checkout 1", "Git checkout 2", "shared folder"][index];
+                    Some(AppError::TypedBadRequest { message: format!("{role} is unavailable on the server. Restore {} and retry this same request.", root.location), error_type: "managed_root_unavailable".into() })
+                });
+                if let Some(error) = unavailable() { return Err(error); }
                 crate::project_root_observation::validate_project_capture(&project)
+                    .map_err(|error| unavailable().unwrap_or_else(|| AppError::BadRequest(error)))
             })
             .await
-            .map_err(|error| AppError::Internal(error.to_string()))?
-            .map_err(|error| AppError::BadRequest(error.clone()))?,
+            .map_err(|error| AppError::Internal(error.to_string()))??,
         )
     } else {
         None
@@ -263,6 +306,7 @@ async fn create_member(
         state.runtime.as_ref(),
         &project_id,
         &request,
+        &expected_roots,
         capture.as_ref(),
     )
     .await?;

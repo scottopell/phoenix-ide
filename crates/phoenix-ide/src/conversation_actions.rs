@@ -146,13 +146,16 @@ pub(crate) async fn read_create_status_from_federation(
 }
 
 fn product_creation_db_to_app(error: DbError) -> AppError {
-    if let DbError::ProductCreationRequestConflict = error {
-        AppError::Conflict(Box::new(ConflictErrorResponse::new(
+    match error {
+        DbError::ProductCreationRequestConflict => AppError::Conflict(Box::new(ConflictErrorResponse::new(
             "request_id conflicts with immutable creation intent",
             "product_creation_request_conflict",
-        )))
-    } else {
-        db_to_app(error)
+        ))),
+        DbError::ManagedProjectRecipeChanged => AppError::TypedBadRequest {
+            message: "The saved Project is missing, archived, or changed. Review the original request before retrying.".into(),
+            error_type: "managed_recipe_changed".into(),
+        },
+        error => db_to_app(error),
     }
 }
 
@@ -523,6 +526,7 @@ pub(crate) async fn accept_managed_project_member(
     runtime: &RuntimeManager,
     project_id: &str,
     req: &CreateProductConversationRequest,
+    expected_roots: &[(String, String)],
     capture: Option<&phoenix_db::project_root_observation::ValidatedProjectCapture>,
 ) -> Result<CreateAccepted, AppError> {
     uuid::Uuid::parse_str(&req.request_id)
@@ -547,6 +551,7 @@ pub(crate) async fn accept_managed_project_member(
         .accept_managed_project_member_classified(
             &req.request_id,
             project_id,
+            expected_roots,
             capture,
             |resolution| {
                 resolve_intent(

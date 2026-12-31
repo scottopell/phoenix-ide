@@ -1940,6 +1940,7 @@ impl Database {
         &self,
         request_id: &str,
         project_id: &str,
+        expected_roots: &[(String, String)],
         capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
         resolve: F,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
@@ -1963,8 +1964,9 @@ impl Database {
                 let owner: Option<(String, String)> = sqlx::query_as(
                     "SELECT p.project_id, p.git_policy FROM product_creation_projects p JOIN managed_project_members m ON m.request_id = p.request_id WHERE p.request_id = ?1",
                 ).bind(request_id).fetch_optional(&mut *tx).await?;
+                let captured: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal").bind(request_id).fetch_all(&mut *tx).await?;
                 let intent = resolve(ProductCreationResolution::Existing(&job))?;
-                return Ok(Some(if owner.as_ref().is_some_and(|(owner, policy)| owner == project_id && policy == "managed")
+                return Ok(Some(if captured == expected_roots && owner.as_ref().is_some_and(|(owner, policy)| owner == project_id && policy == "managed")
                     && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
                     && job.intent.matches_retry(&intent)
                 { ProductCreationAcceptOutcome::Replayed(job) } else { ProductCreationAcceptOutcome::Conflict }));
@@ -1989,8 +1991,8 @@ impl Database {
             if roots.len() != 3 || roots[0].0 != "git_checkout" || roots[1].0 != "git_checkout" || roots[2].0 != "directory" {
                 return Err(DbError::ProductCreationIntentInvalid("managed roots must be two checkouts then a directory".into()));
             }
-            if !active || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
-                return Err(DbError::Serialization("Project missing, archived, or changed during validation".into()));
+            if !active || saved != expected_roots || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
+                return Err(DbError::ManagedProjectRecipeChanged);
             }
             #[cfg(target_os = "macos")]
             self.prepare_mac_managed_project_parent(capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?)?;
@@ -10444,12 +10446,26 @@ mod product_creation_tests {
         }
         let project = db.get_project_blueprint("p").await.unwrap().unwrap();
         let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
+        let expected: Vec<(String, String)> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                (
+                    if i < 2 { "git_checkout" } else { "directory" }.into(),
+                    path.to_str().unwrap().into(),
+                )
+            })
+            .collect();
         let intent = intent("p", "inspect");
         sqlx::query("CREATE TRIGGER reject_managed_marker BEFORE INSERT ON managed_project_members BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(db.pool()).await.unwrap();
         assert!(db
-            .accept_managed_project_member_classified("failed", "p", Some(&capture), |_| Ok(
-                intent.clone()
-            ))
+            .accept_managed_project_member_classified(
+                "failed",
+                "p",
+                &expected,
+                Some(&capture),
+                |_| Ok(intent.clone())
+            )
             .await
             .established()
             .unwrap()
@@ -10463,18 +10479,52 @@ mod product_creation_tests {
             .execute(db.pool())
             .await
             .unwrap();
+        let mut changed = expected.clone();
+        changed[1].1.push_str("-different");
+        assert!(db
+            .accept_managed_project_member_classified(
+                "wrong-recipe",
+                "p",
+                &changed,
+                Some(&capture),
+                |_| Ok(intent.clone())
+            )
+            .await
+            .established()
+            .unwrap()
+            .is_err());
+        assert!(db
+            .load_product_creation_job("wrong-recipe")
+            .await
+            .unwrap()
+            .is_none());
         assert!(matches!(
-            db.accept_managed_project_member_classified("managed", "p", Some(&capture), |_| Ok(
-                intent.clone()
-            ))
+            db.accept_managed_project_member_classified(
+                "managed",
+                "p",
+                &expected,
+                Some(&capture),
+                |_| Ok(intent.clone())
+            )
             .await
             .established()
             .unwrap()
             .unwrap(),
             ProductCreationAcceptOutcome::Accepted(_)
         ));
+        sqlx::query("UPDATE named_project_roots SET location = location || '-changed' WHERE project_id = 'p' AND ordinal = 1").execute(db.pool()).await.unwrap();
         assert!(matches!(
-            db.accept_managed_project_member_classified("managed", "p", None, |_| Ok(
+            db.accept_managed_project_member_classified("managed", "p", &changed, None, |_| Ok(
+                intent.clone()
+            ))
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
+        assert!(matches!(
+            db.accept_managed_project_member_classified("managed", "p", &expected, None, |_| Ok(
                 intent.clone()
             ))
             .await
@@ -10483,6 +10533,13 @@ mod product_creation_tests {
             .unwrap(),
             ProductCreationAcceptOutcome::Replayed(_)
         ));
+        sqlx::query(
+            "UPDATE named_project_roots SET location = ?1 WHERE project_id = 'p' AND ordinal = 1",
+        )
+        .bind(&expected[1].1)
+        .execute(db.pool())
+        .await
+        .unwrap();
         assert!(matches!(
             db.accept_project_member("unbound", "p", &intent, Some(&capture))
                 .await
@@ -10490,7 +10547,7 @@ mod product_creation_tests {
             ProductCreationAcceptOutcome::Accepted(_)
         ));
         assert!(matches!(
-            db.accept_managed_project_member_classified("unbound", "p", None, |_| Ok(
+            db.accept_managed_project_member_classified("unbound", "p", &expected, None, |_| Ok(
                 intent.clone()
             ))
             .await

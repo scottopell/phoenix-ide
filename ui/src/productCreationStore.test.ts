@@ -150,6 +150,20 @@ describe('product creation recovery records', () => {
     expect(parsePendingCreationRequest({ ...stored, managedProjectId: '' })).toBeNull();
   });
 
+  it('rejects a saved recipe without its managed Project identity', () => {
+    const request = { request_id: 'request-1', cwd: '/repo', objective: 'x', model: 'm' };
+    const expectedRoots = [['git_checkout', '/repo'], ['git_checkout', '/other'], ['directory', '/shared']];
+    expect(parsePendingCreationRequest({ version: 3, kind: 'uncertain', request, expectedRoots })).toBeNull();
+  });
+
+  it('does not discard malformed persisted recovery state', async () => {
+    records.set('request-1', { version: 3, kind: 'uncertain', request: { request_id: 'request-1' } });
+    activateProductCreationRequest('request-1');
+    await expect(readProductCreationRequest('request-1')).rejects.toThrow('Saved creation recovery state is invalid');
+    expect(activeProductCreationRequestId()).toBe('request-1');
+    expect(records.has('request-1')).toBe(true);
+  });
+
   it('does not clear a newer request pointer when an older request completes', () => {
     sessionStorage.setItem(activeRequestKey, 'request-2');
 

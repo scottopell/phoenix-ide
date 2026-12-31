@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import './ManagedProjects.css';
 
-type ManagedProject = {
+export type ManagedProject = {
   id: string;
   name: string;
   checkout_one: string;
@@ -10,7 +10,37 @@ type ManagedProject = {
   shared_folder: string;
 };
 
-export function ManagedProjects({ onSelect }: { onSelect: (project: { id: string; checkoutOne: string } | null) => void }) {
+export function ManagedProjectRecoveryReview({ projectId, expectedRoots }: { projectId: string; expectedRoots: [string, string][] }) {
+  const [result, setResult] = useState<ManagedProject | 'unavailable' | 'error' | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function review() {
+    setBusy(true);
+    try {
+      const response = await fetch('/api/managed-projects');
+      if (!response.ok) throw new Error('Project list unavailable');
+      const projects = await response.json() as ManagedProject[];
+      setResult(projects.find(project => project.id === projectId) ?? 'unavailable');
+    } catch {
+      setResult('error');
+    } finally {
+      setBusy(false);
+    }
+  }
+  const labels = ['Git checkout 1', 'Git checkout 2', 'Shared folder'];
+  const current = result && typeof result === 'object' ? [result.checkout_one, result.checkout_two, result.shared_folder] : null;
+  return <div>
+    <button type="button" disabled={busy} onClick={() => void review()}>Review saved and current Project</button>
+    {result && <div>
+      {result === 'error' && <p>Current Project could not be verified. Try review again; the original request remains under observation.</p>}
+      {result === 'unavailable' && <p>Current Project is archived, unavailable, or unsupported. The original request remains under observation.</p>}
+      {current && <p>Current Project: {typeof result === 'object' ? result.name : ''}</p>}
+      <ul>{expectedRoots.map((root, index) => <li key={index}>{labels[index]}: saved {root[1]}{current ? `; current ${current[index]}` : ''}</li>)}</ul>
+      <p>Restore the original saved recipe and roots before retrying the original request. A different Project cannot replace an unresolved request.</p>
+    </div>}
+  </div>;
+}
+
+export function ManagedProjects({ onSelect }: { onSelect: (project: ManagedProject | null) => void }) {
   const [projects, setProjects] = useState<ManagedProject[] | null>(null);
   const [selected, setSelected] = useState('');
   const [name, setName] = useState('');
@@ -47,7 +77,7 @@ export function ManagedProjects({ onSelect }: { onSelect: (project: { id: string
       const project = await response.json() as ManagedProject;
       setProjects((previous) => [...(previous ?? []), project]);
       setSelected(project.id);
-      onSelect({ id: project.id, checkoutOne: project.checkout_one });
+      onSelect(project);
       setName(''); setCheckoutOne(''); setCheckoutTwo(''); setSharedFolder('');
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Project could not be saved.');
@@ -66,7 +96,7 @@ export function ManagedProjects({ onSelect }: { onSelect: (project: { id: string
             const id = event.target.value;
             setSelected(id);
             const project = projects.find((entry) => entry.id === id);
-            onSelect(project ? { id: project.id, checkoutOne: project.checkout_one } : null);
+            onSelect(project ?? null);
           }}>
             <option value="">Select a Project</option>
             {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}

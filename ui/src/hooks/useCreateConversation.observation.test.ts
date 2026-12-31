@@ -12,7 +12,7 @@ const { apiMock, generateUUIDMock, creationStoreMock, creationStoreState } = vi.
     getEnv: vi.fn().mockResolvedValue({ home_dir: '/home/user' }),
     creationRecoveryDestination: vi.fn<() => Promise<'ordinary' | 'managed' | 'unsupported_project'>>(),
     listRecentManagementRootSuggestions: vi.fn().mockResolvedValue({ suggestions: [] }),
-    createProductConversation: vi.fn<(request: CreateProductConversationRequest) => Promise<CreateProductConversationResponse>>(),
+    createProductConversation: vi.fn<(request: CreateProductConversationRequest, projectId?: string, expectedRoots?: [string, string][]) => Promise<CreateProductConversationResponse>>(),
     getProductConversationCreation: vi.fn<(requestId: string, signal?: AbortSignal) => Promise<ProductConversationCreationObservation>>(),
   },
   generateUUIDMock: vi.fn(() => 'request-1'),
@@ -122,7 +122,7 @@ describe('exact-request creation observation', () => {
     creationStoreMock.readProductCreationRequest.mockReset().mockImplementation(async (requestId: string) =>
       creationStoreState.records.get(requestId) ?? null);
     creationStoreMock.storeProductCreationRequest.mockReset().mockImplementation(async (stored: { kind: string; request?: { request_id: string }; requestId?: string }) => {
-      const storedRequestId = stored.kind === 'uncertain' ? stored.request!.request_id : stored.requestId!;
+      const storedRequestId = stored.kind !== 'accepted' ? stored.request!.request_id : stored.requestId!;
       creationStoreState.records.set(storedRequestId, stored);
     });
     creationStoreMock.clearProductCreationRequest.mockReset().mockImplementation(async (requestId: string) => {
@@ -694,9 +694,58 @@ describe('exact-request creation observation', () => {
     // An unrelated tab's publication cannot clear the recovered draft association.
     clearNewConversationDraft();
     expect(readManagedRecoveryDraft()?.requestId).toBe('request-1');
-    act(() => reloaded.result.current.selectManagedProject({ id: 'selected-project', checkoutOne: '/selected-checkout' }));
+    act(() => reloaded.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: '/second', shared_folder: '/shared' }));
     await act(async () => { await reloaded.result.current.handleSend(); });
-    expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/selected-checkout' }), 'selected-project');
+    expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/selected-checkout' }), 'selected-project', [['git_checkout', '/selected-checkout'], ['git_checkout', '/second'], ['directory', '/shared']]);
+  });
+
+  it('pauses a missing-root request across reload and explicitly retries the same intent', async () => {
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Git checkout 1 is unavailable', 400, 'managed_root_unavailable'));
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    act(() => hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: '/second', shared_folder: '/shared' }));
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(storedCreation()).toMatchObject({ kind: 'paused', managedProjectId: 'selected-project', request: { request_id: 'request-1', objective: 'Create the original objective' } });
+    expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+    hook.unmount();
+    const reloaded = mountCreation();
+    await act(async () => { await apiMock.getEnv.mock.results.at(-1)?.value; await Promise.resolve(); });
+    expect(reloaded.result.current.missingRootRecovery?.request.request_id).toBe('request-1');
+    expect(reloaded.result.current.draft).toBe('Create the original objective');
+    expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+    expect(reloaded.result.current.canSend).toBe(false);
+    apiMock.createProductConversation.mockResolvedValueOnce({ request_id: 'request-1', product_conversation_id: 'product-1' });
+    await act(async () => { await reloaded.result.current.retryMissingRoot(); });
+    expect(apiMock.createProductConversation).toHaveBeenCalledTimes(2);
+    expect(apiMock.createProductConversation.mock.calls[1][0]).toEqual(apiMock.createProductConversation.mock.calls[0][0]);
+  });
+
+  it('observes a paused request without automatically posting after a 404 and retains it after a retry rejection', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    const expectedRoots: [string, string][] = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
+    seedStoredCreation('request-1', { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots, guidance: 'Restore first' });
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Rejected', 400));
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    expect(apiMock.getProductConversationCreation).toHaveBeenCalledWith('request-1', expect.any(AbortSignal));
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    await act(async () => { await hook.result.current.retryMissingRoot(); });
+    expect(storedCreation()).toMatchObject({ kind: 'paused', request, managedProjectId: 'project-1', expectedRoots });
+    expect(hook.result.current.canSend).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+  });
+
+  it('observes a concurrent acceptance after reload of a paused request', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    const expectedRoots = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
+    seedStoredCreation('request-1', { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots, guidance: 'Restore first' });
+    apiMock.getProductConversationCreation.mockResolvedValue(pending);
+    mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(storedCreation()).toMatchObject({ kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
 
   it.each([400, 409])('restores a managed recovery draft after HTTP %s rejection and reload', async (status) => {
@@ -713,7 +762,7 @@ describe('exact-request creation observation', () => {
     await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
     act(() => {
       hook.result.current.setDraft('Edited recovery objective');
-      hook.result.current.selectManagedProject({ id: 'selected-project', checkoutOne: '/selected-checkout' });
+      hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: '/second', shared_folder: '/shared' });
     });
     await act(async () => { await hook.result.current.handleSend(); });
     expect(storedCreation()).toBeNull();
@@ -743,7 +792,7 @@ describe('exact-request creation observation', () => {
     await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
     act(() => {
       hook.result.current.setDraft('Edited recovery objective');
-      hook.result.current.selectManagedProject({ id: 'selected-project', checkoutOne: '/selected-checkout' });
+      hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: '/second', shared_folder: '/shared' });
     });
     apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
     const storage = vi.spyOn(recoveryDraft, 'writeRecoveryDraft').mockImplementation(() => {
@@ -754,7 +803,7 @@ describe('exact-request creation observation', () => {
       expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
       expect(storage).toHaveBeenCalledOnce();
       expect(storedCreation()).toMatchObject({
-        kind: 'uncertain', managedProjectId: 'selected-project',
+        kind: 'paused', managedProjectId: 'selected-project',
         request: { request_id: 'request-2', objective: 'Edited recovery objective' },
       });
       expect(hook.result.current.creating).toBe(true);
@@ -777,7 +826,7 @@ describe('exact-request creation observation', () => {
       cwd: '/original-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
     }));
     await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
-    act(() => hook.result.current.selectManagedProject({ id: 'selected-project', checkoutOne: '/selected-checkout' }));
+    act(() => hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: '/second', shared_folder: '/shared' }));
     apiMock.getProductConversationCreation.mockResolvedValue({ ...(kind === 'failed' ? failed : cancelled), request_id: 'request-2' });
     await act(async () => { await hook.result.current.handleSend(); });
     expect(readManagedRecoveryDraft()).toBeNull();
