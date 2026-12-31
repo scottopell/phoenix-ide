@@ -5,13 +5,14 @@ import type { ProductConversationListRow } from '../api';
 export function CopyLink() {
   const scenario = getProductConversationScenario('desktop-multi-segment-qa-work');
   if (!scenario.snapshot) throw new Error('Copy fixture requires a snapshot');
-  const renamed = new URLSearchParams(window.location.search).has('renamed');
-  const title = renamed ? 'Renamed conversation' : 'Original conversation';
+  const params = new URLSearchParams(window.location.search);
+  const title = params.has('shortTitle') ? 'A' : params.has('renamed') ? 'Renamed conversation' : 'Original conversation';
+  const slug = title.toLowerCase().replaceAll(' ', '-');
   const id = '12345678-1234-4234-8234-123456789abc';
   const snapshot = {
     ...scenario.snapshot,
     product_conversation_id: id,
-    canonical_route: `/c/${renamed ? 'renamed' : 'original'}-conversation`,
+    canonical_route: `/c/${slug}`,
     presentation: { ...scenario.snapshot.presentation, display_name: title },
   };
   const row: ProductConversationListRow = {

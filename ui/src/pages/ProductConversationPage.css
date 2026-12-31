@@ -374,12 +374,19 @@
   position: absolute;
   z-index: 30;
   top: 100%;
-  right: 0;
+  left: 0;
   padding: 4px;
   border: 1px solid var(--border-color);
   border-radius: 8px;
   background: var(--bg-secondary);
   box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
+}
+
+@media (width <= 1279px) {
+  .product-conversation-page__action-panel {
+    right: 0;
+    left: auto;
+  }
 }
 
 .product-conversation-page__action-panel .mark-unread-btn {
