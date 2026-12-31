@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { flushSync } from 'react-dom';
 import { api, type McpReloadResult, type McpServerStatus } from '../api';
 import { McpConnectionsPage } from '../pages/McpConnectionsPage';
 import { McpStatusPanel } from './McpStatusPanel';
@@ -12,12 +13,14 @@ vi.mock('../api', async (importOriginal) => {
     api: {
       ...actual.api,
       getMcpStatus: vi.fn(),
+      getMcpReauthorizationResult: vi.fn(),
       reloadMcp: vi.fn(),
     },
   };
 });
 
 const getMcpStatus = vi.mocked(api.getMcpStatus);
+const getResult = vi.mocked(api.getMcpReauthorizationResult);
 const reloadMcp = vi.mocked(api.reloadMcp);
 const emptyReload: McpReloadResult = {
   added: [],
@@ -29,6 +32,7 @@ const emptyReload: McpReloadResult = {
 
 beforeEach(() => {
   getMcpStatus.mockReset().mockResolvedValue([]);
+  getResult.mockReset().mockResolvedValue('unverified');
   reloadMcp.mockReset().mockResolvedValue(emptyReload);
 });
 
@@ -378,7 +382,7 @@ describe('ready MCP reauthorization', () => {
     check.focus();
     getMcpStatus.mockResolvedValue([{ ...healthy, auth: 'oauth' }]);
     fireEvent.click(check);
-    const result = await screen.findByText('Sign-in is no longer pending. Check the provider tab for the result.');
+    const result = await screen.findByText('Phoenix couldn’t verify that sign-in in this tab. Check the provider tab for details.');
     expect(result).toHaveFocus();
     expect(screen.getByText('Connected · 1 tool')).toBeVisible();
     expect(fetchStub).not.toHaveBeenCalled();
@@ -394,7 +398,7 @@ describe('ready MCP reauthorization', () => {
     await screen.findByText(/This tab doesn’t have the sign-in link/);
     getMcpStatus.mockResolvedValue([eligible]);
     fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
-    expect(await screen.findByText('Sign-in ended without replacing the current login.')).toBeVisible();
+    expect(await screen.findByText('Phoenix couldn’t verify that sign-in in this tab. Check the provider tab for details.')).toBeVisible();
     expect(screen.getByRole('button', start)).toBeEnabled();
     expect(fetchStub).toHaveBeenCalledTimes(1);
   });
@@ -478,13 +482,13 @@ describe('ready MCP reauthorization', () => {
     if (outcome === 'matches') {
       expect(await screen.findByRole('link', continueToProvider)).toHaveAttribute('href', url);
     } else {
-      await screen.findByText(outcome === 'ended' ? /Sign-in ended/ : /This tab doesn’t have the sign-in link/);
+      await screen.findByText(outcome === 'ended' ? /couldn’t verify this sign-in result/ : /This sign-in was superseded/);
       expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
     }
     expect(fetchStub).toHaveBeenCalledOnce();
   });
 
-  it.each([['success', { ...healthy, auth: 'oauth' as const }], ['another tab starts', { ...pending, ready_reauthorization_attempt_id: 'another-attempt' }]])('retires its consent link when %s even if the row stays ready', async (_case, latest) => {
+  it.each([['no result proves a save', { ...healthy, auth: 'oauth' as const }], ['another tab starts', { ...pending, ready_reauthorization_attempt_id: 'another-attempt' }]])('retires its consent link when %s even if the row stays ready', async (_case, latest) => {
     render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
     await startSignIn();
     await screen.findByRole('link', continueToProvider);
@@ -497,7 +501,8 @@ describe('ready MCP reauthorization', () => {
     await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(4));
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
-    expect(screen.getByText('ready_reauthorization_attempt_id' in latest ? /This tab doesn’t have/ : /Check the provider tab for the result/)).toBeVisible();
+    expect(await screen.findByText('ready_reauthorization_attempt_id' in latest ? /This sign-in was superseded/ : /couldn’t verify this sign-in result/)).toBeVisible();
+    expect(screen.queryByText(/Phoenix saved the new login/)).not.toBeInTheDocument();
     expect(screen.getByText('Connected · 1 tool')).toBeVisible();
   });
 
@@ -517,10 +522,177 @@ describe('ready MCP reauthorization', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
     expect(await screen.findByRole('link', reopen)).toHaveAttribute('href', url);
     getMcpStatus.mockResolvedValue([eligible]);
+    getResult.mockResolvedValue('canceled');
     fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
-    expect(await screen.findByText('Sign-in ended without replacing the current login.')).toBeVisible();
+    expect(await screen.findByText('Sign-in was canceled or expired. Phoenix did not save a new login.')).toBeVisible();
     expect(screen.getByRole('button', start)).toBeEnabled();
     expect(fetchStub).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['saved', 'ready', 'Sign-in complete. Phoenix saved the new login.'],
+    ['saved_reconnecting', 'recovering', 'Sign-in complete. Phoenix saved the new login, but the connection is not ready yet.'],
+    ['saved_management', 'dormant', 'Gmail sign-in complete. Phoenix saved the new login, but it has not enabled its tools.'],
+    ['failed', 'ready', 'Sign-in failed. Phoenix did not save a new login.'],
+    ['superseded', 'ready', 'This sign-in was superseded. If a newer sign-in is pending, finish it in its original tab.'],
+  ] as const)('checks the exact %s result on returning, independent of the connection state', async (result, connection, message) => {
+    render(<MemoryRouter><McpConnectionsPage /></MemoryRouter>);
+    await startSignIn();
+    expect(await screen.findByRole('link', continueToProvider)).toBeVisible();
+    expect(getResult).not.toHaveBeenCalled();
+    getMcpStatus.mockResolvedValue([{ ...eligible, state: connection }]);
+    getResult.mockResolvedValue(result);
+    fireEvent(window, new Event('focus'));
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId);
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    expect(screen.queryByText(attemptId)).not.toBeInTheDocument();
+    const approval = screen.queryByRole('link', { name: 'Check local tool access' });
+    if (result.startsWith('saved')) {
+      expect(approval).toHaveAttribute('href', '#mcp-local-tool-access');
+      expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
+    } else {
+      expect(approval).not.toBeInTheDocument();
+    }
+  });
+
+  it('keeps a delayed result lookup across multiple status polls', async () => {
+    vi.useFakeTimers();
+    let resolveResult!: (result: 'saved') => void;
+    const delayed = new Promise<'saved'>(resolve => { resolveResult = resolve; });
+    getResult.mockReturnValue(delayed);
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole('button', start));
+    fireEvent.click(screen.getByRole('button', prepare));
+    await act(async () => {});
+    expect(screen.getByRole('link', continueToProvider)).toBeVisible();
+
+    getMcpStatus.mockResolvedValue([eligible]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId);
+    getMcpStatus.mockClear();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(getMcpStatus).toHaveBeenCalledTimes(2);
+    expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId);
+    expect(screen.getByText('Checking the sign-in result…')).toBeVisible();
+
+    await act(async () => resolveResult('saved'));
+    expect(screen.getByText('Sign-in complete. Phoenix saved the new login.')).toBeVisible();
+  });
+
+  it('preserves the lookup through an unavailable status poll and retries after an unverified result', async () => {
+    vi.useFakeTimers();
+    let failLookup!: (reason: Error) => void;
+    getResult.mockReturnValueOnce(new Promise((_resolve, reject) => { failLookup = reject; }));
+    getResult.mockResolvedValueOnce('saved');
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole('button', start));
+    fireEvent.click(screen.getByRole('button', prepare));
+    await act(async () => {});
+    getMcpStatus.mockResolvedValue([eligible]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    getMcpStatus.mockRejectedValueOnce(new Error('status unavailable'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(screen.getByText('Couldn’t verify this sign-in. Check status again.')).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId);
+    await act(async () => failLookup(new Error('lookup unavailable')));
+    expect(screen.getByText(/Phoenix couldn’t verify this sign-in result/)).toBeVisible();
+    expect(getResult).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(getResult).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('Sign-in complete. Phoenix saved the new login.')).toBeVisible();
+  });
+
+  it.each(['focus', 'refresh'] as const)('revalidates a delayed result once after explicit %s', async source => {
+    let completeOld!: (result: 'saved') => void;
+    let completeFresh!: (result: 'superseded') => void;
+    getResult.mockReturnValueOnce(new Promise(resolve => { completeOld = resolve; }));
+    getResult.mockReturnValueOnce(new Promise(resolve => { completeFresh = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await startSignIn();
+    await screen.findByRole('link', continueToProvider);
+    getMcpStatus.mockResolvedValue([eligible]);
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    fireEvent.click(refresh);
+    await waitFor(() => expect(getResult).toHaveBeenCalledTimes(1));
+    getMcpStatus.mockClear();
+    // A newer attempt already ended, so this status read has no pending ID to distinguish it.
+    if (source === 'focus') fireEvent(window, new Event('focus'));
+    else fireEvent.click(refresh);
+    await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(1));
+    expect(getResult).toHaveBeenCalledTimes(1);
+    await act(async () => completeOld('saved'));
+    expect(screen.queryByText(/Phoenix saved the new login/)).not.toBeInTheDocument();
+    expect(getResult).toHaveBeenCalledTimes(2);
+    await act(async () => completeFresh('superseded'));
+    expect(screen.getByText(/This sign-in was superseded/)).toBeVisible();
+  });
+
+  it('does not replay an older saved response queued before a higher-priority refresh', async () => {
+    let completeOld!: (result: 'saved') => void;
+    let completeFresh!: (result: 'superseded') => void;
+    getResult.mockReturnValueOnce(new Promise(resolve => { completeOld = resolve; }));
+    getResult.mockReturnValueOnce(new Promise(resolve => { completeFresh = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await startSignIn();
+    await screen.findByRole('link', continueToProvider);
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    getMcpStatus.mockResolvedValue([eligible]);
+    fireEvent.click(refresh);
+    await waitFor(() => expect(getResult).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      completeOld('saved');
+      // The promise handler queues its update before the discrete Refresh action commits.
+      await Promise.resolve();
+      flushSync(() => { refresh.click(); });
+    });
+    expect(screen.queryByText(/Phoenix saved the new login/)).not.toBeInTheDocument();
+    expect(getResult).toHaveBeenCalledTimes(2);
+    await act(async () => completeFresh('superseded'));
+    expect(screen.getByText(/This sign-in was superseded/)).toBeVisible();
+  });
+
+  it('does not restore a displayed success after a different attempt starts and ends', async () => {
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await startSignIn();
+    await screen.findByRole('link', continueToProvider);
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    getMcpStatus.mockResolvedValue([eligible]);
+    getResult.mockResolvedValue('saved');
+    fireEvent.click(refresh);
+    expect(await screen.findByText('Sign-in complete. Phoenix saved the new login.')).toBeVisible();
+    getMcpStatus.mockResolvedValue([{ ...pending, ready_reauthorization_attempt_id: 'newer-attempt' }]);
+    fireEvent.click(refresh);
+    expect(await screen.findByText(/This sign-in was superseded/)).toBeVisible();
+    getMcpStatus.mockResolvedValue([eligible]);
+    fireEvent.click(refresh);
+    await screen.findByRole('button', start);
+    expect(screen.getByText(/This sign-in was superseded/)).toBeVisible();
+    expect(screen.queryByText(/Phoenix saved the new login/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Check local tool access' })).not.toBeInTheDocument();
+    expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId);
+  });
+
+  it('does not display a stale successful reply after a newer attempt appears', async () => {
+    let completeResult!: (result: 'saved') => void;
+    getResult.mockReturnValueOnce(new Promise(resolve => { completeResult = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await startSignIn();
+    await screen.findByRole('link', continueToProvider);
+    getMcpStatus.mockResolvedValue([eligible]);
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId));
+    getMcpStatus.mockResolvedValue([{ ...pending, ready_reauthorization_attempt_id: 'newer-attempt' }]);
+    fireEvent(document, new Event('visibilitychange'));
+    await screen.findByText(/This sign-in was superseded/);
+    await act(async () => completeResult('saved'));
+    expect(screen.queryByText(/Phoenix saved the new login/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
   });
 
   it('does not offer consent until a status request after the POST confirms its receipt', async () => {
@@ -594,7 +766,7 @@ describe('ready MCP reauthorization', () => {
     const check = screen.getByRole('button', { name: 'Check sign-in status' });
     check.focus();
     fireEvent.click(check);
-    expect(await screen.findByText('Sign-in ended without replacing the current login.')).toHaveFocus();
+    expect(await screen.findByText('Phoenix couldn’t verify that sign-in in this tab. Check the provider tab for details.')).toHaveFocus();
     expect(screen.getByRole('button', start)).toBeEnabled();
     expect(fetchStub).toHaveBeenCalledTimes(1);
   });

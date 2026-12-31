@@ -285,7 +285,7 @@ final class TranscriptSelectionView: MarkdownTextInput {
 
     /// The end of the selection that a handle's drag leaves in place, and from the finger
     /// to the end it moves.
-    private var dragged: (fixed: Int, reach: CGPoint)?
+    private var dragged: (fixed: Int, reach: CGPoint, last: CGPoint)?
     private var loupe: UITextLoupeSession?
 
     @objc private func handleMoved(_ press: UILongPressGestureRecognizer) {
@@ -297,6 +297,8 @@ final class TranscriptSelectionView: MarkdownTextInput {
         case .changed:
             drag(to: point)
             touchMoved(point)
+        case .ended:
+            endDrag(at: point)
         default:
             endDrag()
         }
@@ -309,13 +311,14 @@ final class TranscriptSelectionView: MarkdownTextInput {
         func distance(_ caret: CGRect) -> CGFloat { hypot(caret.midX - point.x, caret.midY - point.y) }
         let movesStart = distance(handles[0].caret) < distance(handles[1].caret)
         let caret = handles[movesStart ? 0 : 1].caret
-        dragged = (handles[movesStart ? 1 : 0].offset, CGPoint(x: caret.midX - point.x, y: caret.midY - point.y))
+        dragged = (handles[movesStart ? 1 : 0].offset, CGPoint(x: caret.midX - point.x, y: caret.midY - point.y), point)
         loupe = UITextLoupeSession.begin(at: point, fromSelectionWidgetView: nil, in: self)
     }
 
     /// Moves the dragged end to the character nearest the finger; past the other end, the
     /// two change places. At least one character stays selected.
     func drag(to point: CGPoint) {
+        dragged?.last = point
         guard let dragged else { return }
         let target = CGPoint(x: point.x + dragged.reach.x, y: point.y + dragged.reach.y)
         guard let to = (closestPosition(to: target) as? MarkdownTextPosition)?.offset else { return }
@@ -326,7 +329,9 @@ final class TranscriptSelectionView: MarkdownTextInput {
         loupe?.move(to: target, withCaretRect: caretRect(for: MarkdownTextPosition(to)), trackingCaret: true)
     }
 
-    func endDrag() {
+    func endDrag(at finalPoint: CGPoint? = nil) {
+        // UIKit can deliver the last movement together with finger-up.
+        if let finalPoint, let dragged, dragged.last != finalPoint { drag(to: finalPoint) }
         dragged = nil
         loupe?.invalidate()
         loupe = nil

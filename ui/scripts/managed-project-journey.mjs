@@ -129,9 +129,10 @@ try {
   await recovery.waitFor({ timeout: 120000 });
   const recoveryUrl = await recovery.getAttribute('href');
   assert.ok(recoveryUrl);
-  const recoveryResponse = await context.request.get(recoveryUrl, { headers: { origin: baseURL } });
-  assert.equal(recoveryResponse.status(), 200);
-  const recoveryPage = await recoveryResponse.json();
+  const [popup] = await Promise.all([page.waitForEvent('popup'), recovery.click()]);
+  await popup.waitForLoadState('domcontentloaded');
+  const recoveryPage = JSON.parse(await popup.locator('body').innerText());
+  await popup.close();
   assert.ok(recoveryPage.guidance.includes('unverified server-side candidates'));
   assert.ok(recoveryPage.records.some(record => record.outcome === 'exchanged' && record.workspace_device_inode && record.candidate_path_on_server.includes('.phoenix-edit-')));
   const workspace = dirname(managedSecond);

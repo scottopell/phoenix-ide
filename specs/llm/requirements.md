@@ -1215,7 +1215,7 @@ THE SYSTEM SHALL select a discovery mode from the resolved model, provider route
 AND SHALL distinguish eager loading, native Anthropic search, OpenAI hosted search, OpenAI client-executed search, and local function-based search
 AND SHALL use eager loading when the selected surface cannot execute the required search mechanism rather than hide tools behind an unavailable search.
 
-WHEN an OpenAI direct API or qualified Responses-compatible route supports hosted tool search
+WHEN an OpenAI direct API or qualified Responses-compatible route supports hosted tool search and the surface does not require portable local search under REQ-CEXT-011
 THE SYSTEM SHALL declare native `tool_search` with deferred eligible function definitions
 AND SHALL preserve hosted search output in the accepted exchange's private Responses envelopes
 AND SHALL NOT execute hosted search as a local function.

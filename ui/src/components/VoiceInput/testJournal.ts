@@ -2,8 +2,12 @@ import type { Block, Journal, Segment, Take } from './journal';
 
 const entries = new Map<string, { take: Take; blocks: Block[]; segments: Segment[] }>();
 let failRemoval = false;
+let delayedWrite: Promise<void> | undefined;
+export const delayNextWrite = (until: Promise<void>) => { delayedWrite = until; };
+let failWrite = false;
+export const failNextWrite = () => { failWrite = true; };
 export const failNextRemoval = () => { failRemoval = true; };
-export const resetJournals = () => { entries.clear(); failRemoval = false; };
+export const resetJournals = () => { entries.clear(); delayedWrite = undefined; failRemoval = false; failWrite = false; };
 export const recoverable = async (scope: string) => Array.from(entries.values())
   .filter(item => item.take.scope === scope).map(item => item.take);
 export async function openJournal(take: Take, resume: boolean): Promise<Journal> {
@@ -11,7 +15,12 @@ export async function openJournal(take: Take, resume: boolean): Promise<Journal>
   if (!record) throw new Error('Missing');
   const { blocks, segments } = record;
   return {
-    append: async block => { entries.set(take.id, record); blocks.push(block); },
+    append: async block => {
+      if (delayedWrite) { const gate = delayedWrite; delayedWrite = undefined; await gate; }
+      if (failWrite) { failWrite = false; throw new Error('Storage full'); }
+      entries.set(take.id, record);
+      blocks.push(block);
+    },
     lastSample: async () => blocks.reduce((n, block) => n + block.pcm.byteLength / 2, 0),
     read: async (first, end) => {
       const pcm = new Int16Array(end - first);

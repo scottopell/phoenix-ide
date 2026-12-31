@@ -21,10 +21,18 @@ type RotationSavedGate = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
+#[cfg(all(test, unix))]
+type ReadySaveFailureGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 pub struct DbOAuthStore {
     db: Database,
     #[cfg(all(test, unix))]
     unavailable_token_read_slot: std::sync::Mutex<Option<String>>,
+    #[cfg(all(test, unix))]
+    ready_save_failure_gate: std::sync::Mutex<Option<ReadySaveFailureGate>>,
     #[cfg(all(test, target_os = "linux"))]
     broker_save_gate: std::sync::Mutex<Option<RotationSavedGate>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -39,6 +47,8 @@ impl DbOAuthStore {
             db,
             #[cfg(all(test, unix))]
             unavailable_token_read_slot: std::sync::Mutex::new(None),
+            #[cfg(all(test, unix))]
+            ready_save_failure_gate: std::sync::Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             broker_save_gate: std::sync::Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
@@ -51,6 +61,24 @@ impl DbOAuthStore {
     #[cfg(all(test, unix))]
     pub(crate) fn set_unavailable_token_read_slot(&self, slot: Option<&str>) {
         *self.unavailable_token_read_slot.lock().unwrap() = slot.map(str::to_owned);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn hold_lost_ready_save_ack(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, wait) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        assert!(self
+            .ready_save_failure_gate
+            .lock()
+            .unwrap()
+            .replace((arrived, resume))
+            .is_none());
+        (wait, release)
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -333,7 +361,8 @@ impl OAuthStore for DbOAuthStore {
         record: &OAuthTokenWrite,
         can_commit: &(dyn Fn() -> bool + Sync),
     ) -> Result<bool, String> {
-        self.db
+        let saved = self
+            .db
             .replace_ready_mcp_oauth_token(
                 predecessor,
                 ceiling,
@@ -345,7 +374,21 @@ impl OAuthStore for DbOAuthStore {
                 can_commit,
             )
             .await
-            .map_err(|_| "could not save replacement OAuth grant".to_owned())
+            .map_err(|_| "could not save replacement OAuth grant".to_owned())?;
+        #[cfg(all(test, unix))]
+        if saved && self.ready_save_failure_gate.lock().unwrap().is_some() {
+            return Err("synthetic save acknowledgment lost".into());
+        }
+        Ok(saved)
+    }
+
+    #[cfg(all(test, unix))]
+    async fn after_ready_save_failed_for_test(&self) {
+        let gate = self.ready_save_failure_gate.lock().unwrap().take();
+        if let Some((arrived, resume)) = gate {
+            let _ = arrived.send(());
+            let _ = resume.await;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

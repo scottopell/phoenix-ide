@@ -231,6 +231,33 @@
   .input-inline-actions > * {
     pointer-events: auto;
   }
+
+  .input-textarea-wrap:has(.dictation-launch) {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .input-textarea-wrap:has(.dictation-launch) #message-input {
+    grid-column: 1;
+    grid-row: 1;
+    padding-right: 4px;
+  }
+
+  .input-textarea-wrap:has(.dictation-launch) .input-inline-actions {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
+@media (width <= 360px) {
+  .input-textarea-wrap:has(.dictation-launch) #message-input {
+    grid-column: 1 / -1;
+    padding-right: 12px;
+  }
+
+  .input-textarea-wrap:has(.dictation-launch) .input-inline-actions {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

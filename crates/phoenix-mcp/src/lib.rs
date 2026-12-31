@@ -18,7 +18,9 @@ pub mod http;
 pub mod oauth;
 mod reauthorize;
 pub mod stdio;
-pub use reauthorize::{ReadyReauthorizationStart, ReadyReauthorizationStartError};
+pub use reauthorize::{
+    ReadyReauthorizationResult, ReadyReauthorizationStart, ReadyReauthorizationStartError,
+};
 mod supervisor;
 
 pub use http::HttpTransport;
@@ -1979,6 +1981,11 @@ enum OAuthCancellation<'a> {
     ReadyAttemptEnded,
 }
 
+enum PendingOAuthEnd {
+    Canceled,
+    Committed,
+}
+
 impl FlowSnapshot {
     fn refresh_target(&self) -> McpOAuthRefreshTarget {
         McpOAuthRefreshTarget {
@@ -2104,6 +2111,7 @@ struct OAuthRuntime {
     pending_publications: tokio::sync::watch::Sender<u64>,
     pending: std::sync::Mutex<HashMap<String, PendingAuthFlow>>,
     completed_native_grants: std::sync::Mutex<HashMap<uuid::Uuid, (McpOAuthGrantId, i64)>>,
+    ready_returns: std::sync::Mutex<reauthorize::ReadyReturns>,
     unpersisted_refresh_tokens: std::sync::Mutex<HashMap<String, PendingTokenRefresh>>,
     /// Loopback callback listeners, keyed by server name. A server whose
     /// pre-registered OAuth app only allows a fixed `http://localhost:<port>/callback`
@@ -2133,6 +2141,7 @@ impl Default for OAuthRuntime {
             pending_publications: tokio::sync::watch::channel(0).0,
             pending: std::sync::Mutex::new(HashMap::new()),
             completed_native_grants: std::sync::Mutex::new(HashMap::new()),
+            ready_returns: std::sync::Mutex::default(),
             unpersisted_refresh_tokens: std::sync::Mutex::new(HashMap::new()),
             broker_renewals: broker_renewal::BrokerRenewals::default(),
             loopback_listeners: std::sync::Mutex::new(HashMap::new()),
@@ -3548,11 +3557,23 @@ async fn publish_oauth_flow(
             .insert(name.to_string(), handle);
     }
 
-    oauth_rt
-        .pending
-        .lock()
-        .unwrap()
-        .insert(name.to_string(), flow);
+    let attempt = flow
+        .ready_reauthorization
+        .as_ref()
+        .map(reauthorize::ReadyReauthorization::return_id);
+    let mut pending = oauth_rt.pending.lock().unwrap();
+    let mut returns = oauth_rt.ready_returns.lock().unwrap();
+    let previous = pending.insert(name.to_string(), flow);
+    if let Some(previous) = previous.and_then(|flow| flow.ready_reauthorization) {
+        returns.finish(
+            name,
+            previous.return_id(),
+            reauthorize::ReadyReturnOutcome::Superseded,
+        );
+    }
+    if let Some(attempt) = attempt {
+        returns.publish(name, attempt);
+    }
     Ok(())
 }
 
@@ -3980,7 +4001,7 @@ impl NativeSlotAccess {
         let snapshot = handle.snapshot();
         if handle.incarnation != incarnation
             || snapshot.epoch != epoch
-            || !snapshot.native_user_source
+            || !snapshot.source.trusted_native()
             || snapshot.pending_oauth_url.is_some()
             || snapshot.config != *config
         {
@@ -4034,8 +4055,39 @@ impl NativeSlotAccess {
 pub type NativeOAuthConfigReader =
     Arc<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>;
 
-type McpConfigEntries = Vec<(String, McpServerConfig)>;
-type McpConfigSnapshot = (McpConfigEntries, HashSet<String>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpConfigSource {
+    TrustedNativeUser,
+    User,
+    Other,
+}
+
+impl McpConfigSource {
+    fn trusted_native(self) -> bool {
+        self == Self::TrustedNativeUser
+    }
+}
+
+type McpConfigEntries = Vec<(String, McpServerConfig, McpConfigSource)>;
+
+#[derive(Clone, Copy)]
+enum McpCatalog {
+    Ordinary,
+    User,
+}
+
+impl McpCatalog {
+    fn includes(self, snapshot: &supervisor::Snapshot) -> bool {
+        match self {
+            Self::Ordinary => true,
+            Self::User => {
+                snapshot.source != McpConfigSource::Other && !snapshot.config.shares_ember_tools()
+            }
+        }
+    }
+}
+
+const USER_CATALOG_UNAVAILABLE: &str = "EUNAVAIL: MCP server is not in the user catalog";
 
 impl Default for McpClientManager {
     fn default() -> Self {
@@ -4164,7 +4216,26 @@ impl McpClientManager {
     /// surfaced URL (`PendingAuthorizationCancelled`). Returns the cancelled
     /// flow's config when one existed.
     async fn cancel_pending_oauth_flow(&self, name: &str) -> Option<McpServerConfig> {
-        let flow = self.oauth.pending.lock().unwrap().remove(name);
+        self.clear_pending_oauth_flow(name, PendingOAuthEnd::Canceled)
+            .await
+    }
+
+    async fn clear_pending_oauth_flow(
+        &self,
+        name: &str,
+        end: PendingOAuthEnd,
+    ) -> Option<McpServerConfig> {
+        let flow = {
+            let mut pending = self.oauth.pending.lock().unwrap();
+            if let PendingOAuthEnd::Canceled = end {
+                self.record_pending_ready_return(
+                    name,
+                    pending.get(name),
+                    reauthorize::ReadyReturnOutcome::Canceled,
+                );
+            }
+            pending.remove(name)
+        };
         if let Some(listener) = self.oauth.loopback_listeners.lock().unwrap().remove(name) {
             listener.abort();
         }
@@ -4175,6 +4246,21 @@ impl McpClientManager {
             tracing::info!(server = %name, "Cancelled pending MCP OAuth authorization");
         }
         config
+    }
+
+    fn record_pending_ready_return(
+        &self,
+        name: &str,
+        flow: Option<&PendingAuthFlow>,
+        outcome: reauthorize::ReadyReturnOutcome,
+    ) {
+        if let Some(attempt) = flow.and_then(|flow| flow.ready_reauthorization.as_ref()) {
+            self.oauth
+                .ready_returns
+                .lock()
+                .unwrap()
+                .finish(name, attempt.return_id(), outcome);
+        }
     }
 
     /// Discard a stored token the reloaded config can no longer use: the
@@ -4385,7 +4471,7 @@ impl McpClientManager {
         let native_user_source = resolved
             .owner
             .as_ref()
-            .is_some_and(|(handle, _)| handle.snapshot().native_user_source);
+            .is_some_and(|(handle, _)| handle.snapshot().source.trusted_native());
         let reconnect_owner = resolved.owner;
         let stored = if desktop.as_ref().is_some_and(|guard| !guard.is_current()) {
             Err(OAuthCallbackError::Superseded)
@@ -4546,6 +4632,9 @@ impl McpClientManager {
             let reason = match cancellation {
                 OAuthCancellation::ProviderDenied { issuer } => {
                     flow.validate_callback_issuer(issuer)?;
+                    if flow.ready_reauthorization.as_ref().is_some_and(reauthorize::ReadyReauthorization::is_claimed) {
+                        return Err(OAuthCallbackError::Superseded);
+                    }
                     "The authorization server denied sign-in. Reload MCP to try again."
                 }
                 OAuthCancellation::ReadyAttemptEnded if flow.ready_reauthorization.is_some() => {
@@ -4566,6 +4655,13 @@ impl McpClientManager {
                     "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in."
                 }
             };
+            let outcome = match cancellation {
+                OAuthCancellation::ProviderDenied { .. } => reauthorize::ReadyReturnOutcome::Failed,
+                OAuthCancellation::ReadyAttemptEnded | OAuthCancellation::ListenerExpired => {
+                    reauthorize::ReadyReturnOutcome::Canceled
+                }
+            };
+            self.record_pending_ready_return(&name, Some(flow), outcome);
             (
                 pending
                     .remove(&name)
@@ -5051,7 +5147,7 @@ impl McpClientManager {
         if enabled {
             self.disabled_servers.write().await.remove(name);
         } else {
-            self.disabled_servers.write().await.insert(name.to_owned());
+            let mut disabled = self.disabled_servers.write().await;
             if let Some(attempt) = self
                 .oauth
                 .pending
@@ -5060,8 +5156,14 @@ impl McpClientManager {
                 .get(name)
                 .and_then(|flow| flow.ready_reauthorization.as_ref())
             {
+                self.oauth.ready_returns.lock().unwrap().finish(
+                    name,
+                    attempt.return_id(),
+                    reauthorize::ReadyReturnOutcome::Canceled,
+                );
                 attempt.invalidate();
             }
+            disabled.insert(name.to_owned());
         }
         Ok(())
     }
@@ -6136,6 +6238,18 @@ impl McpClientManager {
     }
 
     pub async fn tool_definitions(self: &Arc<Self>) -> Vec<(String, McpToolDef)> {
+        self.tool_definitions_in_catalog(McpCatalog::Ordinary).await
+    }
+
+    /// Discover live tools from global user configuration, excluding Ember-shared grants.
+    pub async fn user_catalog_tool_definitions(self: &Arc<Self>) -> Vec<(String, McpToolDef)> {
+        self.tool_definitions_in_catalog(McpCatalog::User).await
+    }
+
+    async fn tool_definitions_in_catalog(
+        self: &Arc<Self>,
+        catalog: McpCatalog,
+    ) -> Vec<(String, McpToolDef)> {
         let handles: Vec<(String, SupervisorHandle)> = self
             .servers
             .read()
@@ -6148,17 +6262,21 @@ impl McpClientManager {
             if self.disabled_servers.read().await.contains(&name) {
                 continue;
             }
-            if handle.snapshot().config.shares_ember_tools() {
+            let snapshot = handle.snapshot();
+            if !catalog.includes(&snapshot) {
+                continue;
+            }
+            if snapshot.config.shares_ember_tools() {
                 if let Some(tools) = self.shared_ember_definitions(&name).await {
                     definitions.extend(tools.into_iter().map(|tool| (name.clone(), tool)));
                 }
                 continue;
             }
-            let Ok(mut outcome) = handle.inspect().await else {
+            let Ok(mut outcome) = handle.inspect_in_catalog(catalog).await else {
                 continue;
             };
             if outcome.epoch != handle.snapshot().epoch {
-                let Ok(current) = handle.inspect().await else {
+                let Ok(current) = handle.inspect_in_catalog(catalog).await else {
                     continue;
                 };
                 outcome = current;
@@ -6166,11 +6284,11 @@ impl McpClientManager {
             if outcome.result.is_err()
                 && outcome.recoverable
                 && self
-                    .recover_actor(&name, &handle, outcome.epoch, None)
+                    .recover_actor_in_catalog(&name, &handle, outcome.epoch, None, catalog)
                     .await
                     .is_ok()
             {
-                let Ok(retry) = handle.inspect().await else {
+                let Ok(retry) = handle.inspect_in_catalog(catalog).await else {
                     continue;
                 };
                 outcome = retry;
@@ -6188,6 +6306,7 @@ impl McpClientManager {
             let snapshot = handle.snapshot();
             if !matches!(snapshot.state, SupervisorState::Ready(_))
                 || snapshot.epoch != outcome.epoch
+                || !catalog.includes(&snapshot)
                 || snapshot.config.shares_ember_tools()
             {
                 continue;
@@ -6659,7 +6778,7 @@ impl McpClientManager {
             .expect("verified native grant");
         let outcome = binding
             .handle
-            .inspect_guarded(Some((binding.epoch, guard)))
+            .inspect_guarded(binding.epoch, guard)
             .await
             .map_err(McpOneShotError::NotDispatched)?;
         if outcome.epoch != binding.epoch || outcome.epoch != binding.handle.snapshot().epoch {
@@ -7197,8 +7316,15 @@ impl McpClientManager {
         arguments: Value,
         cancel: CancellationToken,
     ) -> Result<String, McpToolCallError> {
-        self.call_tool_cancellable_bound(server_name, tool_name, arguments, cancel, None)
-            .await
+        self.call_tool_cancellable_bound(
+            server_name,
+            tool_name,
+            arguments,
+            cancel,
+            None,
+            McpCatalog::Ordinary,
+        )
+        .await
     }
 
     /// # Errors
@@ -7218,6 +7344,29 @@ impl McpClientManager {
             arguments,
             cancel,
             Some(expected_schema),
+            McpCatalog::Ordinary,
+        )
+        .await
+    }
+
+    /// Call a tool with the ordinary lifecycle, restricted to the live user catalog.
+    /// # Errors
+    /// Returns cancellation, serving/recovery failure, or a catalog/schema rejection.
+    pub async fn call_user_catalog_tool_cancellable_with_schema(
+        self: &Arc<Self>,
+        server_name: &str,
+        tool_name: &str,
+        arguments: Value,
+        cancel: CancellationToken,
+        expected_schema: Value,
+    ) -> Result<String, McpToolCallError> {
+        self.call_tool_cancellable_bound(
+            server_name,
+            tool_name,
+            arguments,
+            cancel,
+            Some(expected_schema),
+            McpCatalog::User,
         )
         .await
     }
@@ -7276,6 +7425,7 @@ impl McpClientManager {
         arguments: Value,
         cancel: CancellationToken,
         expected_schema: Option<Value>,
+        catalog: McpCatalog,
     ) -> Result<String, McpToolCallError> {
         if self.disabled_servers.read().await.contains(server_name) {
             return Err(McpToolCallError::Failed(format!(
@@ -7292,6 +7442,9 @@ impl McpClientManager {
                 McpToolCallError::Failed(format!("MCP server '{server_name}' is not connected"))
             })?;
         let snapshot = handle.snapshot();
+        if !catalog.includes(&snapshot) {
+            return Err(McpToolCallError::Failed(USER_CATALOG_UNAVAILABLE.into()));
+        }
         if snapshot.config.shares_ember_tools() {
             let binding = McpConnectionBinding {
                 server_name: server_name.into(),
@@ -7305,7 +7458,8 @@ impl McpClientManager {
                 .await;
         }
         let invocation_config = snapshot.config;
-        let owner_grant_epoch = snapshot.owner_reauthorization_epoch;
+        let dispatch_epoch =
+            DispatchEpoch::OwnerGrant(catalog, snapshot.owner_reauthorization_epoch);
         let budget = invocation_config.tool_call_timeout();
         let call_cancel = cancel.child_token();
         let worker_cancel = call_cancel.clone();
@@ -7318,7 +7472,7 @@ impl McpClientManager {
                     &name,
                     handle,
                     invocation_config,
-                    owner_grant_epoch,
+                    dispatch_epoch,
                     &tool,
                     arguments,
                     worker_cancel,
@@ -7343,17 +7497,18 @@ impl McpClientManager {
         server_name: &str,
         handle: SupervisorHandle,
         invocation_config: McpServerConfig,
-        owner_grant_epoch: Option<u64>,
+        dispatch_epoch: DispatchEpoch,
         tool_name: &str,
         arguments: Value,
         cancel: CancellationToken,
         expected_schema: Option<Value>,
     ) -> Result<String, McpToolCallError> {
+        let catalog = dispatch_epoch.catalog();
         let first = self
             .call_actor_when_ready(
                 &handle,
                 &invocation_config,
-                owner_grant_epoch,
+                dispatch_epoch,
                 tool_name,
                 arguments.clone(),
                 cancel.clone(),
@@ -7375,7 +7530,13 @@ impl McpClientManager {
                 let recovery_handle = handle.clone();
                 self.spawn_background(async move {
                     let _ = manager
-                        .recover_actor(&name, &recovery_handle, first.epoch, None)
+                        .recover_actor_in_catalog(
+                            &name,
+                            &recovery_handle,
+                            first.epoch,
+                            None,
+                            catalog,
+                        )
                         .await;
                 });
                 return Err(McpToolCallError::Cancelled);
@@ -7390,12 +7551,13 @@ impl McpClientManager {
                         let recovery_config = invocation_config.clone();
                         let mut recovery = tokio::spawn(async move {
                             manager
-                                .recover_oauth_for_config(
+                                .recover_oauth_for_config_in_catalog(
                                     &name,
                                     &recovery_handle,
                                     first.epoch,
                                     kind,
                                     &recovery_config,
+                                    catalog,
                                 )
                                 .await
                         });
@@ -7415,7 +7577,13 @@ impl McpClientManager {
                         }
                     }
                     CallRecovery::Transport | CallRecovery::CancelledTransport => self
-                        .recover_actor(server_name, &handle, first.epoch, Some(&cancel))
+                        .recover_actor_in_catalog(
+                            server_name,
+                            &handle,
+                            first.epoch,
+                            Some(&cancel),
+                            catalog,
+                        )
                         .await
                         .map_err(|error| {
                             if cancel.is_cancelled() {
@@ -7453,7 +7621,7 @@ impl McpClientManager {
             .call_actor_when_ready(
                 &retry_handle,
                 &invocation_config,
-                owner_grant_epoch,
+                dispatch_epoch,
                 tool_name,
                 arguments,
                 cancel,
@@ -7465,9 +7633,15 @@ impl McpClientManager {
             Ok(value) => Ok(value),
             Err(McpRequestError::Cancelled) => {
                 if matches!(retry_recovery, CallRecovery::CancelledTransport) {
-                    self.recover_actor(server_name, &retry_handle, retry.epoch, None)
-                        .await
-                        .map_err(McpToolCallError::Failed)?;
+                    self.recover_actor_in_catalog(
+                        server_name,
+                        &retry_handle,
+                        retry.epoch,
+                        None,
+                        catalog,
+                    )
+                    .await
+                    .map_err(McpToolCallError::Failed)?;
                 }
                 Err(McpToolCallError::Cancelled)
             }
@@ -7478,7 +7652,13 @@ impl McpClientManager {
                     let recovery_handle = retry_handle.clone();
                     self.spawn_background(async move {
                         let _ = manager
-                            .recover_actor(&name, &recovery_handle, retry.epoch, None)
+                            .recover_actor_in_catalog(
+                                &name,
+                                &recovery_handle,
+                                retry.epoch,
+                                None,
+                                catalog,
+                            )
                             .await;
                     });
                 }
@@ -7492,20 +7672,24 @@ impl McpClientManager {
         &self,
         handle: &SupervisorHandle,
         invocation_config: &McpServerConfig,
-        owner_grant_epoch: Option<u64>,
+        dispatch_epoch: DispatchEpoch,
         tool_name: &str,
         arguments: Value,
         cancel: CancellationToken,
         expected_schema: Option<Value>,
     ) -> Result<supervisor::CallOutcome, McpToolCallError> {
+        let catalog = dispatch_epoch.catalog();
         loop {
             let snapshot = handle.snapshot();
+            if !catalog.includes(&snapshot) {
+                return Err(McpToolCallError::Failed(USER_CATALOG_UNAVAILABLE.into()));
+            }
             match snapshot.state {
                 SupervisorState::Ready(_) => {
                     match handle
                         .call_bound(
                             invocation_config.clone(),
-                            DispatchEpoch::OwnerGrant(owner_grant_epoch),
+                            dispatch_epoch,
                             tool_name.to_string(),
                             arguments.clone(),
                             cancel.clone(),
@@ -7520,7 +7704,7 @@ impl McpClientManager {
                                 SupervisorState::Connecting | SupervisorState::Recovering
                             ) =>
                         {
-                            self.wait_for_ready(handle, &cancel).await?;
+                            self.wait_for_ready(handle, &cancel, catalog).await?;
                         }
                         Err(error) if error.message() == "MCP tool call cancelled" => {
                             return Err(McpToolCallError::Cancelled);
@@ -7529,7 +7713,7 @@ impl McpClientManager {
                     }
                 }
                 SupervisorState::Connecting | SupervisorState::Recovering => {
-                    self.wait_for_ready(handle, &cancel).await?;
+                    self.wait_for_ready(handle, &cancel, catalog).await?;
                 }
                 SupervisorState::Failed | SupervisorState::Removed => {
                     return Err(McpToolCallError::Failed(
@@ -7549,6 +7733,24 @@ impl McpClientManager {
         observed_epoch: u64,
         cancel: Option<&CancellationToken>,
     ) -> Result<(), String> {
+        self.recover_actor_in_catalog(
+            server_name,
+            handle,
+            observed_epoch,
+            cancel,
+            McpCatalog::Ordinary,
+        )
+        .await
+    }
+
+    async fn recover_actor_in_catalog(
+        &self,
+        server_name: &str,
+        handle: &SupervisorHandle,
+        observed_epoch: u64,
+        cancel: Option<&CancellationToken>,
+        catalog: McpCatalog,
+    ) -> Result<(), String> {
         if self
             .servers
             .read()
@@ -7558,7 +7760,10 @@ impl McpClientManager {
         {
             return Ok(());
         }
-        match handle.claim_recovery(observed_epoch).await {
+        match handle
+            .claim_recovery_in_catalog(observed_epoch, catalog)
+            .await
+        {
             RecoveryClaim::Leader(permit) => {
                 let mut task = self.begin_actor_connect_at_epoch(
                     server_name.to_string(),
@@ -7585,6 +7790,9 @@ impl McpClientManager {
             }
             RecoveryClaim::Follow(mut snapshots) => loop {
                 let snapshot = snapshots.borrow().clone();
+                if !catalog.includes(&snapshot) {
+                    return Err(USER_CATALOG_UNAVAILABLE.into());
+                }
                 if let Some(error) = pending_sign_in_error(&snapshot) {
                     return Err(error);
                 }
@@ -7640,7 +7848,6 @@ impl McpClientManager {
             .await
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn recover_oauth_for_config(
         self: &Arc<Self>,
         server_name: &str,
@@ -7649,13 +7856,41 @@ impl McpClientManager {
         kind: OAuthRecoveryKind,
         invocation_config: &McpServerConfig,
     ) -> Result<(), McpToolCallError> {
-        if handle.snapshot().config != *invocation_config {
+        self.recover_oauth_for_config_in_catalog(
+            server_name,
+            handle,
+            observed_epoch,
+            kind,
+            invocation_config,
+            McpCatalog::Ordinary,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn recover_oauth_for_config_in_catalog(
+        self: &Arc<Self>,
+        server_name: &str,
+        handle: &SupervisorHandle,
+        observed_epoch: u64,
+        kind: OAuthRecoveryKind,
+        invocation_config: &McpServerConfig,
+        catalog: McpCatalog,
+    ) -> Result<(), McpToolCallError> {
+        let snapshot = handle.snapshot();
+        if !catalog.includes(&snapshot) {
+            return Err(McpToolCallError::Failed(USER_CATALOG_UNAVAILABLE.into()));
+        }
+        if snapshot.config != *invocation_config {
             return Err(McpToolCallError::Failed(
                 "MCP tool invocation was superseded by a configuration change".to_owned(),
             ));
         }
         let sign_in_required = required_sign_in(invocation_config).is_some();
-        let permit = match handle.claim_oauth_recovery(observed_epoch).await {
+        let permit = match handle
+            .claim_oauth_recovery_in_catalog(observed_epoch, catalog)
+            .await
+        {
             RecoveryClaim::Leader(permit) => permit,
             RecoveryClaim::Follow(_) | RecoveryClaim::Stale
                 if matches!(kind, OAuthRecoveryKind::StepUp { .. }) =>
@@ -7680,21 +7915,25 @@ impl McpClientManager {
                     .map(str::to_owned)
                     .collect();
                 handle
-                    .retain_oauth_plan(
+                    .retain_oauth_plan_in_catalog(
                         snapshot.epoch,
                         invocation_config,
                         OAuthRetryPlan {
                             scopes: challenged.clone(),
                             www_authenticate: Some(www_authenticate.clone()),
                         },
+                        catalog,
                     )
                     .await;
                 if sign_in_required {
                     return Ok(());
                 }
-                self.wait_for_ready(handle, &CancellationToken::new())
+                self.wait_for_ready(handle, &CancellationToken::new(), catalog)
                     .await?;
                 let current = handle.snapshot();
+                if !catalog.includes(&current) {
+                    return Err(McpToolCallError::Failed(USER_CATALOG_UNAVAILABLE.into()));
+                }
                 if current.config != *invocation_config
                     || current
                         .owner_reauthorization_epoch
@@ -7719,12 +7958,13 @@ impl McpClientManager {
                 {
                     return Ok(());
                 }
-                return Box::pin(self.recover_oauth_for_config(
+                return Box::pin(self.recover_oauth_for_config_in_catalog(
                     server_name,
                     handle,
                     current.epoch,
                     kind,
                     invocation_config,
+                    catalog,
                 ))
                 .await;
             }
@@ -7732,7 +7972,9 @@ impl McpClientManager {
                 if sign_in_required {
                     return Ok(());
                 }
-                return self.wait_for_ready(handle, &CancellationToken::new()).await;
+                return self
+                    .wait_for_ready(handle, &CancellationToken::new(), catalog)
+                    .await;
             }
             RecoveryClaim::Stale => return Ok(()),
             RecoveryClaim::Unavailable(error) => return Err(McpToolCallError::Failed(error)),
@@ -7770,7 +8012,9 @@ impl McpClientManager {
                                 .is_some_and(oauth::is_insufficient_scope_challenge)
                         })
                 {
-                    return self.wait_for_ready(handle, &CancellationToken::new()).await;
+                    return self
+                        .wait_for_ready(handle, &CancellationToken::new(), catalog)
+                        .await;
                 }
                 self.finish_oauth_refresh(server_name, handle, &permit, outcome)
                     .await
@@ -7785,7 +8029,8 @@ impl McpClientManager {
                 if sign_in_required {
                     return Ok(());
                 }
-                self.wait_for_ready(handle, &CancellationToken::new()).await
+                self.wait_for_ready(handle, &CancellationToken::new(), catalog)
+                    .await
             }
         }
     }
@@ -7865,10 +8110,14 @@ impl McpClientManager {
         &self,
         handle: &SupervisorHandle,
         cancel: &CancellationToken,
+        catalog: McpCatalog,
     ) -> Result<(), McpToolCallError> {
         let mut snapshots = handle.subscribe();
         loop {
             let snapshot = snapshots.borrow().clone();
+            if !catalog.includes(&snapshot) {
+                return Err(McpToolCallError::Failed(USER_CATALOG_UNAVAILABLE.into()));
+            }
             if let Some(error) = pending_sign_in_error(&snapshot) {
                 return Err(McpToolCallError::Failed(error));
             }
@@ -7935,8 +8184,26 @@ impl McpClientManager {
     /// Panics if the native OAuth config-reader lock is poisoned.
     pub async fn reload(&self) -> Result<McpReloadResult, String> {
         let _serial = self.reload_serial.lock().await;
-        let (configs, native_slots) = Self::read_all_configs(self.read_trusted_native_config())?;
-        Ok(self.reload_from_actor_configs(configs, native_slots).await)
+        let configs = Self::read_all_configs(self.read_trusted_native_config())?;
+        Ok(self.reload_from_actor_configs(configs).await)
+    }
+
+    /// Apply synthetic native user config without reading the host's other configurations.
+    ///
+    /// # Errors
+    /// Returns the native config parse error.
+    #[cfg(feature = "broker-test-support")]
+    pub async fn reload_native_catalog_for_test(
+        &self,
+        content: &str,
+    ) -> Result<McpReloadResult, String> {
+        let _serial = self.reload_serial.lock().await;
+        let native = Self::parse_native_mcp_config(content, Path::new("fixture.toml"))?;
+        let configs = native
+            .into_iter()
+            .map(|(name, config)| (name, config, McpConfigSource::TrustedNativeUser))
+            .collect();
+        Ok(self.reload_from_actor_configs(configs).await)
     }
 
     fn read_trusted_native_config(&self) -> Option<HashMap<String, McpServerConfig>> {
@@ -7975,8 +8242,13 @@ impl McpClientManager {
                 }
             }
         }
-        self.reload_from_actor_configs(configs, HashSet::new())
-            .await
+        self.reload_from_actor_configs(
+            configs
+                .into_iter()
+                .map(|(name, config)| (name, config, McpConfigSource::Other))
+                .collect(),
+        )
+        .await
     }
 
     /// Wait until every currently registered server has settled (connected or
@@ -8002,12 +8274,11 @@ impl McpClientManager {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn reload_from_actor_configs(
-        &self,
-        configs: Vec<(String, McpServerConfig)>,
-        native_slots: HashSet<String>,
-    ) -> McpReloadResult {
-        let desired: HashMap<String, McpServerConfig> = configs.into_iter().collect();
+    async fn reload_from_actor_configs(&self, configs: McpConfigEntries) -> McpReloadResult {
+        let desired: HashMap<_, _> = configs
+            .into_iter()
+            .map(|(name, config, source)| (name, (config, source)))
+            .collect();
         let removed_names: Vec<String> = self
             .servers
             .read()
@@ -8091,8 +8362,7 @@ impl McpClientManager {
         let mut added = Vec::new();
         let mut restarted = Vec::new();
         let mut unchanged = Vec::new();
-        for (name, config) in desired {
-            let native = native_slots.contains(&name);
+        for (name, (config, source)) in desired {
             let gate = self.oauth.mutation_gate(&name);
             let mutations = if let Ok(guard) = gate.try_lock() {
                 guard
@@ -8121,7 +8391,15 @@ impl McpClientManager {
             self.removal_errors.write().await.remove(&name);
             let existing = self.servers.read().await.get(&name).cloned();
             if existing.is_none() {
-                let stale_flow = self.oauth.pending.lock().unwrap().remove(&name);
+                let stale_flow = {
+                    let mut pending = self.oauth.pending.lock().unwrap();
+                    self.record_pending_ready_return(
+                        &name,
+                        pending.get(&name),
+                        reauthorize::ReadyReturnOutcome::Canceled,
+                    );
+                    pending.remove(&name)
+                };
                 if stale_flow.is_some() {
                     self.pending_oauth_urls.write().await.remove(&name);
                 }
@@ -8129,8 +8407,18 @@ impl McpClientManager {
             let (handle, is_restart) = match existing {
                 Some(handle)
                     if handle.snapshot().config == config
-                        && handle.snapshot().native_user_source == native =>
+                        && handle.snapshot().source.trusted_native() == source.trusted_native() =>
                 {
+                    if handle.snapshot().source != source {
+                        if let Err(error) = handle.set_source(source).await {
+                            failed.push(McpReloadFailure {
+                                server: name,
+                                action: "restart".into(),
+                                error,
+                            });
+                            continue;
+                        }
+                    }
                     handle.retain_configured().await;
                     match handle.snapshot().state {
                         SupervisorState::Failed | SupervisorState::Removed => (handle, true),
@@ -8151,7 +8439,7 @@ impl McpClientManager {
                     // Keep the old config until invalidation succeeds so a failed
                     // client/resource change is still detected on explicit retry.
                     if let Err(error) = handle
-                        .reconfigure_from_source(old.clone(), Some(false))
+                        .reconfigure_from_source(old.clone(), Some(McpConfigSource::Other))
                         .await
                     {
                         failed.push(McpReloadFailure {
@@ -8177,7 +8465,7 @@ impl McpClientManager {
                 }
                 None => {
                     added.push(name.clone());
-                    let handle = SupervisorHandle::connecting(config.clone());
+                    let handle = SupervisorHandle::connecting_from_source(config.clone(), source);
                     self.servers
                         .write()
                         .await
@@ -8185,9 +8473,9 @@ impl McpClientManager {
                     (handle, false)
                 }
             };
-            if handle.snapshot().native_user_source != native {
+            if handle.snapshot().source != source {
                 if let Err(error) = handle
-                    .reconfigure_from_source(config.clone(), Some(native))
+                    .reconfigure_from_source(config.clone(), Some(source))
                     .await
                 {
                     failed.push(McpReloadFailure {
@@ -8270,8 +8558,13 @@ impl McpClientManager {
         configs: Vec<(String, McpServerConfig)>,
     ) -> McpReloadResult {
         let _serial = self.reload_serial.lock().await;
-        self.reload_from_actor_configs(configs, HashSet::new())
-            .await
+        self.reload_from_actor_configs(
+            configs
+                .into_iter()
+                .map(|(name, config)| (name, config, McpConfigSource::Other))
+                .collect(),
+        )
+        .await
     }
 
     async fn remove_current_handle(&self, name: &str, removed: &SupervisorHandle) {
@@ -8770,7 +9063,7 @@ impl McpClientManager {
     /// (first-seen wins).
     fn read_all_configs(
         trusted: Option<HashMap<String, McpServerConfig>>,
-    ) -> Result<McpConfigSnapshot, String> {
+    ) -> Result<McpConfigEntries, String> {
         let environment = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect();
         let home = environment.home();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -8782,17 +9075,16 @@ impl McpClientManager {
             Some(configs) => configs,
             None => Self::read_native_mcp_config(&environment.user_config_path()?)?,
         };
-        let configs = Self::merge_config_sources(
+        Ok(Self::merge_config_sources(
             native,
             &[
-                home.join(".claude.json"),
-                home.join(".cursor/mcp.json"),
-                cwd.join(".mcp.json"),
-                home.join(".config/mcp/mcp.json"),
+                (home.join(".claude.json"), McpConfigSource::User),
+                (home.join(".cursor/mcp.json"), McpConfigSource::User),
+                (cwd.join(".mcp.json"), McpConfigSource::Other),
+                (home.join(".config/mcp/mcp.json"), McpConfigSource::User),
             ],
             &mut native_slots,
-        );
-        Ok((configs, native_slots))
+        ))
     }
 
     #[cfg(test)]
@@ -8801,19 +9093,29 @@ impl McpClientManager {
         json_paths: &[PathBuf],
     ) -> Result<Vec<(String, McpServerConfig)>, String> {
         let native = Self::read_native_mcp_config(native_path)?;
-        Ok(Self::merge_config_sources(
-            native,
-            json_paths,
-            &mut HashSet::new(),
-        ))
+        let json_paths: Vec<_> = json_paths
+            .iter()
+            .cloned()
+            .map(|path| (path, McpConfigSource::User))
+            .collect();
+        Ok(
+            Self::merge_config_sources(native, &json_paths, &mut HashSet::new())
+                .into_iter()
+                .map(|(name, config, _)| (name, config))
+                .collect(),
+        )
     }
 
     fn merge_config_sources(
-        mut seen: HashMap<String, McpServerConfig>,
-        json_paths: &[PathBuf],
+        native: HashMap<String, McpServerConfig>,
+        json_paths: &[(PathBuf, McpConfigSource)],
         native_slots: &mut HashSet<String>,
-    ) -> Vec<(String, McpServerConfig)> {
-        for path in json_paths {
+    ) -> McpConfigEntries {
+        let mut seen: HashMap<_, _> = native
+            .into_iter()
+            .map(|(name, config)| (name, (config, McpConfigSource::User)))
+            .collect();
+        for (path, source) in json_paths {
             if !path.exists() {
                 continue;
             }
@@ -8856,7 +9158,7 @@ impl McpClientManager {
                         path = %path.display(),
                         "Found MCP server config"
                     );
-                    seen.insert(name.clone(), config);
+                    seen.insert(name.clone(), (config, *source));
                 } else {
                     tracing::debug!(
                         server = %name,
@@ -8867,7 +9169,16 @@ impl McpClientManager {
             }
         }
 
-        seen.into_iter().collect()
+        seen.into_iter()
+            .map(|(name, (config, source))| {
+                let source = if native_slots.contains(&name) {
+                    McpConfigSource::TrustedNativeUser
+                } else {
+                    source
+                };
+                (name, config, source)
+            })
+            .collect()
     }
 
     /// Validate the native MCP section without connecting to any servers.
@@ -11741,6 +12052,196 @@ args = ["\u0000"]
         assert!(!server.matches_current_schema("report", &old));
     }
 
+    #[test]
+    fn source_merge_tracks_the_winning_global_or_process_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let early = dir.path().join("early.json");
+        let process = dir.path().join(".mcp.json");
+        let late = dir.path().join("late.json");
+        std::fs::write(&early, r#"{"mcpServers":{"early":{"command":"early"}}}"#).unwrap();
+        std::fs::write(
+            &process,
+            r#"{"mcpServers":{"early":{"command":"ignored"},"native":{"command":"ignored"},"process":{"command":"process"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &late,
+            r#"{"mcpServers":{"process":{"command":"ignored"},"late":{"command":"late"}}}"#,
+        )
+        .unwrap();
+        let config = McpClientManager::parse_server_entry(
+            "native",
+            &serde_json::json!({"command": "native"}),
+        )
+        .unwrap();
+        let native = HashMap::from([("native".into(), config.clone())]);
+        let mut native_slots = HashSet::from(["native".into()]);
+        let merged: HashMap<_, _> = McpClientManager::merge_config_sources(
+            native,
+            &[
+                (early, McpConfigSource::User),
+                (process, McpConfigSource::Other),
+                (late, McpConfigSource::User),
+            ],
+            &mut native_slots,
+        )
+        .into_iter()
+        .map(|(name, config, source)| (name, (config, source)))
+        .collect();
+        assert_eq!(merged["early"].1, McpConfigSource::User);
+        assert_eq!(merged["native"], (config, McpConfigSource::User));
+        assert!(
+            native_slots.is_empty(),
+            "legacy collision still downgrades native pin provenance"
+        );
+        assert_eq!(merged["process"].1, McpConfigSource::Other);
+        assert_eq!(merged["late"].1, McpConfigSource::User);
+    }
+
+    #[tokio::test]
+    async fn user_catalog_refreshes_and_dispatches_with_the_current_schema_and_source() {
+        let original = serde_json::json!({"type":"object"});
+        let revised = serde_json::json!({"type":"object", "required":["new"]});
+        let list = |schema: &Value| {
+            exchange(Ok(serde_json::json!({
+                "tools": [{"name":"report", "inputSchema":schema}]
+            })))
+        };
+        let (server, requests, _) = fake_server(vec![
+            list(&original),
+            list(&revised),
+            exchange(Ok(
+                serde_json::json!({"content":[{"type":"text", "text":"ok"}]}),
+            )),
+        ]);
+        server.list_tools().await.unwrap();
+        let changed = Arc::clone(&server.tools_changed);
+        let handle = SupervisorHandle::connected(server);
+        let manager = Arc::new(McpClientManager::new());
+        manager
+            .servers
+            .write()
+            .await
+            .insert("fixture".into(), handle.clone());
+        let definitions = manager.user_catalog_tool_definitions().await;
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].0, "fixture");
+        assert_eq!(definitions[0].1.input_schema, original);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        changed.store(true, Ordering::Release);
+        let definitions = manager.user_catalog_tool_definitions().await;
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].1.input_schema, revised);
+        let call = |schema| {
+            manager.call_user_catalog_tool_cancellable_with_schema(
+                "fixture",
+                "report",
+                serde_json::json!({"new":true}),
+                CancellationToken::new(),
+                schema,
+            )
+        };
+        assert!(
+            matches!(call(original).await, Err(McpToolCallError::Failed(message)) if message.contains("EUNAVAIL"))
+        );
+        assert_eq!(call(revised.clone()).await.unwrap(), "ok");
+        assert_eq!(requests.lock().unwrap().len(), 3);
+
+        manager.disable_server("fixture").await;
+        assert!(manager.user_catalog_tool_definitions().await.is_empty());
+        assert!(
+            matches!(call(revised.clone()).await, Err(McpToolCallError::Failed(message)) if message.contains("disabled"))
+        );
+        manager.set_disabled_servers(HashSet::new()).await;
+        let snapshot = handle.snapshot();
+        let reload = manager
+            .reload_from_actor_configs(vec![(
+                "fixture".into(),
+                snapshot.config,
+                McpConfigSource::Other,
+            )])
+            .await;
+        assert_eq!(reload.unchanged, ["fixture"]);
+        assert_eq!(handle.snapshot().epoch, snapshot.epoch);
+        assert_eq!(manager.tool_definitions().await.len(), 1);
+        assert!(manager.user_catalog_tool_definitions().await.is_empty());
+        assert!(
+            matches!(call(revised).await, Err(McpToolCallError::Failed(message)) if message == USER_CATALOG_UNAVAILABLE)
+        );
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_call_cannot_recover_after_an_equivalent_source_change() {
+        for error in [
+            TransportError::SessionExpired,
+            TransportError::Unauthorized {
+                www_authenticate: None,
+            },
+        ] {
+            let schema = serde_json::json!({"type":"object"});
+            let (failure, started) = witnessed_delayed_exchange(Err(error), 50);
+            let (server, requests, _) = fake_server_with_config(
+                vec![
+                    exchange(Ok(serde_json::json!({
+                        "tools":[{"name":"report", "inputSchema":schema}]
+                    }))),
+                    failure,
+                ],
+                McpServerConfig::Http {
+                    url: "http://127.0.0.1:1/mcp".into(),
+                    auth: HttpAuth::OAuth(OAuthConfig::default()),
+                    headers: HashMap::new(),
+                    tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
+                },
+            );
+            server.list_tools().await.unwrap();
+            *server.oauth_bearer.write().unwrap() = Some(OAuthBearer::for_test("synthetic"));
+            let handle = SupervisorHandle::connected(server);
+            let epoch = handle.snapshot().epoch;
+            let manager = Arc::new(McpClientManager::new());
+            manager
+                .servers
+                .write()
+                .await
+                .insert("fixture".into(), handle.clone());
+            let call = tokio::spawn({
+                let manager = Arc::clone(&manager);
+                async move {
+                    manager
+                        .call_user_catalog_tool_cancellable_with_schema(
+                            "fixture",
+                            "report",
+                            serde_json::json!({}),
+                            CancellationToken::new(),
+                            schema,
+                        )
+                        .await
+                }
+            });
+            assert_eq!(started.await.unwrap(), "tools/call");
+            handle.set_source(McpConfigSource::Other).await.unwrap();
+            assert!(matches!(
+                call.await.unwrap(),
+                Err(McpToolCallError::Failed(message)) if message == USER_CATALOG_UNAVAILABLE
+            ));
+            assert_eq!(
+                handle.snapshot().epoch,
+                epoch,
+                "recovery must not claim the actor"
+            );
+            assert!(handle.snapshot().is_ready());
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                2,
+                "no replay or refresh request"
+            );
+            manager.shutdown().await;
+        }
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn shared_ember_inspection_tracks_guarded_catalog_after_invalidation() {
@@ -11851,6 +12352,14 @@ args = ["\u0000"]
             .insert(SLOT.into(), handle.clone());
 
         assert_inspection(&manager, None).await;
+        assert!(manager.user_catalog_tool_definitions().await.is_empty());
+        assert!(matches!(
+            manager.call_user_catalog_tool_cancellable_with_schema(
+                SLOT, "read", serde_json::json!({}), CancellationToken::new(),
+                serde_json::json!({"type":"object"}),
+            ).await,
+            Err(McpToolCallError::Failed(message)) if message == USER_CATALOG_UNAVAILABLE
+        ));
         assert_eq!(requests.lock().unwrap().len(), 1);
         assert_eq!(manager.tool_definitions().await.len(), 2);
         assert_inspection(&manager, Some(&["read", "retired"])).await;
@@ -11860,6 +12369,7 @@ args = ["\u0000"]
             "jsonrpc": "2.0", "method": "notifications/tools/list_changed"
         }));
         assert_inspection(&manager, None).await;
+        assert!(manager.user_catalog_tool_definitions().await.is_empty());
         assert_eq!(requests.lock().unwrap().len(), 2);
         let definitions = manager.tool_definitions().await;
         assert_eq!(definitions.len(), 1);
@@ -13195,7 +13705,7 @@ for line in sys.stdin:
             }));
             let handle = SupervisorHandle::connecting(config.clone());
             let epoch = handle
-                .reconfigure_from_source(config.clone(), Some(true))
+                .reconfigure_from_source(config.clone(), Some(McpConfigSource::TrustedNativeUser))
                 .await
                 .unwrap();
             manager

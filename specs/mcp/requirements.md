@@ -1029,9 +1029,54 @@ SHALL use the existing listener acceptance and completion grace in REQ-MCP-020.
 Settings SHALL show the sign-in step separately from connection health. If
 status confirms a pending attempt but this page lacks its link, Settings SHALL
 direct the owner to finish in the original tab or wait for expiry and recheck.
-A status check SHALL NOT retrieve a link or start another attempt. When the
-receipt disappears, Settings SHALL NOT infer success from a ready connection
-alone.
+A status check SHALL NOT retrieve a link or start another attempt. When fresh
+status confirms this page's attempt ended or changed, Settings SHALL check that
+exact attempt's result rather than infer success from the connection state or
+the absence of a pending attempt. Repeated status polls SHALL NOT replace an
+in-flight result lookup for the same attempt. If the owner returns to the page or
+explicitly refreshes while a lookup is in flight, Settings SHALL revalidate once
+more after it settles before showing a result from before that refresh. A
+different pending attempt SHALL still invalidate the earlier result. The initiating page SHALL refresh on return
+(focus or becoming visible), without another click. It SHALL present the exact
+saved, failed, canceled, superseded, or unverified result on the connection row
+without displaying raw IDs. Once a refresh shows a different pending attempt,
+the earlier row result SHALL remain superseded even after the newer attempt ends.
+A verified save SHALL distinguish a connection that still needs to reconnect or a management login that has not enabled tools, and
+point the owner to any separate tool approvals rather than implying approval.
+
+THE SYSTEM SHALL expose the exact return result at
+`GET /api/mcp/servers/{name}/reauthorize/result?attempt_id=<uuid>`. This read SHALL
+require the ordinary owner channel and enforce browser-origin checks, including
+on passwordless deployments. Responses, including errors, SHALL be no-store.
+A successful response SHALL contain only `status`, with one of these values:
+
+- `saved`: the callback saved the replacement and published its connection.
+- `saved_reconnecting`: the callback saved the replacement but its connection
+  could not be published at cutover; recovery uses the replacement.
+- `saved_management`: the callback saved the management grant without enabling
+  its tools.
+- `failed`: a validated provider denial or a known pre-commit failure of the
+  owned callback.
+- `canceled`: Phoenix knows the attempt ended without saving, such as on
+  disablement or expiry.
+- `superseded`: a newer authorization displaced the pending or recorded saved
+  attempt, the callback established that it no longer owns its replacement, or a
+  different saved grant replaced its recorded save.
+- `unverified`: the exact outcome or saved grant cannot be confirmed, including
+  pending, unknown, expired, or evicted evidence and uncertain completion after
+  commit may have occurred. Once save uncertainty is known, a later cancellation
+  SHALL NOT report that the attempt ended without saving.
+
+THE SYSTEM SHALL register bounded, short-lived process-local evidence only when
+publishing a ready attempt and key it by slot and attempt ID. Only the owned
+callback, an issuer-validated denial, or a known cancellation or supersession
+may record its terminal outcome. An invalid issuer, unmatched or duplicate
+callback, or late completion SHALL NOT overwrite that outcome or another
+attempt. Before reporting a save, revalidate that the exact recorded grant is
+still saved for the slot. A failed lookup or absent grant is `unverified`, not
+a proven supersession. The result SHALL NOT disclose the attempt or grant ID,
+credentials, state, or any URL; contact the provider; or expand grant review or
+dispatch authority. It does not replace the exact-save review receipt.
 
 If protected-resource metadata cannot be discovered directly, the ready start
 MAY request only an `initialize` challenge from the exact configured endpoint,

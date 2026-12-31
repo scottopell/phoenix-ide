@@ -1179,6 +1179,9 @@ export interface RemovableGmailDesktopGrant {
   kind: 'management' | 'blocked_legacy';
 }
 
+export type McpReauthorizationResult = 'saved' | 'saved_reconnecting' | 'saved_management'
+  | 'failed' | 'canceled' | 'superseded' | 'unverified';
+
 export interface McpServerStatus {
   name: string;
   /** Lifecycle state surfaced for the panel (REQ-MCP-013, REQ-MCP-018). */
@@ -2999,6 +3002,23 @@ export const api = {
     }
     if (!resp.ok) throw new Error('Failed to start MCP sign-in');
     return resp.json();
+  },
+
+  async getMcpReauthorizationResult(name: string, attemptId: string): Promise<McpReauthorizationResult> {
+    const query = new URLSearchParams({ attempt_id: attemptId });
+    const response = await fetch(`/api/mcp/servers/${encodeURIComponent(name)}/reauthorize/result?${query}`, {
+      cache: 'no-store', signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new Error('Could not verify the MCP sign-in result');
+    const body: unknown = await response.json();
+    const status = body && typeof body === 'object' && 'status' in body ? body.status : undefined;
+    switch (status) {
+      case 'saved': case 'saved_reconnecting': case 'saved_management':
+      case 'failed': case 'canceled': case 'superseded': case 'unverified':
+        return status;
+      default:
+        throw new Error('Could not verify the MCP sign-in result');
+    }
   },
 
   async removeSavedGmailDesktopGrant(name: string, grant: RemovableGmailDesktopGrant): Promise<void> {

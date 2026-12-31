@@ -24,7 +24,7 @@ THE SYSTEM SHALL NOT load project, worktree, working-directory or
 ordinary-conversation definitions as Coordinator extensions, including
 `.mcp.json`, `.claude/`, `.agents/`, `~/.claude.json`, `~/.cursor/`,
 `~/.config/mcp/`, or the `[mcp_servers]` table of the user `config.toml` that
-ordinary conversations use. The sole exception is the exact trusted native-user
+ordinary conversations use. The exceptions are the separate live user catalog under REQ-CEXT-011 and the exact trusted native-user
 source verification for a Coordinator's pinned reference in REQ-CEXT-010; that
 source SHALL NOT be imported as an extension definition. The system SHALL NOT accept any path
 supplied by a conversation or configuration text.
@@ -65,7 +65,7 @@ WHEN both scopes define the same MCP server name or skill name
 THE SYSTEM SHALL keep the system definition and its system activation, ignore
 the user definition and any user activation of it, and log both scopes.
 
-Ember's activation MAY restrict a server to named tools. A named Coordinator's activation SHALL satisfy REQ-CEXT-009.
+Ember's activation MAY restrict a server to named tools. A named Coordinator's assistant-specific activation SHALL satisfy REQ-CEXT-009. This does not require an extension activation for the live user catalog under REQ-CEXT-011.
 
 A Coordinator's pinned native-user OAuth reference is governed by REQ-CEXT-010 and SHALL NOT be interpreted as an extension-defined server.
 
@@ -167,6 +167,8 @@ THE SYSTEM SHALL check the persisted caller's identity, enabled configuration an
 
 
 ### REQ-CEXT-010: Coordinator-Pinned Native-User OAuth References
+
+This requirement governs pinned-reference admission for Ember and for named Coordinators not following the user catalog. A named Coordinator following the user catalog uses REQ-CEXT-011 instead for ordinary user OAuth connections.
 
 THE SYSTEM MAY expose a native HTTP OAuth MCP server to a Coordinator only when
 an operator activates an exact reference in the trusted **user**
@@ -275,3 +277,14 @@ inspection.
 
 Named use SHALL satisfy REQ-CEXT-009. Result history SHALL follow the existing
 owner and explicit-read boundaries in [Named Coordinators](../named-coordinators/requirements.md).
+
+### REQ-CEXT-011: Follow the User MCP Catalog
+
+WHEN an enabled named Coordinator sets `mcp_catalog = "follow_user"` in its trusted startup entry
+THE SYSTEM SHALL allow its current transcript to discover and invoke the live enabled MCP tools from the ordinary instance manager's user-owned configuration. It SHALL use the same connection, transport, authentication, refresh and reload handling as ordinary user MCP, without per-tool enumeration or per-grant pinning for these connections. The opt-in SHALL NOT inherit connections sourced from a project, worktree, working directory, another identity's shared grant, or another manager. If an excluded connection shadows a user definition under ordinary precedence, it SHALL NOT substitute the shadowed definition.
+
+WHILE the named Coordinator follows the user catalog
+THE SYSTEM SHALL continue to offer separately admitted assistant extensions. An assistant extension's allowed name SHALL retain ownership on collision, including while unavailable; a live user connection SHALL NOT become its fallback. Legacy named native-user OAuth pins SHALL NOT participate in discovery or dispatch for the following identity. Names without this opt-in and Ember SHALL retain their existing policies.
+
+WHEN a model request uses the followed catalog
+THE SYSTEM SHALL make the full eligible catalog searchable without putting all MCP schemas in the model request. It SHALL advertise the local search tool and load at most the twenty most recent matching selected definitions from the current user turn. A search result SHALL contribute a callable schema only while its qualified name and definition match the currently eligible catalog. A retained selection SHALL NOT bypass live disablement, removal, source eligibility or a schema mismatch. Subsequent dispatch SHALL require the originating request's callable schema, the current named head, and the live eligible source. This does not impose a new policy for deciding when a model may take action.

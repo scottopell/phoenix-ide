@@ -118,7 +118,7 @@ async fn edit_recovery(
         )
         .collect();
     Ok(Json(EditRecoveryPage {
-        guidance: "These are unverified server-side candidates. Verify the workspace device:inode without following links before inspecting. If moved or mismatched, preserve both objects and locate the recorded identity. Never replay or roll back blindly. Admitted or uncertain effects fence the checkout.",
+        guidance: "These are unverified server-side candidates. Verify the workspace device:inode without following links before inspecting. If moved or mismatched, preserve both objects and locate the recorded identity. For each token also inspect possible .phoenix-observe-{token}-target and .phoenix-observe-{token}-displaced entries in that workspace; these may be retained observation links. Never unlink, replay or roll back blindly. Admitted or uncertain effects fence the checkout.",
         records, next_after,
     }))
 }

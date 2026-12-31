@@ -43,6 +43,7 @@ final class DictationJournal: @unchecked Sendable {
     private var committed: Int
     var failed: Bool { lock.withLock { failure } }
     var bytes: Int { lock.withLock { committed } }
+    var hasAudio: Bool { lock.withLock { committed > 0 || pending > 0 } }
 
     static func discover(at root: URL, owner: Owner) -> [Info] {
         let children = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
@@ -138,7 +139,10 @@ final class DictationJournal: @unchecked Sendable {
         await withCheckedContinuation { done in queue.async { done.resume() } }
     }
 
-    func discard() throws { try FileManager.default.removeItem(at: directory) }
+    func discard() throws {
+        // endSpan can still be replacing the checkpoint even for a zero-byte take.
+        try queue.sync { try FileManager.default.removeItem(at: directory) }
+    }
 
     func result(at offset: Int) throws -> Result? {
         let path = directory.appendingPathComponent("result-\(offset)")

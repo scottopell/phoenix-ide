@@ -136,6 +136,21 @@ final class TranscriptSelectionTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(last()).text.hasPrefix("release on Friday, once it is green.\n\nTag it\nTell "))
     }
 
+    func testFingerUpIncludesTheLastMotionOfTheStartHandle() throws {
+        let (controller, selection) = try show([text(Self.plan)])
+        let view = try select("release", "release", controller, selection)
+        let caret = view.caretRect(for: MarkdownTextPosition(view.selection.location))
+        let start = CGPoint(x: caret.midX, y: caret.midY)
+        let line = controller.collectionView.convert(try point("Ship", controller), to: view)
+        let target = CGPoint(x: 0, y: line.y)
+        view.beginDrag(at: start)
+        view.drag(to: line)
+        XCTAssertNotEqual(last()?.text, "Ship the release")
+        view.endDrag(at: target)
+        XCTAssertEqual(last()?.text, "Ship the release")
+        XCTAssertEqual(last()?.start, MarkdownPoint(block: 1, offset: 0))
+    }
+
     /// Touches off the handles go to the transcript: it scrolls, and links and buttons work.
     func testOnlyTheHandlesTakeTouches() throws {
         let (controller, selection) = try show([text(Self.plan)])
@@ -182,6 +197,23 @@ final class TranscriptSelectionTests: XCTestCase {
         XCTAssertEqual(view.selectedText, "Plan")
         view.selectedTextRange = nil
         guard case .cleared("m-1", 0)? = requests.last else { return XCTFail("the dock is told") }
+    }
+
+    func testFingerUpOnPinnedHandlePreservesOffscreenText() throws {
+        let line = "first " + String(repeating: "word ", count: 60) + "last"
+        let (controller, selection) = try show([text("```\n\(line)\n```")])
+        let view = try select("first", "first", controller, selection)
+        let caret = view.caretRect(for: MarkdownTextPosition(0))
+        let scroll = try XCTUnwrap(view.wideBlock(at: CGPoint(x: caret.midX, y: caret.midY)))
+        view.select(NSRange(location: 0, length: line.utf16.count))
+        scroll.contentOffset.x = 300
+        let clipped = view.caretRect(for: MarkdownTextPosition(0))
+        let point = CGPoint(x: clipped.midX, y: clipped.midY)
+        XCTAssertTrue(view.isOnHandle(point))
+        XCTAssertEqual(view.selectedText, line)
+        view.beginDrag(at: point)
+        view.endDrag(at: point)
+        XCTAssertEqual(view.selectedText, line)
     }
 
     /// With its text scrolled out of a wide block, a selection takes no touches there.

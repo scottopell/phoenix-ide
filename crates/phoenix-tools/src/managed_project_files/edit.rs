@@ -287,6 +287,7 @@ fn observe_with_pin(
     name: &CString,
     custody: &File,
     pin_name: &CString,
+    may_remain: &std::cell::Cell<bool>,
     before_pin: impl FnOnce(),
     after_pin: impl FnOnce(),
 ) -> io::Result<(std::fs::Metadata, Vec<u8>)> {
@@ -311,8 +312,13 @@ fn observe_with_pin(
         )
     } != 0
     {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            may_remain.set(true);
+        }
+        return Err(error);
     }
+    may_remain.set(true);
     let pinned = stat_at(custody, pin_name)?;
     let mut pin = ObservationPin {
         directory: custody,
@@ -321,35 +327,40 @@ fn observe_with_pin(
         inode: pinned.st_ino,
         removed: false,
     };
-    after_pin();
-    let current = stat_at(dir, name)?;
-    if pinned.st_mode & libc::S_IFMT != libc::S_IFREG
-        || pinned.st_nlink != 2
-        || pinned.st_dev != before.st_dev
-        || pinned.st_ino != before.st_ino
-        || current.st_dev != pinned.st_dev
-        || current.st_ino != pinned.st_ino
-    {
-        return Err(io::Error::other("pinned managed file changed"));
-    }
-    let file = open_at(custody, pin_name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
-    let metadata = file.metadata()?;
-    if metadata.dev() != pinned.st_dev as u64
-        || metadata.ino() != pinned.st_ino as u64
-        || !metadata.is_file()
-    {
-        return Err(io::Error::other("pinned managed file changed"));
-    }
-    validate_edit_permissions(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })?;
-    reject_extended_acl(&file)?;
-    reject_file_extended_attributes(&file)?;
-    let mut bytes = Vec::new();
-    file.take((MAX_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(io::Error::other("managed file too large"));
-    }
+    let observation = (|| -> io::Result<(std::fs::Metadata, Vec<u8>)> {
+        after_pin();
+        let current = stat_at(dir, name)?;
+        if pinned.st_mode & libc::S_IFMT != libc::S_IFREG
+            || pinned.st_nlink != 2
+            || pinned.st_dev != before.st_dev
+            || pinned.st_ino != before.st_ino
+            || current.st_dev != pinned.st_dev
+            || current.st_ino != pinned.st_ino
+        {
+            return Err(io::Error::other("pinned managed file changed"));
+        }
+        let file = open_at(custody, pin_name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+        let metadata = file.metadata()?;
+        if metadata.dev() != pinned.st_dev as u64
+            || metadata.ino() != pinned.st_ino as u64
+            || !metadata.is_file()
+        {
+            return Err(io::Error::other("pinned managed file changed"));
+        }
+        validate_edit_permissions(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })?;
+        reject_extended_acl(&file)?;
+        reject_file_extended_attributes(&file)?;
+        let mut bytes = Vec::new();
+        file.take((MAX_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(io::Error::other("managed file too large"));
+        }
+        Ok((metadata, bytes))
+    })();
     pin.remove()?;
+    may_remain.set(false);
+    let (metadata, bytes) = observation?;
     let current = stat_at(dir, name)?;
     if current.st_dev != pinned.st_dev || current.st_ino != pinned.st_ino || current.st_nlink != 1 {
         return Err(io::Error::other("observed entry binding changed"));
@@ -403,6 +414,7 @@ fn exchange_retaining_displaced_with_hook(
     replacement: &[u8],
     mut exchange_hook: impl FnMut(bool),
 ) -> EditOutcome {
+    let may_remain = std::cell::Cell::new(false);
     let prepare = || -> io::Result<(File, File, CString, CString, std::fs::Metadata)> {
         if expected.len() > MAX_FILE_BYTES
             || replacement.len() > MAX_FILE_BYTES
@@ -422,6 +434,7 @@ fn exchange_retaining_displaced_with_hook(
             &target_name,
             &custody,
             &CString::new(format!(".phoenix-observe-{token}-target")).unwrap(),
+            &may_remain,
             || {},
             || {},
         )?;
@@ -434,7 +447,14 @@ fn exchange_retaining_displaced_with_hook(
             &staged_name,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
-        )?;
+        )
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                may_remain.set(true);
+            }
+            error
+        })?;
+        may_remain.set(true);
         #[cfg(target_os = "macos")]
         let mode = libc::mode_t::try_from(metadata.mode() & 0o700)
             .map_err(|_| io::Error::other("invalid staged file mode"))?;
@@ -451,7 +471,13 @@ fn exchange_retaining_displaced_with_hook(
     };
     let (root_dir, custody, target_name, staged_name, expected_identity) = match prepare() {
         Ok(value) => value,
-        Err(error) => return EditOutcome::Refused(error),
+        Err(error) => {
+            return if may_remain.get() {
+                EditOutcome::Uncertain(error)
+            } else {
+                EditOutcome::Refused(error)
+            }
+        }
     };
     exchange_hook(false);
     if let Err(error) = private_directory(
@@ -461,7 +487,7 @@ fn exchange_retaining_displaced_with_hook(
     )
     .and_then(|_| pinned_root(root, identity).map(|_| ()))
     {
-        return EditOutcome::Refused(error);
+        return EditOutcome::Uncertain(error);
     }
     if let Err(error) = exchange(&custody, &staged_name, &root_dir, &target_name) {
         return EditOutcome::Uncertain(error);
@@ -487,6 +513,7 @@ fn exchange_retaining_displaced_with_hook(
         &staged_name,
         &custody,
         &CString::new(format!(".phoenix-observe-{token}-displaced")).unwrap(),
+        &may_remain,
         || {},
         || {},
     );
@@ -509,7 +536,7 @@ fn exchange_retaining_displaced_with_hook(
             return EditOutcome::Uncertain(io::Error::other("recovery entry binding changed"));
         }
     }
-    let conflict = bytes != expected;
+    let conflict = bytes != expected || actual.mode() & 0o700 != expected_identity.mode() & 0o700;
     if let Err(error) = private_directory(
         workspace,
         workspace_identity,
@@ -582,6 +609,7 @@ mod tests {
             &target,
             &custody,
             &pin,
+            &std::cell::Cell::new(false),
             || {},
             || {
                 std::fs::rename(root.join("target"), workspace.path().join("saved")).unwrap();
@@ -597,6 +625,38 @@ mod tests {
             std::fs::read(workspace.path().join("saved")).unwrap(),
             b"old"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn observation_pin_cleanup_failure_reports_possible_residue() {
+        let (workspace, root, identity) = fixture();
+        let custody = File::open(workspace.path()).unwrap();
+        let dir = pinned_root(&root, &identity).unwrap();
+        let pin = CString::new(".phoenix-observe-test-target").unwrap();
+        let may_remain = std::cell::Cell::new(false);
+        let result = observe_with_pin(
+            &dir,
+            &leaf("target").unwrap(),
+            &custody,
+            &pin,
+            &may_remain,
+            || {},
+            || {
+                std::fs::rename(
+                    workspace.path().join(".phoenix-observe-test-target"),
+                    workspace.path().join("saved-pin"),
+                )
+                .unwrap()
+            },
+        );
+        assert!(result.is_err());
+        assert!(may_remain.get());
+        assert_eq!(
+            std::fs::read(workspace.path().join("saved-pin")).unwrap(),
+            b"old"
+        );
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
     }
 
     #[cfg(target_os = "macos")]
@@ -620,6 +680,7 @@ mod tests {
                 &target,
                 &custody,
                 &pin,
+                &std::cell::Cell::new(false),
                 || {
                     std::fs::rename(root.join("target"), workspace.path().join("saved")).unwrap();
                     std::fs::rename(&crossing, root.join("target")).unwrap();
@@ -1023,16 +1084,87 @@ mod tests {
                     b"old"
                 );
             } else {
-                assert!(matches!(outcome, EditOutcome::Refused(_)));
+                assert!(matches!(outcome, EditOutcome::Uncertain(_)));
                 assert_eq!(
                     std::fs::read(moved.join("checkout/target")).unwrap(),
                     b"old"
+                );
+                assert_eq!(
+                    std::fs::read(moved.join(".phoenix-edit-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"))
+                        .unwrap(),
+                    b"new"
                 );
             }
             assert!(!workspace
                 .join(".phoenix-edit-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
                 .exists());
         }
+    }
+
+    #[test]
+    fn existing_staging_name_is_uncertain_and_preserved() {
+        let (workspace, root, identity) = fixture();
+        let metadata = workspace.path().metadata().unwrap();
+        let workspace_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let staged = workspace
+            .path()
+            .join(".phoenix-edit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        std::fs::write(&staged, b"retained").unwrap();
+        let outcome = exchange_retaining_displaced(
+            workspace.path(),
+            &root,
+            &identity,
+            &workspace_identity,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "target",
+            b"old",
+            b"new",
+        );
+        assert!(matches!(outcome, EditOutcome::Uncertain(_)));
+        assert_eq!(std::fs::read(staged).unwrap(), b"retained");
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn crossing_owner_mode_change_is_conflict() {
+        let (workspace, root, identity) = fixture();
+        std::fs::set_permissions(root.join("target"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let metadata = workspace.path().metadata().unwrap();
+        let workspace_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let outcome = exchange_retaining_displaced_with_hook(
+            workspace.path(),
+            &root,
+            &identity,
+            &workspace_identity,
+            "dddddddddddddddddddddddddddddddd",
+            "target",
+            b"old",
+            b"new",
+            |after| {
+                if !after {
+                    std::fs::set_permissions(
+                        root.join("target"),
+                        std::fs::Permissions::from_mode(0o644),
+                    )
+                    .unwrap();
+                }
+            },
+        );
+        assert!(matches!(outcome, EditOutcome::Exchanged { conflict: true }));
+        assert_eq!(
+            std::fs::read(
+                workspace
+                    .path()
+                    .join(".phoenix-edit-dddddddddddddddddddddddddddddddd")
+            )
+            .unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            root.join("target").metadata().unwrap().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]

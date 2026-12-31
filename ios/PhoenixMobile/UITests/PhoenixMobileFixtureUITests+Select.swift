@@ -26,7 +26,7 @@ extension PhoenixMobileFixtureUITests {
     }
 
     /// Presses the heading, then drags its end handle.
-    private func dragFromTheHeading(to end: XCUICoordinate, hold: TimeInterval = 0.3) {
+    private func dragFromTheHeading(to end: @autoclosure () -> XCUICoordinate, hold: TimeInterval = 0.3) {
         let heading = block("Rollout")
         beginning(heading).press(forDuration: 0.8)
         XCTAssertTrue(app.menuItems["Copy"].appears(within: 5), "the edit menu is shown")
@@ -35,7 +35,7 @@ extension PhoenixMobileFixtureUITests {
         let word = heading.frame
         let handle = app.coordinate(withNormalizedOffset: .zero)
             .withOffset(CGVector(dx: word.minX + 78, dy: word.maxY + 2))
-        handle.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: hold)
+        handle.press(forDuration: 0.1, thenDragTo: end(), withVelocity: .slow, thenHoldForDuration: hold)
     }
 
     func testTheHandlesSelectAcrossBlocks() {
@@ -49,12 +49,18 @@ extension PhoenixMobileFixtureUITests {
         XCTAssertTrue(app.menuItems["Add note"].exists)
     }
 
+    private func transcriptBottom() -> XCUICoordinate {
+        // Selecting brings up the dock. Measure the visible edge after it appears.
+        let dock = element("noteDock")
+        XCTAssertTrue(dock.appears(within: 5))
+        return app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: app.frame.midX, dy: dock.frame.minY - 6))
+    }
+
     /// A handle held at the edge brings the rest of the message into view.
     func testAHandleHeldAtTheEdgeScrolls() {
         launchSelecting()
-        dragFromTheHeading(
-            to: app.coordinate(withNormalizedOffset: .zero)
-                .withOffset(CGVector(dx: 200, dy: app.frame.height * 0.79)), hold: 2)
+        dragFromTheHeading(to: transcriptBottom(), hold: 2)
         attachScreenshot(named: "select-3-edge")
         XCTAssertTrue(block("Step 8").isHittable, "the transcript scrolled")
         XCTAssertTrue(element("noteDock").exists)

@@ -939,6 +939,10 @@ pub trait ToolExecutor: Send + Sync {
         None
     }
 
+    fn follows_user_mcp_catalog(&self) -> bool {
+        false
+    }
+
     /// Check the named prompt still belongs to the current transcript.
     async fn require_current_named_coordinator(&self) -> Result<(), String> {
         Err("Named Coordinator requires a named tool executor".into())
@@ -1939,6 +1943,10 @@ impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
         (**self).coordinator_user_skills_home()
     }
 
+    fn follows_user_mcp_catalog(&self) -> bool {
+        (**self).follows_user_mcp_catalog()
+    }
+
     async fn require_current_named_coordinator(&self) -> Result<(), String> {
         (**self).require_current_named_coordinator().await
     }
@@ -1953,7 +1961,8 @@ impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
 // ============================================================================
 
 use crate::db::Database;
-use crate::tools::{ToolRegistry, WritingConversationTools};
+use crate::tools::{Tool as _, ToolRegistry, WritingConversationTools};
+use phoenix_core::domain::tool_discovery::{tool_search_definition, TOOL_SEARCH_NAME};
 use phoenix_llm::ModelRegistry;
 use std::sync::Arc;
 
@@ -4346,7 +4355,7 @@ impl PrivateProjectToolExecutor {
                     || !managed_read_authorized(&authority, registration.dispatched_authority.as_ref(), manager.db().workflow_repository().adopted_direct_turn_attempt_is_active(phoenix_workflow::TurnAuthorityId(registration.turn_id), &authority).await.map_err(|error| error.to_string())?) {
                     return Err("private Project attempt was stopped or reclaimed; recovery result discarded".into());
                 }
-                let mut result = String::from("Recovery candidates are server-side, not verified paths. Verify each workspace device:inode without following links before inspecting. If moved or mismatched, preserve both objects and locate the recorded identity; do not replay or roll back. Admitted or uncertain effects fence the checkout.\n");
+                let mut result = String::from("Recovery candidates are server-side, not verified paths. Verify each workspace device:inode without following links before inspecting. If moved or mismatched, preserve both objects and locate the recorded identity; do not replay or roll back. Also inspect possible .phoenix-observe-<token>-target and .phoenix-observe-<token>-displaced entries in that workspace; never unlink blindly. Admitted or uncertain effects fence the checkout.\n");
                 for (sequence, token, workspace, identity, leaf, outcome) in &rows {
                     use std::fmt::Write as _;
                     writeln!(result, "sequence {sequence}: {outcome}, checkout leaf {leaf:?}, workspace identity {identity}, candidate {workspace}/.phoenix-edit-{token}").map_err(|error| error.to_string())?;
@@ -4399,7 +4408,7 @@ impl PrivateProjectToolExecutor {
                             }
                             let edit = repository.managed_edit_blocker(&identity).await.map_err(|error| format!("creation not admitted; unable to inspect edit custody: {error}"))?;
                             return Err(match edit {
-                                Some((prior_token, prior_workspace, prior_identity, prior_outcome)) => format!("creation not admitted: prior edit {prior_token} is {prior_outcome}. Recovery candidate on the server: {prior_workspace}/.phoenix-edit-{prior_token}; verify workspace device:inode {prior_identity} without following links before inspecting. If moved or mismatched, preserve evidence and locate that identity; do not retry or roll back."),
+                                Some((prior_token, prior_workspace, prior_identity, prior_outcome)) => format!("creation not admitted: prior edit {prior_token} is {prior_outcome}. Recovery candidates on the server: {prior_workspace}/.phoenix-edit-{prior_token} and possible .phoenix-observe-{prior_token}-target and .phoenix-observe-{prior_token}-displaced in that workspace; do not unlink blindly; verify workspace device:inode {prior_identity} without following links before inspecting. If moved or mismatched, preserve evidence and locate that identity; do not retry or roll back."),
                                 None => "creation not admitted: authority changed or another managed effect blocks this checkout; inspection alone does not permit retry".into(),
                             }.into());
                         }
@@ -4486,7 +4495,7 @@ impl PrivateProjectToolExecutor {
                         if !admitted {
                             let blocker = repository.managed_edit_blocker(&identity).await.map_err(|error| format!("edit not admitted; cannot inspect custody: {error}"))?;
                             if let Some((prior_token, prior_workspace, prior_identity, prior_outcome)) = blocker {
-                                return Err(format!("edit not admitted: prior effect {prior_token} is {prior_outcome}. Recovery candidate on the server: {prior_workspace}/.phoenix-edit-{prior_token}; verify workspace device:inode {prior_identity} without following links before inspecting. If moved or mismatched, preserve evidence and locate that identity; do not retry or roll back.").into());
+                                return Err(format!("edit not admitted: prior effect {prior_token} is {prior_outcome}. Recovery candidates on the server: {prior_workspace}/.phoenix-edit-{prior_token} and possible .phoenix-observe-{prior_token}-target and .phoenix-observe-{prior_token}-displaced in that workspace; do not unlink blindly; verify workspace device:inode {prior_identity} without following links before inspecting. If moved or mismatched, preserve evidence and locate that identity; do not retry or roll back.").into());
                             }
                             let create = repository.managed_file_effect_blocker(&identity, &conversation_id, phoenix_workflow::TurnAuthorityId(turn.0), &tool_use_id, &args.name).await.map_err(|error| format!("edit not admitted; unable to inspect creation custody: {error}"))?;
                             return Err(match create {
@@ -4498,7 +4507,7 @@ impl PrivateProjectToolExecutor {
                             custody.established(repository.settle_managed_edit_authoritative(&token, phoenix_db::workflow::ManagedEditOutcome::Refused("cancelled before dispatch")).await)?;
                             return Err("edit cancelled before dispatch; no edit occurred".into());
                         }
-                        let recovery = format!("{workspace}/.phoenix-edit-{token} (workspace device:inode {workspace_identity}; verify identity without following links before inspection)");
+                        let recovery = format!("{workspace}/.phoenix-edit-{token}, and possible observation links {workspace}/.phoenix-observe-{token}-target and {workspace}/.phoenix-observe-{token}-displaced (workspace device:inode {workspace_identity}; verify identity without following links before inspection; never unlink blindly)");
                         let work_workspace = workspace.clone();
                         let work_path = path.clone();
                         let work_token = token.clone();
@@ -4511,7 +4520,7 @@ impl PrivateProjectToolExecutor {
                             Ok(None) => (phoenix_db::workflow::ManagedEditOutcome::Refused("cancelled before filesystem dispatch"), Some("edit cancelled before dispatch; no edit occurred".to_owned())),
                             Ok(Some(EditOutcome::Refused(error))) => (phoenix_db::workflow::ManagedEditOutcome::Refused("filesystem refused before exchange"), Some(format!("edit refused before exchange: {error}"))),
                             Ok(Some(EditOutcome::Exchanged { conflict: false })) => (phoenix_db::workflow::ManagedEditOutcome::Exchanged, None),
-                            Ok(Some(EditOutcome::Exchanged { conflict: true })) => (phoenix_db::workflow::ManagedEditOutcome::Conflict("displaced object differed from expected"), Some(format!("edit conflict: proposed file is installed with owner-only permissions (original owner permission bits retained); displaced object retained on the server at {recovery}. Do not overwrite either version; inspect safely without following links and reconcile manually."))),
+                            Ok(Some(EditOutcome::Exchanged { conflict: true })) => (phoenix_db::workflow::ManagedEditOutcome::Conflict("displaced object content or owner mode differed from expected"), Some(format!("edit conflict: proposed file is installed with owner-only permissions (original owner permission bits retained); displaced object retained on the server at {recovery}. Do not overwrite either version; inspect safely without following links and reconcile manually."))),
                             Ok(Some(EditOutcome::Uncertain(error))) => (phoenix_db::workflow::ManagedEditOutcome::Uncertain("filesystem outcome uncertain"), Some(format!("edit outcome uncertain: {error}; recovery candidate: {recovery}. If identity mismatches or the workspace moved, preserve both objects and locate the recorded identity; do not retry or roll back."))),
                             Err(error) => (phoenix_db::workflow::ManagedEditOutcome::Uncertain("filesystem worker failed"), Some(format!("edit outcome uncertain: {error}; recovery candidate: {recovery}. If identity mismatches or the workspace moved, preserve both objects and locate the recorded identity; do not retry or roll back."))),
                         };
@@ -4567,13 +4576,25 @@ struct NamedCoordinatorToolExecutor {
     product_id: phoenix_core::domain::product_conversation::ProductConversationId,
     transcript_id: String,
     name: String,
+    user_mcp_catalog: Option<Arc<crate::tools::mcp::McpClientManager>>,
     extensions: Option<crate::coordinator_extensions::CoordinatorExtensions>,
 }
 
 impl NamedCoordinatorToolExecutor {
+    fn owns_extension_tool(&self, name: &str) -> bool {
+        self.extensions
+            .as_ref()
+            .is_some_and(|extensions| extensions.owns_extension_tool(name))
+    }
+
     async fn require_current(&self) -> Result<(), String> {
         if self.activation.named_instructions(&self.name).is_none() {
             return Err("Named Coordinator is disabled or not configured".into());
+        }
+        if self.activation.follows_user_mcp_catalog(&self.name) != self.user_mcp_catalog.is_some() {
+            return Err(
+                "Named Coordinator MCP catalog mode does not match startup configuration".into(),
+            );
         }
         if !self
             .db
@@ -4599,7 +4620,7 @@ impl NamedCoordinatorToolExecutor {
             Vec::new()
         };
         for definition in &mut definitions {
-            definition.defer_loading = false;
+            definition.defer_loading = self.user_mcp_catalog.is_some();
         }
         if self
             .activation
@@ -4608,6 +4629,14 @@ impl NamedCoordinatorToolExecutor {
         {
             use named_observations::MemoryTool;
             definitions.extend(MemoryTool::ALL.map(MemoryTool::definition));
+        }
+        if let Some(manager) = &self.user_mcp_catalog {
+            definitions.push(tool_search_definition());
+            append_live_mcp_definitions(
+                &mut definitions,
+                manager.user_catalog_tool_definitions().await,
+                |name| self.owns_extension_tool(name),
+            );
         }
         if definitions.is_empty() {
             return definitions;
@@ -4627,13 +4656,18 @@ impl NamedCoordinatorToolExecutor {
                 "EUNAVAIL: tool is unavailable under the current Named Coordinator policy",
             ))
         };
-        if ctx.conversation_id != self.transcript_id {
+        if ctx.conversation_id != self.transcript_id || self.require_current().await.is_err() {
             return unavailable();
         }
-        if let Some(tool) = named_observations::MemoryTool::for_name(&name) {
-            if self.require_current().await.is_err() {
+        if name == TOOL_SEARCH_NAME {
+            if self.user_mcp_catalog.is_none()
+                || expected_schema.as_ref() != Some(&tool_search_definition().input_schema)
+            {
                 return unavailable();
             }
+            return Some(crate::tools::ToolSearch.run(input, ctx).await);
+        }
+        if let Some(tool) = named_observations::MemoryTool::for_name(&name) {
             return Some(
                 tool.execute(
                     self,
@@ -4645,13 +4679,24 @@ impl NamedCoordinatorToolExecutor {
                 .await,
             );
         }
-        let Some(extensions) = &self.extensions else {
+        let Some(expected_schema) = expected_schema.as_ref() else {
             return unavailable();
         };
-        if self.require_current().await.is_err() {
-            return unavailable();
-        }
-        let Some(tool) = extensions.resolve(&name, expected_schema.as_ref()).await else {
+        let resolved = match &self.user_mcp_catalog {
+            Some(manager) if !self.owns_extension_tool(&name) => {
+                crate::tools::mcp::create_user_catalog_mcp_tool_by_name_with_schema(
+                    manager,
+                    &name,
+                    Some(expected_schema),
+                )
+                .await
+            }
+            _ => match &self.extensions {
+                Some(extensions) => extensions.resolve(&name, Some(expected_schema)).await,
+                None => None,
+            },
+        };
+        let Some(tool) = resolved else {
             return unavailable();
         };
         // Live discovery can wait on MCP state; recheck the head at dispatch.
@@ -4783,8 +4828,9 @@ impl ToolRegistryExecutor {
         product_id: phoenix_core::domain::product_conversation::ProductConversationId,
         transcript_id: String,
         name: String,
+        user_mcp_catalog: Option<Arc<crate::tools::mcp::McpClientManager>>,
     ) -> Self {
-        let extensions = activation.bind(&product_id);
+        let extensions = activation.bind_named(&product_id, &name);
         Self {
             policy: ToolExecutionPolicy::Named(Box::new(NamedCoordinatorToolExecutor {
                 db,
@@ -4792,6 +4838,7 @@ impl ToolRegistryExecutor {
                 product_id,
                 transcript_id,
                 name,
+                user_mcp_catalog,
                 extensions,
             })),
         }
@@ -5012,6 +5059,15 @@ impl ToolExecutor for ToolRegistryExecutor {
             #[cfg(unix)]
             ToolExecutionPolicy::ManagedProject(_) => None,
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
+        }
+    }
+
+    fn follows_user_mcp_catalog(&self) -> bool {
+        match &self.policy {
+            ToolExecutionPolicy::Named(executor) => {
+                executor.activation.follows_user_mcp_catalog(&executor.name)
+            }
+            _ => false,
         }
     }
 
@@ -5275,26 +5331,7 @@ impl ToolExecutor for RegistryToolExecutor {
         // Built-in names are checked to prevent shadowing; MCP full names
         // are also tracked to detect cross-server collisions.
         if let Some(ref manager) = self.mcp_manager {
-            let mut seen_names: std::collections::HashSet<String> =
-                defs.iter().map(|d| d.name.clone()).collect();
-
-            for (server_name, tool_def) in manager.tool_definitions().await {
-                let full_name = format!("{server_name}__{}", tool_def.name);
-                if seen_names.contains(&full_name) {
-                    tracing::debug!(
-                        tool = %full_name,
-                        "MCP tool name conflicts with existing tool, skipping"
-                    );
-                    continue;
-                }
-                seen_names.insert(full_name.clone());
-                defs.push(phoenix_llm::ToolDefinition {
-                    name: full_name,
-                    description: tool_def.description,
-                    input_schema: tool_def.input_schema,
-                    defer_loading: true,
-                });
-            }
+            append_live_mcp_definitions(&mut defs, manager.tool_definitions().await, |_| false);
         }
 
         if let Some(ref extensions) = self.coordinator_extensions {
@@ -5336,12 +5373,98 @@ impl ToolExecutor for RegistryToolExecutor {
     }
 }
 
+fn append_live_mcp_definitions(
+    definitions: &mut Vec<phoenix_llm::ToolDefinition>,
+    catalog: Vec<(String, phoenix_mcp::McpToolDef)>,
+    is_reserved: impl Fn(&str) -> bool,
+) {
+    let mut seen: std::collections::HashSet<String> = definitions
+        .iter()
+        .map(|definition| definition.name.clone())
+        .collect();
+    for (server, tool) in catalog {
+        let name = format!("{server}__{}", tool.name);
+        if is_reserved(&name) || !seen.insert(name.clone()) {
+            tracing::debug!(tool = %name, "MCP tool name conflicts with existing tool, skipping");
+            continue;
+        }
+        definitions.push(phoenix_llm::ToolDefinition {
+            name,
+            description: tool.description,
+            input_schema: tool.input_schema,
+            defer_loading: true,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tool_registry_executor_tests {
     use super::*;
     use crate::tools::{Tool, ToolContext, ToolOutput};
     use async_trait::async_trait;
     use serde_json::{json, Value};
+
+    #[test]
+    fn live_catalog_preserves_reserved_names_and_keeps_other_tools_deferred() {
+        let definition = |tool: &str, source: &str| {
+            (
+                "same-server".to_owned(),
+                phoenix_mcp::McpToolDef {
+                    name: tool.to_owned(),
+                    description: source.to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                },
+            )
+        };
+        let mut definitions = vec![tool_search_definition()];
+        append_live_mcp_definitions(
+            &mut definitions,
+            vec![
+                definition("offline_extension", "must not replace the extension"),
+                definition("ordinary", "first ordinary tool"),
+                definition("ordinary", "duplicate ordinary tool"),
+            ],
+            |name| name == "same-server__offline_extension",
+        );
+        assert_eq!(definitions.len(), 2);
+        assert_eq!(definitions[0].name, TOOL_SEARCH_NAME);
+        assert_eq!(definitions[1].name, "same-server__ordinary");
+        assert_eq!(definitions[1].description, "first ordinary tool");
+        assert!(definitions[1].defer_loading);
+    }
+
+    #[tokio::test]
+    async fn named_executor_rejects_a_catalog_manager_without_startup_opt_in() {
+        let named = crate::named_coordinators::NamedCoordinators::parse(
+            r#"
+version = 1
+[coordinators.helper]
+enabled = true
+instructions = "Use only approved extension tools."
+"#,
+        )
+        .unwrap();
+        let executor = Arc::new(ToolRegistryExecutor::named_coordinator(
+            Database::open_in_memory().await.unwrap(),
+            crate::coordinator_extensions::ExtensionRuntime::with_named_instructions_for_test(
+                named,
+            ),
+            phoenix_core::domain::product_conversation::ProductConversationId::parse(
+                "named-product",
+            )
+            .unwrap(),
+            "transcript".into(),
+            "helper".into(),
+            Some(Arc::new(crate::tools::mcp::McpClientManager::new())),
+        ));
+        assert!(!executor.follows_user_mcp_catalog());
+        assert!(executor
+            .require_current_named_coordinator()
+            .await
+            .unwrap_err()
+            .contains("catalog mode"));
+        assert!(executor.definitions().await.is_empty());
+    }
 
     struct NamedMarker(&'static str);
 

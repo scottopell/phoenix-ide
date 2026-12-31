@@ -16,7 +16,7 @@ private final class CaptureBuffer: @unchecked Sendable {
         }
     }
 
-    var level: Float { lock.withLock { pcm.peak } }
+    func readMeter() -> DictationPCM.Reading { lock.withLock { pcm.readMeter() } }
     func finish() {
         lock.withLock {
             guard !closed else { return }
@@ -28,13 +28,21 @@ private final class CaptureBuffer: @unchecked Sendable {
 }
 
 @MainActor
-final class DictationCapture {
+protocol DictationInput: AnyObject {
+    var running: Bool { get }
+    func start() throws
+    func readMeter() -> DictationPCM.Reading
+    func stop()
+}
+
+@MainActor
+final class DictationCapture: DictationInput {
     private let audio = AVAudioSession.sharedInstance()
     private let engine = AVAudioEngine()
     private let buffer: CaptureBuffer
     init(journal: DictationJournal) { buffer = CaptureBuffer(journal: journal) }
     private var tapped = false
-    var level: Float { buffer.level }
+    func readMeter() -> DictationPCM.Reading { buffer.readMeter() }
     var running: Bool { engine.isRunning }
 
     func start() throws {
