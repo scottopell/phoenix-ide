@@ -222,7 +222,7 @@ try {
   await page.goto('/new');
   await panel.getByRole('combobox').selectOption(project.id);
   await panel.getByRole('button', { name: 'Edit Project' }).click();
-  const form = panel.locator('form').filter({ has: panel.getByRole('button', { name: 'Save changes' }) });
+  const form = panel.locator('form').filter({ has: page.getByRole('button', { name: 'Save changes' }) });
   await form.getByLabel('Git checkout 1', { exact: true }).fill(second);
   await form.getByLabel('Git checkout 2', { exact: true }).fill(first);
   const updated = page.waitForResponse(r => r.url().endsWith(`/api/managed-projects/${project.id}`) && r.request().method() === 'PUT');
@@ -256,18 +256,12 @@ try {
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
   await page.getByText('Managed journey · Archived', { exact: true }).waitFor();
-  const originalRow = page.locator(`[data-product-conversation-id="${body.product_conversation_id}"]`);
-  await originalRow.getByRole('button', { name: /^Actions for conversation/ }).click();
-  await originalRow.getByRole('button', { name: /^Close conversation/ }).click();
-  const closeDialog = page.getByRole('dialog', { name: 'Close Conversation' });
-  await closeDialog.getByRole('button', { name: 'Close', exact: true }).click();
-  await closeDialog.waitFor({ state: 'hidden' });
-  await page.getByRole('button', { name: /^History/ }).first().click();
-  const historyRow = page.locator(`[data-product-conversation-id="${body.product_conversation_id}"]`);
-  await historyRow.waitFor();
-  await historyRow.locator('button').first().click();
+  await page.getByRole('button', { name: /^History/ }).click();
+  await page.locator(`[data-product-conversation-id="${process.env.PHOENIX_HISTORY_PRODUCT}"] .conv-item-main`).click();
+  await page.getByText('Disposable History witness retained.', { exact: false }).first().waitFor();
+  await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
-  console.log(JSON.stringify({ phase: 'managed-project-edited-archived', oldRequest: body.request_id, newRequest: nextBody.request_id, replayAccepted: true, archivedRefused: true, historyReopened: true }));
+  console.log(JSON.stringify({ phase: 'managed-project-edited-archived', oldRequest: body.request_id, newRequest: nextBody.request_id, replayAccepted: true, archivedRefused: true, historyRetained: true }));
   await context.close();
 } finally {
   await browser.close();

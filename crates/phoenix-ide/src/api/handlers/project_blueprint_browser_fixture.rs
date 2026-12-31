@@ -10971,6 +10971,7 @@ async fn managed_project_real_browser_first_response() {
     let db = db.with_qualification_composition_parent(&parent).unwrap();
     #[cfg(target_os = "macos")]
     let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    let history_product = seed_disposable_history(&db, &root).await;
     let provider = std::sync::Arc::new(ManagedJourneyLlm {
         expected_read: "second sentinel",
         ..Default::default()
@@ -11040,6 +11041,7 @@ async fn managed_project_real_browser_first_response() {
         .env("PHOENIX_PROJECT_GIT_ROOT", &first)
         .env("PHOENIX_PROJECT_GIT_ROOT_TWO", &second)
         .env("PHOENIX_PROJECT_SHARED_ROOT", &shared)
+        .env("PHOENIX_HISTORY_PRODUCT", &history_product)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -11488,6 +11490,11 @@ async fn managed_project_real_browser_first_response() {
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .find(|value| value["phase"] == "managed-project-edited-archived")
         .expect("multi-root lifecycle witness");
+    assert_eq!(lifecycle["historyRetained"], true);
+    assert_eq!(
+        std::fs::read_to_string(root.join("disposable-history-workspace/retained")).unwrap(),
+        "disposable history workspace"
+    );
     for (key, expected) in [
         ("oldRequest", vec![&first, &second, &shared]),
         ("newRequest", vec![&second, &first, &shared]),
@@ -11613,6 +11620,41 @@ async fn managed_project_real_browser_first_response() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn seed_disposable_history(db: &phoenix_db::Database, root: &std::path::Path) -> String {
+    let workspace = root.join("disposable-history-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("retained"), "disposable history workspace").unwrap();
+    let conversation = db
+        .create_conversation(
+            "disposable-history",
+            "disposable-history",
+            workspace.to_str().unwrap(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    db.add_message(
+        "disposable-history-message",
+        &conversation.id,
+        &phoenix_db::MessageContent::user("Disposable History witness retained."),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    db.finish_rerunnable_close(
+        &conversation.product_conversation_id,
+        &conversation.id,
+        "Disposable History witness retained.",
+    )
+    .await
+    .unwrap();
+    conversation.product_conversation_id.as_str().to_owned()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn managed_single_project_real_browser() {
@@ -11677,6 +11719,7 @@ async fn managed_single_project_real_browser() {
     let db = db.with_qualification_composition_parent(&parent).unwrap();
     #[cfg(target_os = "macos")]
     let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    let history_product = seed_disposable_history(&db, &root).await;
     let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
     let mut state =
         super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
@@ -11704,6 +11747,7 @@ async fn managed_single_project_real_browser() {
         )
         .env("PHOENIX_PROJECT_GIT_ROOT", &source)
         .env("PHOENIX_PROJECT_ALTERNATE_ROOT", &alternate)
+        .env("PHOENIX_HISTORY_PRODUCT", &history_product)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -11881,6 +11925,11 @@ async fn managed_single_project_real_browser() {
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .find(|value| value["phase"] == "single-project-edited-archived")
         .expect("single lifecycle witness");
+    assert_eq!(lifecycle["historyRetained"], true);
+    assert_eq!(
+        std::fs::read_to_string(root.join("disposable-history-workspace/retained")).unwrap(),
+        "disposable history workspace"
+    );
     for (key, expected) in [("oldRequest", &source), ("newRequest", &alternate)] {
         let captured: Vec<(String, String)> = sqlx::query_as(
             "SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal",

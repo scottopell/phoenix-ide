@@ -435,12 +435,6 @@ export function ConversationList({
     }
     return { rows: [...working, ...other], workingCount: working.length };
   }, [monitoredSplit.monitored, showMonitoredActivity]);
-  const displayProductList = useMemo(
-    () => (monitoredExpanded
-      ? [...monitoredRows, ...monitoredSplit.own]
-      : monitoredSplit.own),
-    [monitoredExpanded, monitoredRows, monitoredSplit.own],
-  );
   const monitoredCount = monitoredRows.length;
   const projectGroups = useMemo(() => {
     const lookup = new Map(managedMembers.map(member => [member.product_conversation_id, member]));
@@ -455,6 +449,10 @@ export function ConversationList({
     }
     return { groups, ungrouped };
   }, [managedMembers, monitoredSplit.own, showArchived]);
+  const displayProductList = useMemo(() => {
+    const own = [...projectGroups.groups.values()].flatMap(group => group.rows).concat(projectGroups.ungrouped);
+    return monitoredExpanded ? [...monitoredRows, ...own] : own;
+  }, [monitoredExpanded, monitoredRows, projectGroups]);
 
   useLayoutEffect(() => {
     if (expandedId && !menuRef.current) setExpandedId(null);

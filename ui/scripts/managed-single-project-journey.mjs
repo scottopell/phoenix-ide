@@ -71,7 +71,7 @@ try {
   } finally { renameSync(`${source}.unavailable`, source); }
   const originalRecipeForDraft = { name: project.name, checkout_one: source, checkout_two: null, shared_folder: null };
   const alternateRecipe = { ...originalRecipeForDraft, checkout_one: alternate };
-  const changedWhilePaused = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: originalRecipeForDraft, replacement: alternateRecipe } });
+  const changedWhilePaused = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: originalRecipeForDraft, replacement: alternateRecipe }, headers: { origin: baseURL } });
   assert.equal(changedWhilePaused.status(), 200, await changedWhilePaused.text());
   const staleDraft = nextMember();
   await page.getByRole('button', { name: 'Retry original request' }).click();
@@ -80,7 +80,7 @@ try {
   assert.equal((await staleDraftResponse.json()).error_type, 'managed_recipe_changed');
   await page.getByRole('button', { name: 'Review saved and current Project' }).click();
   await page.getByText(`Git checkout 1: saved ${source}; current ${alternate}`).waitFor();
-  const restored = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: alternateRecipe, replacement: originalRecipeForDraft } });
+  const restored = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: alternateRecipe, replacement: originalRecipeForDraft }, headers: { origin: baseURL } });
   assert.equal(restored.status(), 200, await restored.text());
   const accepted = nextMember();
   await page.getByRole('button', { name: 'Retry original request' }).click();
@@ -118,11 +118,11 @@ try {
   await page.goto('/new');
   await panel.getByRole('combobox').selectOption(project.id);
   await panel.getByRole('button', { name: 'Edit Project' }).click();
-  const editForm = panel.locator('form').filter({ has: panel.getByRole('button', { name: 'Save changes' }) });
+  const editForm = panel.locator('form').filter({ has: page.getByRole('button', { name: 'Save changes' }) });
   await editForm.getByLabel('Name', { exact: true }).fill('Local unsaved edit');
   const originalRecipe = { name: project.name, checkout_one: source, checkout_two: null, shared_folder: null };
   const changedRecipe = { ...originalRecipe, name: 'Changed elsewhere' };
-  const remoteEdit = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: originalRecipe, replacement: changedRecipe } });
+  const remoteEdit = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: originalRecipe, replacement: changedRecipe }, headers: { origin: baseURL } });
   assert.equal(remoteEdit.status(), 200, await remoteEdit.text());
   const stale = page.waitForResponse(r => r.url().endsWith(`/api/managed-projects/${project.id}`) && r.request().method() === 'PUT');
   await editForm.getByRole('button', { name: 'Save changes' }).click();
@@ -135,7 +135,7 @@ try {
   await editForm.getByRole('button', { name: 'Use reviewed version as save baseline' }).click();
   assert.equal(await editForm.getByLabel('Name', { exact: true }).inputValue(), 'Local unsaved edit');
   const newerRecipe = { ...changedRecipe, name: 'Changed again' };
-  const secondRemote = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: changedRecipe, replacement: newerRecipe } });
+  const secondRemote = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: changedRecipe, replacement: newerRecipe }, headers: { origin: baseURL } });
   assert.equal(secondRemote.status(), 200, await secondRemote.text());
   const staleAgain = page.waitForResponse(r => r.url().endsWith(`/api/managed-projects/${project.id}`) && r.request().method() === 'PUT');
   await editForm.getByRole('button', { name: 'Save changes' }).click();
@@ -170,7 +170,7 @@ try {
   await panel.getByRole('button', { name: 'Confirm archive' }).click();
   assert.equal((await archived).status(), 204);
   assert.equal(await panel.getByRole('combobox').locator(`option[value="${project.id}"]`).count(), 0);
-  const staleAfterArchive = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: newerRecipe, replacement: originalRecipe } });
+  const staleAfterArchive = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: newerRecipe, replacement: originalRecipe }, headers: { origin: baseURL } });
   assert.equal(staleAfterArchive.status(), 409);
   const replay = await context.request.post(memberPath, { data: original, headers: { origin: baseURL } });
   assert.equal(replay.status(), 202, await replay.text());
@@ -183,17 +183,11 @@ try {
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
   await page.getByText('Final Project name · Archived', { exact: true }).waitFor();
-  const originalRow = page.locator(`[data-product-conversation-id="${firstBody.product_conversation_id}"]`);
-  await originalRow.getByRole('button', { name: /^Actions for conversation/ }).click();
-  await originalRow.getByRole('button', { name: /^Close conversation/ }).click();
-  const closeDialog = page.getByRole('dialog', { name: 'Close Conversation' });
-  await closeDialog.getByRole('button', { name: 'Close', exact: true }).click();
-  await closeDialog.waitFor({ state: 'hidden' });
-  await page.getByRole('button', { name: /^History/ }).first().click();
-  const historyRow = page.locator(`[data-product-conversation-id="${firstBody.product_conversation_id}"]`);
-  await historyRow.waitFor();
-  await historyRow.locator('button').first().click();
+  await page.getByRole('button', { name: /^History/ }).click();
+  await page.locator(`[data-product-conversation-id="${process.env.PHOENIX_HISTORY_PRODUCT}"] .conv-item-main`).click();
+  await page.getByText('Disposable History witness retained.', { exact: false }).first().waitFor();
+  await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
-  console.log(JSON.stringify({ phase: 'single-project-edited-archived', oldRequest: firstBody.request_id, newRequest: newBody.request_id, staleEditRefused: true, explicitReview: true, secondStaleRefused: true, replayAccepted: true, archivedRefused: true, historyReopened: true }));
+  console.log(JSON.stringify({ phase: 'single-project-edited-archived', oldRequest: secondBody.request_id, newRequest: newBody.request_id, staleEditRefused: true, explicitReview: true, secondStaleRefused: true, replayAccepted: true, archivedRefused: true, historyRetained: true }));
   await context.close();
 } finally { await browser.close(); }

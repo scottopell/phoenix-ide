@@ -65,7 +65,7 @@ describe('managed Project lifecycle', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
     const calls = fetchMock.mock.calls as unknown as [string, { body: string }][];
-    const request = JSON.parse(calls[3][1].body);
+    const request = JSON.parse(calls[3]![1].body);
     expect(request.expected.name).toBe('Changed elsewhere');
     expect(request.replacement.name).toBe('My unsaved draft');
     expect(await screen.findByRole('alert')).toHaveTextContent('Your draft was not saved');
@@ -84,8 +84,8 @@ describe('managed Project lifecycle', () => {
     fireEvent.click(screen.getByText('Save a Project'));
     const create = screen.getByRole('button', { name: 'Save Project' }).closest('form')!;
     const inputs = create.querySelectorAll('input');
-    fireEvent.change(inputs[0], { target: { value: 'B' } });
-    fireEvent.change(inputs[1], { target: { value: '/b' } });
+    fireEvent.change(inputs[0]!, { target: { value: 'B' } });
+    fireEvent.change(inputs[1]!, { target: { value: '/b' } });
     fireEvent.submit(create);
     await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith(b));
     expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();

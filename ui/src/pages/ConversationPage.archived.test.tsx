@@ -400,6 +400,9 @@ describe('live work-scope load admission in DesktopLayout', () => {
 
   const mockLoadFetch = () => {
     const fetchMock = vi.fn((url: string) => {
+      if (url === '/api/managed-projects/member-groups') {
+        return Promise.resolve({ ok: true, json: async () => [] });
+      }
       if (!url.startsWith('/api/work-scope/') || !url.includes('/load?')) {
         throw new Error(`Unexpected request: ${url}`);
       }

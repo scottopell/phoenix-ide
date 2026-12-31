@@ -283,7 +283,7 @@ async fn archive(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize)]
 struct MemberGroupRow {
     project_id: String,
     name: String,
@@ -296,10 +296,29 @@ async fn member_groups(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<MemberGroupRow>>, StatusCode> {
     enabled()?;
-    let rows = sqlx::query_as::<_, MemberGroupRow>(
-        "SELECT p.id AS project_id, p.name, p.archived, j.product_conversation_id          FROM managed_project_members m          JOIN product_creation_projects c ON c.request_id = m.request_id          JOIN named_projects p ON p.id = c.project_id          JOIN product_creation_jobs j ON j.request_id = m.request_id",
-    ).fetch_all(state.db.pool()).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(rows))
+    let rows: Vec<(String, String, bool, String)> = sqlx::query_as(
+        "SELECT DISTINCT p.id, p.name, p.archived, j.product_conversation_id
+         FROM managed_project_members m
+         JOIN product_creation_projects c ON c.request_id = m.request_id
+         JOIN named_projects p ON p.id = c.project_id
+         JOIN product_creation_jobs j ON j.request_id = m.request_id
+         WHERE j.product_conversation_id IS NOT NULL",
+    )
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(project_id, name, archived, product_conversation_id)| MemberGroupRow {
+                    project_id,
+                    name,
+                    archived,
+                    product_conversation_id,
+                },
+            )
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
