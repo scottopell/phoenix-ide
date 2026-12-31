@@ -63,9 +63,14 @@ Signed hardened-runtime builds also require the `com.apple.security.device.audio
 
 - `phoenix://open`
 - `phoenix://status`
-- `phoenix://conversation/<uuid>`
+- `phoenix://conversation/<transcript-uuid>` (legacy, opens the exact transcript on the selected server)
+- `phoenix://conversation/<product-conversation-uuid>?origin=<encoded-origin>` (server-bound, opens the conversation without pinning a transcript)
 
-Conversation links activate Phoenix.app and navigate the existing authenticated WebView to the UUID route. Deep links never create, mutate, or seed conversations. Invalid UUIDs, unsupported actions such as `phoenix://new`, and `pa://` links are rejected.
+A server-bound link carries one percent-encoded HTTP(S) origin, e.g. `origin=https%3A%2F%2Fphoenix.example.net%3A8031`, with no credentials, path, query, or fragment. The scheme, host, and effective port must match the saved server setting and the authenticated WebView. If the live connection is still switching to the saved server, the link waits for it. Links do not switch servers or follow validation redirects; a saved server change drops a queued server-bound link.
+
+Validation checks the UUID returned by the server. The product snapshot endpoint returns the product UUID; its `/route` endpoint only returns the root transcript ID, which can differ.
+
+Deep links never create, mutate, or seed conversations. Malformed links, unsupported actions such as `phoenix://new`, and `pa://` links are rejected.
 
 ## Trust and origin policy
 
@@ -81,7 +86,7 @@ Run a signed Finder-launched build, not only Xcode:
 - Bundled sidecar: private history, verified loopback/non-TLS/non-socket-activated deployment, second-owner refusal, occupied-port failure, intentional restart, graceful quit, and force-stop fallback.
 - Web transports: fetch, SSE, terminal WebSocket, browser-view WebSocket, downloads, clipboard, drag/drop, notifications, voice input, default-browser OAuth handoff, and Web Inspector.
 - Failures: offline, wrong service, auth required, TLS trust failure, no models, sidecar crash, missing sidecar, and hotkey conflict.
-- Deep links: an existing conversation UUID opens in the authenticated app; malformed and unknown UUIDs do not navigate or mutate server state. `phoenix://new` remains unsupported.
+- Deep links: a legacy link pins the requested transcript; a matching server-bound link opens the product conversation without pinning a transcript. Malformed links, unknown UUIDs, and links for a different scheme, host, or port do not navigate or mutate server state.
 - Security: no key/token/password/custom secret header in preferences, diagnostics, app logs, error text, or process arguments.
 
 The project intentionally retains macOS 15.0 as its deployment target until every used SwiftUI/AppKit/WebKit callback is compatibility-tested on an older target.

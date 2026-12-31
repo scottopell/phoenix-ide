@@ -112,20 +112,23 @@ transcript. Each operation revalidates the strict predecessor prefix from the
 ordinary aggregate. Search applies that prefix before ranking; listing and
 bounded source reads remain usable independently of index readiness.
 
-Runtime construction supplies the capability to planning and write-capable
-parents but not sub-agents or the Coordinator. The same binding supplies
-host-authored immediate-predecessor orientation and survives runtime
-reconstruction and Explore-to-Work registry upgrades. Focused verification
-covers topology exclusion, forged bindings, authentic message provenance,
-closed authority, scope- and target-bound cursors, serialized byte ceilings,
-and lifecycle preservation.
+Ordinary planning and write-capable parents also get host-authored orientation
+from the immediate predecessor. Their binding survives runtime reconstruction
+and Explore-to-Work registry upgrades.
+
+A named Coordinator can opt into `previous_transcripts`. Each call verifies that
+its binding is still the current head and reads only the validated predecessor
+chain of that named Coordinator. Ember and sub-agents do not get this tool.
+Tests cover topology exclusion, forged and stale bindings, message provenance,
+scope- and target-bound cursors, and response size limits.
 
 ## Scope
 
 The implemented scope is REQ-RET-001 through REQ-RET-009 with the
-FTS5/BM25 backend, chain Q&A, and ordinary-parent predecessor recall as
-consumers. REQ-RET-008 makes host-bound tool scope structural. Application-wide
-Q&A uses `Global`; predecessor recall uses only the authenticated strict prefix.
+FTS5/BM25 backend, chain Q&A, and predecessor recall for ordinary parents and
+opted-in named Coordinators. REQ-RET-008 makes host-bound tool scope structural.
+Application-wide Q&A uses `Global`; predecessor recall uses only the validated
+predecessor prefix.
 
 ## Out of Scope (Tracked for Future)
 

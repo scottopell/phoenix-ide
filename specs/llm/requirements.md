@@ -1218,6 +1218,7 @@ AND SHALL use eager loading when the selected surface cannot execute the require
 WHEN an OpenAI direct API or qualified Responses-compatible route supports hosted tool search and the surface does not require portable local search under REQ-CEXT-011
 THE SYSTEM SHALL declare native `tool_search` with deferred eligible function definitions
 AND SHALL preserve hosted search output in the accepted exchange's private Responses envelopes
+AND SHALL durably record loaded deferred tool names against the conversation's frozen tool catalog so settled turns after `Idle` replay clears keep those tools loaded inline at their discovery position (with matching function-call namespaces) without mutating the leading tool declaration prefix
 AND SHALL NOT execute hosted search as a local function.
 
 WHEN a Codex bridge route uses native client-executed tool search

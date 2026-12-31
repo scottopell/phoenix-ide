@@ -284,29 +284,105 @@ struct SidecarLaunchEnvironment {
     }
 }
 
-struct DeepLinkConversationRouteResponse: Decodable, Equatable {
-    let id: String
-    let slug: String?
-}
+enum ConversationDeepLink: Equatable {
+    case legacyTranscript(UUID)
+    case productConversation(UUID, origin: PhoenixOrigin)
 
-struct DeepLinkConversationValidation {
-    static func extractConversationID(fromRouteBody body: Any) -> UUID? {
-        guard JSONSerialization.isValidJSONObject(body),
-              let data = try? JSONSerialization.data(withJSONObject: body),
-              let route = try? JSONDecoder().decode(DeepLinkConversationRouteResponse.self, from: data) else {
-            return nil
+    var id: UUID {
+        switch self {
+        case .legacyTranscript(let id), .productConversation(let id, _): id
         }
-        return UUID(uuidString: route.id)
+    }
+
+    func validationURL(at origin: PhoenixOrigin) -> URL {
+        let uuid = id.uuidString.lowercased()
+        switch self {
+        case .legacyTranscript:
+            return origin.url(path: "/api/conversations/\(uuid)/route")
+        case .productConversation:
+            return origin.url(path: "/api/product-conversations/\(uuid)?message_limit=1")
+        }
+    }
+
+    func navigationURL(at origin: PhoenixOrigin) -> URL {
+        let uuid = id.uuidString.lowercased()
+        switch self {
+        case .legacyTranscript:
+            return origin.url(path: "/c/\(uuid)?source_transcript=\(uuid)")
+        case .productConversation:
+            return origin.url(path: "/c/\(uuid)")
+        }
+    }
+
+    func validateResponse(_ result: Any?, at origin: PhoenixOrigin) throws {
+        guard let payload = result as? [String: Any], let status = payload["status"] as? Int else {
+            throw DeepLinkValidationError.decoding("missing status payload")
+        }
+        guard let finalURLString = payload["finalURL"] as? String,
+              let finalURL = URL(string: finalURLString), origin.exactlyMatches(finalURL) else {
+            throw DeepLinkValidationError.decoding("validation escaped the configured origin")
+        }
+        switch status {
+        case 401: throw DeepLinkValidationError.authenticationRequired
+        case 404: throw DeepLinkValidationError.conversationMissing(id)
+        case 200: break
+        default: throw DeepLinkValidationError.invalidHTTPStatus(status)
+        }
+        let field = switch self {
+        case .legacyTranscript: "id"
+        case .productConversation: "product_conversation_id"
+        }
+        guard let body = payload["body"] as? [String: Any],
+              let returnedID = body[field] as? String, UUID(uuidString: returnedID) == id else {
+            throw DeepLinkValidationError.decoding("conversation response did not contain the requested UUID")
+        }
     }
 }
 
-struct QueuedDeepLinkAuthorityDecision {
-    static func shouldRetain(pendingOrigin: PhoenixOrigin?, nextOrigin: PhoenixOrigin?) -> Bool {
-        nextOrigin != nil && (pendingOrigin == nil || pendingOrigin == nextOrigin)
+struct QueuedConversationNavigation {
+    let target: ConversationDeepLink
+    private let requestID = UUID()
+    private var legacyOrigin: PhoenixOrigin?
+
+    init?(target: ConversationDeepLink, liveOrigin: PhoenixOrigin?, configuredOrigin: @autoclosure () -> PhoenixOrigin?) {
+        self.target = target
+        switch target {
+        case .legacyTranscript:
+            legacyOrigin = liveOrigin
+        case .productConversation(_, let origin):
+            guard origin == configuredOrigin() else { return nil }
+        }
     }
 
-    static func bindIfUnbound(pendingOrigin: PhoenixOrigin?, selectedOrigin: PhoenixOrigin?) -> PhoenixOrigin? {
-        pendingOrigin ?? selectedOrigin
+    mutating func reconcile(liveOrigin: PhoenixOrigin?, configuredOrigin: @autoclosure () -> PhoenixOrigin?) -> Bool {
+        switch target {
+        case .legacyTranscript:
+            guard let liveOrigin else { return true }
+            if let legacyOrigin { return legacyOrigin == liveOrigin }
+            legacyOrigin = liveOrigin
+            return true
+        case .productConversation(_, let origin):
+            return origin == configuredOrigin()
+        }
+    }
+
+    func validationOrigin(
+        liveOrigin: PhoenixOrigin?,
+        configuredOrigin: @autoclosure () -> PhoenixOrigin?,
+        authenticatedPage: URL?
+    ) -> PhoenixOrigin? {
+        guard let liveOrigin, let authenticatedPage, liveOrigin.exactlyMatches(authenticatedPage) else { return nil }
+        switch target {
+        case .legacyTranscript:
+            guard legacyOrigin == liveOrigin else { return nil }
+        case .productConversation(_, let origin):
+            guard origin == liveOrigin, origin == configuredOrigin() else { return nil }
+        }
+        return liveOrigin
+    }
+
+    func isCurrent(_ pending: Self?) -> Bool {
+        requestID == pending?.requestID
     }
 }
 
@@ -314,24 +390,6 @@ struct DeploymentBridgeResponseDecision {
     static func accepts(responseURL: String?, expectedOrigin: PhoenixOrigin) -> Bool {
         guard let responseURL, let url = URL(string: responseURL) else { return false }
         return expectedOrigin.exactlyMatches(url)
-    }
-}
-
-struct DeepLinkNavigationDecision {
-    static func validationResultIsCurrent(validatedID: UUID, pendingConversationID: UUID?) -> Bool {
-        pendingConversationID == validatedID
-    }
-
-    static func shouldValidateQueuedConversation(
-        pendingConversationID: UUID?,
-        hasAuthenticatedPrimaryWebView: Bool,
-        hasPrimaryWebView: Bool,
-        hasConfiguredOrigin: Bool
-    ) -> Bool {
-        pendingConversationID != nil
-            && hasAuthenticatedPrimaryWebView
-            && hasPrimaryWebView
-            && hasConfiguredOrigin
     }
 }
 
@@ -1339,19 +1397,43 @@ enum ConfigurationStore {
     static let defaultBundledPort = 8420
 
     static func load(bundle: Bundle = .main, defaults: UserDefaults = .standard) throws -> ServerMode {
-        guard let persistedModeRaw = defaults.string(forKey: PreferenceKey.serverMode),
-              let persistedMode = ServerModeKind(rawValue: persistedModeRaw) else {
-            throw ConfigurationError.missingModeSelection
-        }
-        let persistedBundledPort = defaults.object(forKey: PreferenceKey.bundledPort) as? Int
+        let (kind, attachedOrigin, bundledPort) = try connectionPreferences(defaults)
         return try loadCandidate(
-            kind: persistedMode,
-            attachedOrigin: defaults.string(forKey: PreferenceKey.attachedOrigin) ?? defaultAttachedOrigin,
-            bundledPort: persistedBundledPort ?? defaultBundledPort,
+            kind: kind,
+            attachedOrigin: attachedOrigin,
+            bundledPort: bundledPort,
             developmentBinaryOverride: defaults.string(forKey: PreferenceKey.bundledDevelopmentBinary) ?? "",
             rustLogLevel: defaults.string(forKey: PreferenceKey.rustLogLevel) ?? "phoenix_ide=info",
             bundle: bundle
         )
+    }
+
+    static func configuredOrigin(defaults: UserDefaults = .standard) throws -> PhoenixOrigin {
+        let (kind, attachedOrigin, bundledPort) = try connectionPreferences(defaults)
+        return try origin(kind: kind, attachedOrigin: attachedOrigin, bundledPort: bundledPort)
+    }
+
+    private static func connectionPreferences(_ defaults: UserDefaults) throws -> (ServerModeKind, String, Int) {
+        guard let mode = defaults.string(forKey: PreferenceKey.serverMode).flatMap(ServerModeKind.init(rawValue:)) else {
+            throw ConfigurationError.missingModeSelection
+        }
+        return (
+            mode,
+            defaults.string(forKey: PreferenceKey.attachedOrigin) ?? defaultAttachedOrigin,
+            defaults.object(forKey: PreferenceKey.bundledPort) as? Int ?? defaultBundledPort
+        )
+    }
+
+    private static func origin(kind: ServerModeKind, attachedOrigin: String, bundledPort: Int) throws -> PhoenixOrigin {
+        switch kind {
+        case .attached:
+            let origin = try PhoenixOrigin(attachedOrigin)
+            try validateAttachedOriginTransport(origin)
+            return origin
+        case .bundled:
+            guard (1024...65535).contains(bundledPort) else { throw ConfigurationError.invalidPort }
+            return try PhoenixOrigin("http://127.0.0.1:\(bundledPort)")
+        }
     }
 
     static func loadCandidate(
@@ -1362,14 +1444,11 @@ enum ConfigurationStore {
         rustLogLevel: String,
         bundle: Bundle = .main
     ) throws -> ServerMode {
+        let origin = try origin(kind: kind, attachedOrigin: attachedOrigin, bundledPort: bundledPort)
         switch kind {
         case .attached:
-            let origin = try PhoenixOrigin(attachedOrigin)
-            try validateAttachedOriginTransport(origin)
             return .attached(AttachedServerConfiguration(origin: origin))
         case .bundled:
-            guard (1024...65535).contains(bundledPort) else { throw ConfigurationError.invalidPort }
-            let port = bundledPort
             let root = try applicationSupportRoot()
             let executable = bundledExecutable(bundle: bundle, developmentBinaryOverride: developmentBinaryOverride)
             guard FileManager.default.isExecutableFile(atPath: executable.path) else {
@@ -1378,7 +1457,7 @@ enum ConfigurationStore {
             let runtimeRoot = root.appendingPathComponent("sidecar-home", isDirectory: true)
             let dataDir = runtimeRoot.appendingPathComponent(".phoenix-ide", isDirectory: true)
             return .bundled(BundledServerConfiguration(
-                origin: try PhoenixOrigin("http://127.0.0.1:\(port)"),
+                origin: origin,
                 executableURL: executable,
                 runtimeRootURL: runtimeRoot,
                 dataDirectoryURL: dataDir,
@@ -1552,20 +1631,43 @@ enum DeepLinkValidationError: LocalizedError, Equatable {
 enum PhoenixURLAction: Equatable {
     case open
     case status
-    case conversation(id: UUID)
+    case conversation(ConversationDeepLink)
 
     init?(url: URL) {
         guard url.scheme?.lowercased() == "phoenix" else { return nil }
         let action = url.host?.lowercased() ?? ""
         switch action {
-        case "", "open": self = .open
+        case "":
+            guard ["phoenix:", "phoenix://"].contains(url.absoluteString.lowercased()) else { return nil }
+            self = .open
+        case "open": self = .open
         case "status", "debug": self = .status
         case "conversation":
-            let segment = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard !segment.contains("/"), let id = UUID(uuidString: segment) else { return nil }
-            self = .conversation(id: id)
+            let prefix = "phoenix://conversation/"
+            guard url.absoluteString.prefix(prefix.count).lowercased() == prefix,
+                  let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  components.fragment == nil else { return nil }
+            if components.percentEncodedQuery == nil {
+                let segment = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard !segment.contains("/"), let id = UUID(uuidString: segment) else { return nil }
+                self = .conversation(.legacyTranscript(id))
+            } else {
+                let segment = String(components.percentEncodedPath.dropFirst())
+                guard let id = UUID(uuidString: segment), segment.lowercased() == id.uuidString.lowercased(),
+                      let items = components.queryItems, items.count == 1,
+                      let item = items.first, item.name == "origin", let value = item.value,
+                      let origin = Self.conversationOrigin(value) else { return nil }
+                self = .conversation(.productConversation(id, origin: origin))
+            }
         default: return nil
         }
+    }
+
+    private static func conversationOrigin(_ value: String) -> PhoenixOrigin? {
+        // Unlike the settings input, a link carries a serialized origin, not an editable URL.
+        guard let match = value.wholeMatch(of: /(?i:https?):\/\/(?:[a-zA-Z0-9._-]+|\[([a-fA-F0-9:.]+)\])(?::[0-9]{1,5})?/) else { return nil }
+        if let ipv6 = match.1, IPv6Address(String(ipv6)) == nil { return nil }
+        return try? PhoenixOrigin(value)
     }
 }
 

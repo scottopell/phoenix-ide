@@ -1894,6 +1894,7 @@ impl MessageStore for InMemoryStorage {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         _settlement: &crate::runtime::traits::ActiveDirectTurnSettlement,
+        _hosted_discovered_tools: &[String],
     ) -> crate::runtime::traits::TerminalEvidenceEstablishment {
         if let Some(started) = self.terminal_obligation_started.lock().unwrap().take() {
             let _ = started.send(());
@@ -3080,6 +3081,7 @@ impl StateStore for InMemoryStorage {
         origin: &phoenix_core::domain::db_schema::InputOrigin,
         _state: &phoenix_core::domain::sm_state::ConvState,
         _state_updated_at: chrono::DateTime<chrono::Utc>,
+        _hosted_discovered_tools: &[String],
     ) -> Result<crate::db::Message, String> {
         self.add_message_with_seq_and_origin(
             message_id,

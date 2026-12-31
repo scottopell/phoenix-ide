@@ -1,10 +1,8 @@
 -- allium: 3
 -- Inline References Specification
 --
--- How /skill and ./path references are tokenized, resolved, expanded, and
--- delivered. `@` carries no expansion meaning: it reaches the model as
--- literal text. Spans both frontend (autocomplete, validation)
--- and backend (expansion, LLM delivery).
+-- How /skill, ./path, and @conversation references are completed and
+-- delivered. @conversation links do not trigger send-time expansion.
 --
 -- This spec covers the message input lifecycle from keystroke to LLM request.
 
@@ -91,11 +89,9 @@ rule SkillTokenPassThrough {
 -- These rules describe the frontend behavior, not backend processing.
 -- They are normative: the frontend must implement these interactions.
 --
--- The autocomplete engine is scoped to a working directory, not a conversation:
--- candidates are a pure function of the directory the first message expands
--- against. The same engine drives both the in-conversation composer and the
--- new-conversation composer (which has a chosen directory but no conversation
--- yet), so a suggestion always resolves at send time.
+-- Both composers offer the same completions. Path and skill lookup are
+-- scoped to the working directory. Conversation suggestions are independent
+-- of the working directory and come from the authorized product list.
 
 rule SkillAutocompleteTriggered {
     when: UserTypes(input, character)
@@ -126,11 +122,32 @@ rule PathAutocompleteTriggered {
         -- Selection inserts ./path (literal, no expansion at send time).
 }
 
+rule ConversationAutocompleteTriggered {
+    when: UserTypes(input, sequence)
+    requires: sequence = "@"
+    requires: sequence_at_start_or_after_whitespace(input, "@")
+
+    ensures: AutocompleteShown(mode: "conversation", query: text_after_sequence)
+
+    @guidance
+        -- This applies only to composers that allow inline completions and
+        -- when there are matches in this server's recent open conversations
+        -- (REQ-IR-011). Match the title or product UUID; an optional "conv:"
+        -- prefix is not part of either match. An explicit query keeps slash-led
+        -- words and other @ text until a new explicit query or line. A plain @
+        -- query yields to file and skill completion. Selection edits the draft
+        -- only: the escaped title and stable product UUID form a Markdown link.
+        -- Sending preserves the references without injecting conversation data.
+}
+
 rule AutocompleteDismissed {
     when: UserPresses(key)
     requires: key = "Escape"
     requires: AutocompleteShown
     ensures: not AutocompleteShown
+
+    @guidance
+        -- Escape does not change the draft.
 }
 
 rule AutocompleteSelected {

@@ -464,7 +464,9 @@ executing transcript when determining that set
 THE predecessor scope SHALL exclude the executing transcript, successors,
 sub-agent transcripts, other ProductConversations, and typed source relations
 such as `approved_task` and `follow_up`, including when resources are shared
-AND SHALL NOT grant this capability to sub-agents or the Coordinator
+AND SHALL NOT grant this capability to sub-agents or Ember.
+Named Coordinators can opt into the same read operations for their own chain
+under [REQ-NCO-003](../named-coordinators/requirements.md#req-nco-003-run-only-the-named-instructions-and-approved-tools).
 
 THE `previous_transcripts` tool SHALL advertise a required `request` whose operation is exactly one of `list` (optional cursor), `search` (required query), or `read` (required exact transcript reference and optional cursor)
 AND SHALL disallow fields from other operations before invoking predecessor retrieval

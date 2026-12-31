@@ -576,7 +576,7 @@ async fn prepare_selected_policy<S: Storage>(
     {
         return Ok(SelectedToolPolicy::Result(unavailable(
             tool,
-            "named Coordinators can only call admitted MCP tools",
+            "tool is unavailable under the named Coordinator policy",
         )));
     }
     let policy = admitted_read(
@@ -607,6 +607,7 @@ async fn prepare_selected_policy<S: Storage>(
 
 fn named_tool_is_eligible(name: &str, follows_user_mcp_catalog: bool) -> bool {
     (follows_user_mcp_catalog && name == phoenix_core::domain::tool_discovery::TOOL_SEARCH_NAME)
+        || name == "previous_transcripts"
         || crate::runtime::traits::is_experimental_memory_tool(name)
         || name
             .split_once("__")

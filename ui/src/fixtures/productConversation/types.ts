@@ -113,6 +113,7 @@ export interface ReminderFixture {
 }
 
 interface ScenarioCommon {
+  conversationList?: import('../../api').ProductConversationListRow[];
   initialEntry?: string;
   aliasFallbackNotFound?: boolean;
   sourceSnapshot?: ProductConversationSnapshotView;

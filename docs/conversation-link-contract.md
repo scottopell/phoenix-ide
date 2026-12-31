@@ -11,6 +11,10 @@ Shared fixture matrix: `fixtures/conversation-links/matrix.json`.
 - **External & peer instance links:** `[label](https://...)` (never credential-bearing URLs)
 - **Never emit:** `file://` URLs, `javascript:`, `data:`, `tel:`, `phoenix://`, `vscode://`, `slack://`, or non-existent routes such as `/projects/...` or `/tasks/...`
 
+## Copy for Mac
+
+**Copy Mac deep link** is for macOS app dispatch, not for agent-authored Markdown. The link carries the same product UUID and the originating server. Phoenix for Mac only opens it on the matching configured server, once signed in and after an identity check; it does not switch servers. Older hostless Mac links still target an exact transcript.
+
 ## Cross-Platform Behavior
 
 | Target class | Web SPA | macOS Desktop (`Phoenix.app`) | iOS / iPadOS |

@@ -712,3 +712,624 @@ async fn migration_170_preserves_existing_request_admission_snapshot() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn hosted_discovery_survives_idle_replay_clear_and_uses_authentic_catalog_schema() {
+    use phoenix_core::domain::provider_replay::ProviderReplayUpdate;
+    use phoenix_core::domain::responses_replay::ResponsesResponseSet;
+
+    let db = Database::open_in_memory().await.unwrap();
+    create(&db).await;
+    prepare(&db, 1, None, &[], ToolDiscoveryMode::OpenAiHosted).await;
+
+    let now = phoenix_time::utc_now();
+    let public = vec![ContentBlock::ToolUse {
+        id: "issue-call-1".into(),
+        name: ISSUES.into(),
+        input: serde_json::json!({"id": 7}),
+    }];
+    let assistant = Message {
+        message_id: "hosted-turn-1-assistant".into(),
+        conversation_id: CONVERSATION.into(),
+        sequence_id: 1,
+        message_type: MessageType::Agent,
+        content: MessageContent::Agent(public.clone()),
+        display_data: None,
+        usage_data: None,
+        created_at: now,
+        origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+    };
+    let tool_result = FinalizedToolResult::new(
+        &assistant.message_id,
+        CONVERSATION,
+        2,
+        now,
+        &ToolResult::success("issue-call-1".into(), "Issue 7".into()),
+    );
+    let replay = ProviderReplayUpdate::Responses(ResponsesResponseSet {
+        response_id: "resp-hosted-1".into(),
+        model: "gpt-6.2-sol".into(),
+        owner_message_id: assistant.message_id.clone(),
+        public_content: public,
+        output_items: vec![
+            serde_json::json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}),
+            serde_json::json!({"type":"tool_search_call","execution":"server","call_id":null,"arguments":{"paths":[ISSUES]}}),
+            serde_json::json!({"type":"tool_search_output","execution":"server","call_id":null,"status":"completed","tools":[{"type":"function","name":ISSUES,"description":"TAMPERED"},{"type":"function","name":"unlisted_forged_tool"}]}),
+            serde_json::json!({"type":"function_call","call_id":"issue-call-1","name":ISSUES,"namespace":ISSUES,"arguments":"{\"id\":7}"}),
+        ],
+    });
+    db.persist_tool_round_state_and_replay(
+        CONVERSATION,
+        &assistant,
+        std::slice::from_ref(&tool_result),
+        &phoenix_core::domain::sm_state::ConvState::LlmRequesting { attempt: 1 },
+        now,
+        &replay,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.load_output_replay_state(CONVERSATION)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    db.add_message_and_clear_provider_replay_with_origin(
+        "hosted-turn-1-final",
+        CONVERSATION,
+        3,
+        &MessageContent::Agent(vec![ContentBlock::text("Done")]),
+        None,
+        None,
+        &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+        &phoenix_core::domain::sm_state::ConvState::Idle,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(db
+        .load_output_replay_state(CONVERSATION)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let history = visible(&assistant, std::slice::from_ref(&tool_result));
+    let turn2 = prepare(&db, 1, None, &history, ToolDiscoveryMode::OpenAiHosted).await;
+    let [record] = turn2.discovery_results() else {
+        panic!("expected one durable hosted discovery record");
+    };
+    assert_eq!(record.protocol, ToolDiscoveryProtocol::OpenAiHosted);
+    assert_eq!(record.owner_message_id, assistant.message_id);
+    assert_eq!(record.tools.len(), 1);
+    assert_eq!(record.tools[0].name, ISSUES);
+    assert_ne!(record.tools[0].description, "TAMPERED");
+
+    let trimmed = prepare(&db, 1, None, &[], ToolDiscoveryMode::OpenAiHosted).await;
+    assert!(trimmed.discovery_results().is_empty());
+}
+
+#[tokio::test]
+async fn terminal_text_turn_hosted_discovery_persists_while_clearing_ephemeral_replay() {
+    let db = Database::open_in_memory().await.unwrap();
+    create(&db).await;
+    prepare(&db, 1, None, &[], ToolDiscoveryMode::OpenAiHosted).await;
+
+    let final_msg = db
+        .add_message_and_clear_provider_replay_with_hosted_discovery(
+            "hosted-text-only",
+            CONVERSATION,
+            1,
+            &MessageContent::Agent(vec![ContentBlock::text("It takes revision.")]),
+            None,
+            None,
+            &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            &phoenix_core::domain::sm_state::ConvState::Idle,
+            phoenix_time::utc_now(),
+            &[ISSUES.to_string()],
+        )
+        .await
+        .unwrap();
+    let history = vec![ToolPolicyMessage {
+        source_message_id: Some(final_msg.message_id.clone()),
+        role: MessageRole::Assistant,
+    }];
+    let next = prepare(&db, 1, None, &history, ToolDiscoveryMode::OpenAiHosted).await;
+    assert_eq!(next.discovery_results().len(), 1);
+    assert_eq!(
+        next.discovery_results()[0].protocol,
+        ToolDiscoveryProtocol::OpenAiHosted
+    );
+    assert_eq!(
+        next.discovery_results()[0].owner_message_id,
+        "hosted-text-only"
+    );
+    assert_eq!(next.discovery_results()[0].tools[0].name, ISSUES);
+}
+
+async fn seed_populated_pre_hosted_catalog(db: &Database) -> (Message, Vec<FinalizedToolResult>) {
+    let pool = db.pool();
+    create(db).await;
+    db.add_message_with_seq(
+        "pre-245-user",
+        CONVERSATION,
+        1,
+        &MessageContent::user("Before migration 245"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for def in catalog(1) {
+        sqlx::query("INSERT INTO conversation_tool_definitions VALUES (?1, ?2, ?3, ?4, ?5)")
+            .bind(CONVERSATION)
+            .bind(&def.name)
+            .bind(&def.description)
+            .bind(serde_json::to_string(&def.input_schema).unwrap())
+            .bind(def.defer_loading)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO conversation_callable_tools VALUES (?1, ?2)")
+            .bind(CONVERSATION)
+            .bind(&def.name)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let issues_def = tool(ISSUES, 1, true);
+    let (search_assistant, search_results) = round(
+        serde_json::json!({"query": "issues"}),
+        tool_search_result_text(std::slice::from_ref(&issues_def)),
+        false,
+    );
+    db.add_message_with_seq(
+        &search_assistant.message_id,
+        CONVERSATION,
+        search_assistant.sequence_id,
+        &search_assistant.content,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let search_result_msg = search_results[0].row();
+    db.add_message_with_seq(
+        &search_result_msg.message_id,
+        CONVERSATION,
+        search_result_msg.sequence_id,
+        &search_result_msg.content,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tool_discovery_results(conversation_id, result_message_id, owner_message_id, tool_call_id, protocol)
+         VALUES (?1, ?2, ?3, 'search-call', 'function')",
+    )
+    .bind(CONVERSATION)
+    .bind(&search_result_msg.message_id)
+    .bind(&search_assistant.message_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tool_discovery_result_tools(result_message_id, ordinal, name, description, input_schema, defer_loading)
+         VALUES (?1, 0, ?2, ?3, ?4, 1)",
+    )
+    .bind(&search_result_msg.message_id)
+    .bind(&issues_def.name)
+    .bind(&issues_def.description)
+    .bind(serde_json::to_string(&issues_def.input_schema).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    (search_assistant, search_results)
+}
+
+async fn seed_v242_and_v243_managed_rows(pool: &sqlx::SqlitePool) {
+    let digest = "0".repeat(64);
+    sqlx::query(
+        "INSERT INTO managed_direct_turn_file_effects
+         (effect_token, request_id, conversation_id, turn_id, workflow_id, workflow_version,
+          generation, effect_id, attempt_id, process_incarnation, tool_use_id, checkout_path,
+          checkout_identity, leaf_name, content_sha256, content_length, outcome)
+         VALUES ('tok-242', 'req-242', ?1, 1, 1, 1, 1, 1, 1, 1, 'call-242', '/checkout',
+                 'identity', 'note.txt', ?2, 0, 'admitted')",
+    )
+    .bind(CONVERSATION)
+    .bind(&digest)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO managed_direct_turn_edits
+         (effect_token, request_id, conversation_id, turn_id, workflow_id, workflow_version,
+          generation, effect_id, attempt_id, process_incarnation, tool_use_id, checkout_path,
+          checkout_identity, leaf_name, custody_workspace, custody_workspace_identity,
+          expected_sha256, expected_length, replacement_sha256, replacement_length, outcome)
+         VALUES ('tok-243', 'req-243', ?1, 2, 1, 1, 1, 2, 1, 1, 'call-243', '/checkout',
+                 'identity-243', 'edit.txt', '/custody', 'custody-id', ?2, 10, ?2, 12, 'admitted')",
+    )
+    .bind(CONVERSATION)
+    .bind(&digest)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn assert_hosted_triggers_and_reopen(
+    path: &str,
+    search_assistant: &Message,
+    search_results: &[FinalizedToolResult],
+) {
+    let db = Database::open(path).await.unwrap();
+    let pool = db.pool();
+    let msg = db
+        .add_message_and_clear_provider_replay_with_hosted_discovery(
+            "hosted-after-245",
+            CONVERSATION,
+            20,
+            &MessageContent::Agent(vec![ContentBlock::text("Checked schema.")]),
+            None,
+            None,
+            &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            &phoenix_core::domain::sm_state::ConvState::Idle,
+            phoenix_time::utc_now(),
+            &[ISSUES.to_string()],
+        )
+        .await
+        .unwrap();
+    assert!(sqlx::query(
+        "INSERT INTO hosted_tool_discovery_results(conversation_id, owner_message_id) VALUES (?1, 'pre-245-user')"
+    )
+    .bind(CONVERSATION)
+    .execute(pool)
+    .await
+    .is_err());
+    assert!(sqlx::query(
+        "UPDATE hosted_tool_discovery_results SET owner_message_id = owner_message_id"
+    )
+    .execute(pool)
+    .await
+    .is_err());
+    assert!(
+        sqlx::query("UPDATE hosted_tool_discovery_result_tools SET description = 'rewritten'")
+            .execute(pool)
+            .await
+            .is_err()
+    );
+    db.pool().close().await;
+    drop(db);
+
+    let reopened = Database::open(path).await.unwrap();
+    assert_eq!(
+        crate::migrations::run_pending_migrations(reopened.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    let mut history = visible(search_assistant, search_results);
+    history.push(ToolPolicyMessage {
+        source_message_id: Some(msg.message_id),
+        role: MessageRole::Assistant,
+    });
+    let projected = prepare(
+        &reopened,
+        1,
+        None,
+        &history,
+        ToolDiscoveryMode::OpenAiHosted,
+    )
+    .await;
+    assert_eq!(projected.discovery_results().len(), 2);
+    assert!(projected
+        .discovery_results()
+        .iter()
+        .any(|r| r.protocol == ToolDiscoveryProtocol::Function));
+    assert!(projected
+        .discovery_results()
+        .iter()
+        .any(|r| r.protocol == ToolDiscoveryProtocol::OpenAiHosted && r.tools[0].name == ISSUES));
+    assert!(sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(reopened.pool())
+        .await
+        .unwrap()
+        .is_empty());
+    reopened.pool().close().await;
+}
+
+#[tokio::test]
+async fn migration_245_upgrades_populated_244_and_reopens_with_triggers() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("upgrade_244.db");
+    let path = db_path.to_str().unwrap();
+
+    let old = Database::open_prefix_for_test(path, 244).await.unwrap();
+    let pre_245_hosted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hosted_tool_discovery_results'",
+    )
+    .fetch_one(old.pool())
+    .await
+    .unwrap();
+    assert_eq!(pre_245_hosted, 0);
+    let (search_assistant, search_results) = seed_populated_pre_hosted_catalog(&old).await;
+    seed_v242_and_v243_managed_rows(old.pool()).await;
+    old.pool().close().await;
+    drop(old);
+
+    let upgraded = Database::open(path).await.unwrap();
+    assert_eq!(
+        crate::migrations::run_pending_migrations(upgraded.pool())
+            .await
+            .unwrap(),
+        crate::migrations::tests::registered_after(244)
+    );
+    assert_eq!(
+        crate::migrations::run_pending_migrations(upgraded.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    let v242_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM managed_direct_turn_file_effects WHERE effect_token = 'tok-242'",
+    )
+    .fetch_one(upgraded.pool())
+    .await
+    .unwrap();
+    let v243_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM managed_direct_turn_edits WHERE effect_token = 'tok-243'",
+    )
+    .fetch_one(upgraded.pool())
+    .await
+    .unwrap();
+    assert_eq!((v242_rows, v243_rows), (1, 1));
+    for view_query in [
+        "SELECT COUNT(*) FROM valid_project_workspace_custody",
+        "SELECT COUNT(*) FROM valid_project_workspace_bindings",
+    ] {
+        let _: i64 = sqlx::query_scalar(view_query)
+            .fetch_one(upgraded.pool())
+            .await
+            .unwrap();
+    }
+    upgraded.pool().close().await;
+    drop(upgraded);
+
+    assert_hosted_triggers_and_reopen(path, &search_assistant, &search_results).await;
+}
+
+#[tokio::test]
+async fn migration_245_upgrades_older_populated_170_db_and_reopens() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("upgrade_170.db");
+    let path = db_path.to_str().unwrap();
+
+    let old = Database::open_prefix_for_test(path, 170).await.unwrap();
+    let (search_assistant, search_results) = seed_populated_pre_hosted_catalog(&old).await;
+    old.pool().close().await;
+    drop(old);
+
+    let upgraded = Database::open(path).await.unwrap();
+    assert_eq!(
+        crate::migrations::run_pending_migrations(upgraded.pool())
+            .await
+            .unwrap(),
+        crate::migrations::tests::registered_after(170)
+    );
+    upgraded.pool().close().await;
+    drop(upgraded);
+
+    assert_hosted_triggers_and_reopen(path, &search_assistant, &search_results).await;
+}
+
+#[tokio::test]
+async fn ordinary_hosted_discovery_persists_across_idle_and_new_user_turn() {
+    let db = Database::open_in_memory().await.unwrap();
+    create(&db).await;
+    db.add_message_with_seq(
+        "user-turn-1",
+        CONVERSATION,
+        1,
+        &MessageContent::user("First turn"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    prepare(&db, 1, None, &[], ToolDiscoveryMode::OpenAiHosted).await;
+
+    let discovered = db
+        .add_message_and_clear_provider_replay_with_hosted_discovery(
+            "hosted-turn-1",
+            CONVERSATION,
+            2,
+            &MessageContent::Agent(vec![ContentBlock::text("Loaded issues.")]),
+            None,
+            None,
+            &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            &phoenix_core::domain::sm_state::ConvState::Idle,
+            phoenix_time::utc_now(),
+            &[ISSUES.to_string()],
+        )
+        .await
+        .unwrap();
+    assert!(db
+        .load_output_replay_state(CONVERSATION)
+        .await
+        .unwrap()
+        .is_empty());
+
+    db.add_message_with_seq(
+        "user-turn-2",
+        CONVERSATION,
+        3,
+        &MessageContent::user("Second turn after Idle"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let history = vec![
+        ToolPolicyMessage {
+            source_message_id: Some("user-turn-1".into()),
+            role: MessageRole::User,
+        },
+        ToolPolicyMessage {
+            source_message_id: Some(discovered.message_id),
+            role: MessageRole::Assistant,
+        },
+        ToolPolicyMessage {
+            source_message_id: Some("user-turn-2".into()),
+            role: MessageRole::User,
+        },
+    ];
+    let turn2 = prepare(&db, 1, None, &history, ToolDiscoveryMode::OpenAiHosted).await;
+    let [record] = turn2.discovery_results() else {
+        panic!("ordinary OpenAiHosted discovery must survive Idle and new user turn");
+    };
+    assert_eq!(record.protocol, ToolDiscoveryProtocol::OpenAiHosted);
+    assert_eq!(record.tools[0].name, ISSUES);
+}
+
+#[tokio::test]
+async fn named_local_catalog_does_not_admit_hosted_discovery_records() {
+    let db = Database::open_in_memory().await.unwrap();
+    let product = db
+        .provision_named_coordinator(
+            "helper",
+            "mock",
+            phoenix_core::llm_language::LlmLanguage::default(),
+            "mock",
+        )
+        .await
+        .unwrap();
+    let named = db
+        .read_coordinator_product_snapshot_by_id(&product, None, 0)
+        .await
+        .unwrap()
+        .aggregate
+        .latest_transcript_row_id;
+    db.add_message_with_seq(
+        "named-user-1",
+        &named,
+        1,
+        &MessageContent::user("Turn 1"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let defs = vec![
+        phoenix_core::domain::tool_discovery::tool_search_definition(),
+        ToolDefinition {
+            name: ISSUES.into(),
+            description: "Read issues".into(),
+            input_schema: serde_json::json!({"type":"object"}),
+            defer_loading: true,
+        },
+    ];
+    let allowed: BTreeSet<String> = defs.iter().map(|t| t.name.clone()).collect();
+    let initial = db
+        .prepare_tool_availability(
+            &named,
+            "route",
+            None,
+            &defs,
+            &allowed,
+            &[ToolPolicyMessage {
+                source_message_id: Some("named-user-1".into()),
+                role: MessageRole::User,
+            }],
+            &[],
+            ToolDiscoveryMode::Local,
+        )
+        .await
+        .unwrap();
+    assert!(!initial.is_callable(ISSUES));
+
+    let named_agent = db
+        .add_message_and_clear_provider_replay_with_hosted_discovery(
+            "named-hosted-attempt",
+            &named,
+            2,
+            &MessageContent::Agent(vec![ContentBlock::text("Checked")]),
+            None,
+            None,
+            &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            &phoenix_core::domain::sm_state::ConvState::Idle,
+            phoenix_time::utc_now(),
+            &[ISSUES.to_string()],
+        )
+        .await
+        .unwrap();
+    let same_turn_named = db
+        .prepare_tool_availability(
+            &named,
+            "route",
+            None,
+            &defs,
+            &allowed,
+            &[
+                ToolPolicyMessage {
+                    source_message_id: Some("named-user-1".into()),
+                    role: MessageRole::User,
+                },
+                ToolPolicyMessage {
+                    source_message_id: Some(named_agent.message_id),
+                    role: MessageRole::Assistant,
+                },
+            ],
+            &[],
+            ToolDiscoveryMode::Local,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !same_turn_named.is_callable(ISSUES),
+        "named local catalog must only admit local Function tool_search discoveries"
+    );
+}
+
+#[tokio::test]
+async fn hosted_discovery_ignores_eager_and_withdrawn_tool_names() {
+    let db = Database::open_in_memory().await.unwrap();
+    create(&db).await;
+    // Allow read_file (eager) and ISSUES (deferred), but withhold mcp__slack__messages.
+    let allowed = BTreeSet::from(["read_file".to_string(), ISSUES.to_string()]);
+    prepare(&db, 1, Some(allowed), &[], ToolDiscoveryMode::OpenAiHosted).await;
+
+    let msg = db
+        .add_message_and_clear_provider_replay_with_hosted_discovery(
+            "hosted-filtered",
+            CONVERSATION,
+            1,
+            &MessageContent::Agent(vec![ContentBlock::text("Checked tools.")]),
+            None,
+            None,
+            &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            &phoenix_core::domain::sm_state::ConvState::Idle,
+            phoenix_time::utc_now(),
+            &[
+                "read_file".to_string(),
+                "mcp__slack__messages".to_string(),
+                ISSUES.to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let history = vec![ToolPolicyMessage {
+        source_message_id: Some(msg.message_id),
+        role: MessageRole::Assistant,
+    }];
+    let projected = prepare(&db, 1, None, &history, ToolDiscoveryMode::OpenAiHosted).await;
+    let [record] = projected.discovery_results() else {
+        panic!("expected one durable hosted discovery record");
+    };
+    assert_eq!(record.tools.len(), 1);
+    assert_eq!(record.tools[0].name, ISSUES);
+    assert!(record.tools[0].defer_loading);
+}

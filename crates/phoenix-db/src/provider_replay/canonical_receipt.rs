@@ -45,6 +45,11 @@ impl CanonicalReceipt {
         let (replay_kind, replay_hash) = match replay {
             None => ("none", None),
             Some(ProviderReplayUpdate::Clear) => ("clear", None),
+            Some(ProviderReplayUpdate::ClearWithHostedDiscovery { .. }) => {
+                return Err(DbError::Serialization(
+                    "terminal hosted-discovery clear is not valid for a tool round".into(),
+                ));
+            }
             Some(ProviderReplayUpdate::Anthropic(set)) => (
                 "anthropic",
                 Some(command_hash(b"canonical-tool-round/anthropic/v1\0", set)?),

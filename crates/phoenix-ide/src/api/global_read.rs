@@ -298,6 +298,7 @@ const PREVIOUS_PAGE_BYTES: usize = 2 * 1024;
 pub(crate) struct PreviousTranscriptsBinding {
     product_conversation_id: phoenix_core::domain::product_conversation::ProductConversationId,
     executing_transcript_id: String,
+    named_coordinator: bool,
 }
 
 impl PreviousTranscriptsBinding {
@@ -308,7 +309,17 @@ impl PreviousTranscriptsBinding {
         Self {
             product_conversation_id,
             executing_transcript_id,
+            named_coordinator: false,
         }
+    }
+
+    pub(crate) fn for_named_coordinator(mut self) -> Self {
+        self.named_coordinator = true;
+        self
+    }
+
+    pub(crate) fn is_named_coordinator(&self) -> bool {
+        self.named_coordinator
     }
 }
 
@@ -486,6 +497,18 @@ impl GlobalReadService {
         binding: &PreviousTranscriptsBinding,
     ) -> Result<Vec<Conversation>, PreviousTranscriptsOutput> {
         use phoenix_core::work_scope::RuntimeRole;
+        if binding.named_coordinator {
+            return self
+                .db
+                .named_coordinator_predecessors(
+                    &binding.product_conversation_id,
+                    &binding.executing_transcript_id,
+                )
+                .await
+                .ok()
+                .flatten()
+                .ok_or(PreviousTranscriptsOutput::Unavailable);
+        }
         let aggregate = self
             .db
             .get_ordinary_product_conversation(&binding.product_conversation_id)
@@ -3272,6 +3295,277 @@ mod previous_transcripts_tests {
         let service = GlobalReadService::new(db.clone(), Arc::new(retriever));
         let binding = PreviousTranscriptsBinding::new(product, "prev-current".into());
         (db, service, binding)
+    }
+
+    async fn named_root(db: &crate::db::Database, name: &str) -> Conversation {
+        let product = db
+            .provision_named_coordinator(
+                name,
+                "mock",
+                crate::llm_language::LlmLanguage::default(),
+                "mock",
+            )
+            .await
+            .unwrap();
+        let root = db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        db.get_conversation(&root).await.unwrap()
+    }
+
+    async fn continue_named(
+        db: &crate::db::Database,
+        source: &Conversation,
+        opening_key: &str,
+    ) -> Conversation {
+        use crate::db::{ContinueOutcome, ConvState, NewContinuationDispatchIntent};
+
+        let summary = "Carry context";
+        db.add_message(
+            &format!("boundary-{opening_key}"),
+            &source.id,
+            &MessageContent::continuation(summary),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.update_conversation_state(
+            &source.id,
+            &ConvState::ContextExhausted {
+                summary: summary.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let (ContinueOutcome::Created(successor), _) = db
+            .continue_conversation_with_intent(
+                &source.id,
+                NewContinuationDispatchIntent::generated_predecessor_context(
+                    phoenix_workflow::ClientTurnKey::try_from(opening_key).unwrap(),
+                    summary.into(),
+                ),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected named successor");
+        };
+        assert_ne!(source.id, successor.id);
+        assert_eq!(
+            source.product_conversation_id,
+            successor.product_conversation_id
+        );
+        for transcript in [source, &successor] {
+            assert_eq!(
+                transcript.runtime_role,
+                phoenix_core::work_scope::RuntimeRole::Coordinator
+            );
+        }
+        db.add_message(
+            &format!("{}:{opening_key}", successor.id),
+            &successor.id,
+            &MessageContent::continuation(summary),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        successor
+    }
+
+    fn named_binding(transcript: &Conversation) -> PreviousTranscriptsBinding {
+        PreviousTranscriptsBinding::new(
+            transcript.product_conversation_id.clone(),
+            transcript.id.clone(),
+        )
+        .for_named_coordinator()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn named_predecessor_search_and_read_stay_bound_to_the_current_head() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let source = named_root(&db, "helper").await;
+        let foreign = named_root(&db, "other").await;
+        db.add_message(
+            "named-source-evidence",
+            &source.id,
+            &MessageContent::user("fixtureword source evidence"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let current = continue_named(&db, &source, "first-opening").await;
+        for (transcript, id) in [
+            (&current, "named-current-evidence"),
+            (&foreign, "named-foreign-evidence"),
+        ] {
+            db.add_message(
+                id,
+                &transcript.id,
+                &MessageContent::user("fixtureword"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let retriever = db.fts_retriever();
+        retriever.reconcile().await.unwrap();
+        let service = GlobalReadService::new(db.clone(), Arc::new(retriever));
+        let binding = named_binding(&current);
+        let list = || PreviousTranscriptsRequest::List { cursor: None };
+        let listed = service.previous_transcripts(&binding, list()).await;
+        let PreviousTranscriptsOutput::Listed { transcripts, .. } = listed else {
+            panic!("{listed:?}");
+        };
+        let source_ref = format!("@transcript:{}", source.id);
+        assert_eq!(transcripts.len(), 1);
+        assert_eq!(transcripts[0].transcript_ref, source_ref);
+        assert!(transcripts[0].immediate_predecessor);
+
+        let search = service
+            .previous_transcripts(
+                &binding,
+                PreviousTranscriptsRequest::Search {
+                    query: "fixtureword".into(),
+                },
+            )
+            .await;
+        let PreviousTranscriptsOutput::SearchResults {
+            results,
+            index_fresh: true,
+            ..
+        } = search
+        else {
+            panic!("{search:?}");
+        };
+        assert_eq!(results.len(), 1);
+        let hit = &results[0];
+        let message_ref = format!("{source_ref}#message-named-source-evidence");
+        assert_eq!(hit.transcript_ref, source_ref);
+        assert_eq!(
+            hit.provenance,
+            PreviousMessageProvenance::MessageRef {
+                message_ref: message_ref.clone(),
+            }
+        );
+        let read_hit = || PreviousTranscriptsRequest::Read {
+            transcript_ref: hit.transcript_ref.clone(),
+            cursor: Some(hit.read_cursor.clone()),
+        };
+        let page = service.previous_transcripts(&binding, read_hit()).await;
+        let PreviousTranscriptsOutput::ReadPage {
+            content,
+            provenance,
+            ..
+        } = page
+        else {
+            panic!("{page:?}");
+        };
+        assert!(content.contains("fixtureword source evidence"));
+        assert_eq!(provenance, Some(hit.provenance.clone()));
+
+        for target in [
+            format!("@transcript:{}", current.id),
+            format!("@transcript:{}", foreign.id),
+            format!("{source_ref}#message-named-current-evidence"),
+            format!("{source_ref}#message-named-foreign-evidence"),
+        ] {
+            assert_eq!(
+                service
+                    .previous_transcripts(
+                        &binding,
+                        PreviousTranscriptsRequest::Read {
+                            transcript_ref: target,
+                            cursor: None,
+                        },
+                    )
+                    .await,
+                PreviousTranscriptsOutput::InvalidTarget
+            );
+        }
+        assert_eq!(
+            service
+                .previous_transcripts(
+                    &binding,
+                    PreviousTranscriptsRequest::Read {
+                        transcript_ref: message_ref,
+                        cursor: Some(hit.read_cursor.clone()),
+                    },
+                )
+                .await,
+            PreviousTranscriptsOutput::InvalidCursor
+        );
+        let mismatched = PreviousTranscriptsBinding::new(
+            source.product_conversation_id.clone(),
+            foreign.id.clone(),
+        )
+        .for_named_coordinator();
+        assert_eq!(
+            service.previous_transcripts(&mismatched, list()).await,
+            PreviousTranscriptsOutput::Unavailable
+        );
+
+        let successor = continue_named(&db, &current, "second-opening").await;
+        let successor_binding = named_binding(&successor);
+        assert!(matches!(
+            service
+                .previous_transcripts(&successor_binding, list())
+                .await,
+            PreviousTranscriptsOutput::Listed { transcripts, .. }
+                if transcripts.len() == 2 && transcripts[0].transcript_ref == source_ref
+        ));
+        assert_eq!(
+            service
+                .previous_transcripts(&successor_binding, read_hit())
+                .await,
+            PreviousTranscriptsOutput::InvalidCursor
+        );
+        assert_eq!(
+            service.previous_transcripts(&binding, read_hit()).await,
+            PreviousTranscriptsOutput::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn named_predecessor_recall_rejects_noncontiguous_topology() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let source = named_root(&db, "helper").await;
+        let current = continue_named(&db, &source, "first-opening").await;
+        let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
+        let binding = named_binding(&current);
+        let list = || PreviousTranscriptsRequest::List { cursor: None };
+        assert!(matches!(
+            service.previous_transcripts(&binding, list()).await,
+            PreviousTranscriptsOutput::Listed { .. }
+        ));
+
+        // Simulate a damaged link while leaving the named head as the unique leaf.
+        let other = named_root(&db, "other").await;
+        sqlx::query("DROP TRIGGER conversations_validate_product_continuation_on_update")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE conversations SET continued_in_conv_id = ?1 WHERE id = ?2")
+            .bind(&other.id)
+            .bind(&source.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db
+            .is_current_named_coordinator_transcript(&current.product_conversation_id, &current.id)
+            .await
+            .unwrap());
+        assert_eq!(
+            service.previous_transcripts(&binding, list()).await,
+            PreviousTranscriptsOutput::Unavailable
+        );
     }
 
     #[tokio::test]

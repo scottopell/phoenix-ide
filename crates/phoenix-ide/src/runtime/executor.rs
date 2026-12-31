@@ -6275,6 +6275,15 @@ where
                                     .as_deref_mut()
                                     .expect("terminal evidence write is admitted");
                                 let sequence_id = self.broadcast_tx.next_seq();
+                                let hosted_discovered_tools = match &self.pending_provider_replay_update {
+                                    Some(
+                                        phoenix_core::domain::provider_replay::ProviderReplayUpdate::ClearWithHostedDiscovery {
+                                            owner_message_id,
+                                            tool_names,
+                                        },
+                                    ) if owner_message_id == &message_id => tool_names.as_slice(),
+                                    _ => &[],
+                                };
                                 match self
                                     .storage
                                     .add_message_with_seq_and_terminal_obligation(
@@ -6285,6 +6294,7 @@ where
                                         display_data.as_ref(),
                                         usage_data.as_ref(),
                                         &settlement,
+                                        hosted_discovered_tools,
                                     )
                                     .await
                                 {
@@ -9410,10 +9420,19 @@ where
                 }
 
                 let seq = self.broadcast_tx.next_seq();
-                let msg = if matches!(
-                    self.pending_provider_replay_update,
-                    Some(phoenix_core::domain::provider_replay::ProviderReplayUpdate::Clear)
-                ) {
+                let hosted_clear_tools = match &self.pending_provider_replay_update {
+                    Some(phoenix_core::domain::provider_replay::ProviderReplayUpdate::Clear) => {
+                        Some(Vec::new())
+                    }
+                    Some(
+                        phoenix_core::domain::provider_replay::ProviderReplayUpdate::ClearWithHostedDiscovery {
+                            owner_message_id,
+                            tool_names,
+                        },
+                    ) if owner_message_id == &message_id => Some(tool_names.clone()),
+                    _ => None,
+                };
+                let msg = if let Some(hosted_tools) = hosted_clear_tools {
                     let message = self
                         .storage
                         .add_message_and_clear_provider_replay_with_origin(
@@ -9426,6 +9445,7 @@ where
                             &origin,
                             &self.state,
                             self.state_updated_at,
+                            &hosted_tools,
                         )
                         .await?;
                     self.pending_provider_replay_update = None;
@@ -11427,12 +11447,17 @@ where
         );
         let provider_replay = self.storage.load_provider_replay_state(&conv_id).await?;
         let responses_replay = self.storage.load_output_replay_state(&conv_id).await?;
-        let fixed_tokens = estimate_fixed_request_tokens(&system_prompt, &tool_availability)
-            .saturating_add(estimate_private_replay_overhead(
-                &frozen_messages,
-                provider_replay.as_ref(),
-                &responses_replay,
-            ));
+        let fixed_tokens = estimate_fixed_request_tokens_with_replay(
+            &system_prompt,
+            &tool_availability,
+            &frozen_messages,
+            &responses_replay,
+        )
+        .saturating_add(estimate_private_replay_overhead(
+            &frozen_messages,
+            provider_replay.as_ref(),
+            &responses_replay,
+        ));
         let mut counting = CountingBudget::new();
         let clearing_room = input_limit.saturating_sub(trusted_token_reserve);
         // A configured continuation limit must not preempt clearing (REQ-STR-001).
@@ -15092,8 +15117,36 @@ fn estimate_fixed_request_tokens(
     system_prompt: &str,
     availability: &phoenix_core::domain::tool_availability::ToolAvailability,
 ) -> usize {
+    estimate_fixed_request_tokens_with_replay(system_prompt, availability, &[], &[])
+}
+
+fn estimate_fixed_request_tokens_with_replay(
+    system_prompt: &str,
+    availability: &phoenix_core::domain::tool_availability::ToolAvailability,
+    messages: &[LlmMessage],
+    responses_replay: &[phoenix_core::domain::responses_replay::ProviderResponseSet],
+) -> usize {
     use phoenix_core::domain::tool_discovery::ToolDiscoveryMode;
     let mode = availability.discovery_mode();
+    let active_responses_owners: std::collections::HashSet<&str> = if mode
+        == ToolDiscoveryMode::OpenAiHosted
+    {
+        messages
+            .iter()
+            .filter_map(|message| {
+                responses_replay
+                    .iter()
+                    .filter_map(|set| set.as_responses())
+                    .find(|set| {
+                        message.source_message_id.as_deref() == Some(set.owner_message_id.as_str())
+                            && message.content == set.public_content
+                    })
+                    .map(|set| set.owner_message_id.as_str())
+            })
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     let schema_tokens = availability.declarations().iter().filter_map(|tool| {
         if (mode == ToolDiscoveryMode::OpenAiHosted && (!availability.is_callable(&tool.name) || tool.name == phoenix_core::domain::tool_discovery::TOOL_SEARCH_NAME)) || (mode == ToolDiscoveryMode::OpenAiClient && tool.defer_loading) {
             None
@@ -15103,13 +15156,21 @@ fn estimate_fixed_request_tokens(
             Some(estimate_text_tokens(&serde_json::to_string(tool).expect("tool schema serializes")))
         }
     }).sum::<usize>();
-    let discovered_tokens = if mode == ToolDiscoveryMode::OpenAiClient {
+    let discovered_tokens = if matches!(
+        mode,
+        ToolDiscoveryMode::OpenAiClient | ToolDiscoveryMode::OpenAiHosted
+    ) {
+        let expected_protocol = if mode == ToolDiscoveryMode::OpenAiClient {
+            phoenix_core::domain::tool_discovery::ToolDiscoveryProtocol::OpenAiClient
+        } else {
+            phoenix_core::domain::tool_discovery::ToolDiscoveryProtocol::OpenAiHosted
+        };
         availability
             .discovery_results()
             .iter()
             .filter(|result| {
-                result.protocol
-                    == phoenix_core::domain::tool_discovery::ToolDiscoveryProtocol::OpenAiClient
+                result.protocol == expected_protocol
+                    && !active_responses_owners.contains(result.owner_message_id.as_str())
             })
             .flat_map(|result| &result.tools)
             .map(|tool| {

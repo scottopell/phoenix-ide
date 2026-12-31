@@ -10,6 +10,7 @@ export function ConversationCopyActions({ id, title }: { id: string; title: stri
     ['Copy title', title],
     ['Copy UUID', id],
     ['Copy reference', `@conv:${id}`],
+    ['Copy Mac deep link', `phoenix://conversation/${encodeURIComponent(id)}?origin=${encodeURIComponent(window.location.origin)}`],
   ] as const;
 
   return (

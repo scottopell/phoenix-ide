@@ -15359,6 +15359,42 @@ impl Database {
         usage_data: Option<&UsageData>,
         obligation: &workflow::DirectTurnTerminalObligationInput,
     ) -> DbResult<Message> {
+        self.add_message_with_seq_and_terminal_obligation_with_hosted_discovery(
+            message_id,
+            conversation_id,
+            sequence_id,
+            content,
+            display_data,
+            usage_data,
+            obligation,
+            &[],
+        )
+        .await
+    }
+
+    /// Persist a terminal assistant message, its direct-turn terminal
+    /// obligation, and any server-side hosted tool discoveries in one
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the database transaction fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if typed message, display, or usage data cannot serialize.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_message_with_seq_and_terminal_obligation_with_hosted_discovery(
+        &self,
+        message_id: &str,
+        conversation_id: &str,
+        sequence_id: i64,
+        content: &MessageContent,
+        display_data: Option<&serde_json::Value>,
+        usage_data: Option<&UsageData>,
+        obligation: &workflow::DirectTurnTerminalObligationInput,
+        hosted_discovered_tools: &[String],
+    ) -> DbResult<Message> {
         let now = phoenix_time::utc_now();
         let msg_type = content.message_type();
         let content_str = serde_json::to_string(&content.to_stored_json()).unwrap();
@@ -15381,6 +15417,13 @@ impl Database {
         .execute(&mut *tx)
         .await?;
         message_attachments::insert(&mut tx, message_id, content).await?;
+        crate::tool_discovery::record_hosted_replay_tx(
+            &mut tx,
+            conversation_id,
+            message_id,
+            hosted_discovered_tools,
+        )
+        .await?;
         workflow::WorkflowRepository::persist_terminal_obligation_tx(&mut tx, obligation).await?;
         crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
             .bind(now.to_rfc3339())
