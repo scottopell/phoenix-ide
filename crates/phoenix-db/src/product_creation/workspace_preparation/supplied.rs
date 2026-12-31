@@ -65,18 +65,15 @@ impl Database {
                     "configured supplied root was replaced".into(),
                 ));
             }
-            match (&root.kind[..], &root.checkout, &root.directory) {
+            match (root.kind.as_str(), &root.checkout, &root.directory) {
                 ("git_checkout", Some(id), None) => {
                     crate::project_root_observation::verify_checkout_identity(&root.path, id)
-                        .map_err(DbError::Serialization)?
+                        .map_err(DbError::Serialization)?;
                 }
                 ("directory", None, Some(id))
                     if crate::project_root_observation::directory_identity(&root.path)
                         .map_err(DbError::Serialization)?
-                        == *id =>
-                {
-                    ()
-                }
+                        == *id => {}
                 _ => {
                     return Err(DbError::Serialization(
                         "supplied Project root identity changed".into(),
@@ -137,6 +134,7 @@ impl Database {
             .bind(request).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(self.product_creation_fence_now()).bind(mode).fetch_one(&self.pool).await?)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn verify_supplied_for_lifecycle(
         &self,
         request: &str,
@@ -161,7 +159,7 @@ impl Database {
         if roots.len() == 1 {
             if parent.is_some()
                 || directory.is_some()
-                || roots[0].path != PathBuf::from(&destination)
+                || roots[0].path != std::path::Path::new(&destination)
             {
                 return Err(DbError::Serialization(
                     "direct checkout binding changed".into(),
@@ -183,7 +181,11 @@ impl Database {
                     .path
                     .to_str()
                     .ok_or_else(|| DbError::Serialization("non UTF-8 root".into()))?,
-                &roots[0].checkout.as_ref().unwrap().checkout,
+                &roots[0]
+                    .checkout
+                    .as_ref()
+                    .ok_or_else(|| DbError::Serialization("missing checkout identity".into()))?
+                    .checkout,
                 &[],
                 ParentKind::External,
                 Some(authority),
@@ -201,7 +203,13 @@ impl Database {
                             .path
                             .to_str()
                             .ok_or_else(|| DbError::Serialization("non UTF-8 root".into()))?,
-                        &roots[0].checkout.as_ref().unwrap().checkout,
+                        &roots[0]
+                            .checkout
+                            .as_ref()
+                            .ok_or_else(|| {
+                                DbError::Serialization("missing checkout identity".into())
+                            })?
+                            .checkout,
                         &[],
                         ParentKind::External,
                         Some(authority),
@@ -229,9 +237,23 @@ impl Database {
                 .map_err(|_| DbError::Serialization("incomplete supplied links".into()))?;
             let targets: [PathBuf; 3] = std::array::from_fn(|i| roots[i].path.clone());
             let identities = [
-                roots[0].checkout.as_ref().unwrap().checkout.clone(),
-                roots[1].checkout.as_ref().unwrap().checkout.clone(),
-                roots[2].directory.as_ref().unwrap().clone(),
+                roots[0]
+                    .checkout
+                    .as_ref()
+                    .ok_or_else(|| DbError::Serialization("missing checkout identity".into()))?
+                    .checkout
+                    .clone(),
+                roots[1]
+                    .checkout
+                    .as_ref()
+                    .ok_or_else(|| DbError::Serialization("missing checkout identity".into()))?
+                    .checkout
+                    .clone(),
+                roots[2]
+                    .directory
+                    .as_ref()
+                    .ok_or_else(|| DbError::Serialization("missing directory identity".into()))?
+                    .clone(),
             ];
             verify_workspace_paths_named(
                 std::path::Path::new(&destination),
@@ -266,6 +288,7 @@ impl Database {
         Ok(destination)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn prepare_or_read_supplied_project_workspace(
         &self,
         claimed: &ClaimedProductCreationJob,
@@ -316,12 +339,20 @@ impl Database {
         } else {
             let targets: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
             Some(fd_identity(&open_authorized_parent(
-                &authority.unwrap().path,
+                &authority
+                    .ok_or_else(|| {
+                        DbError::Serialization("missing supplied parent authority".into())
+                    })?
+                    .path,
                 roots[0]
                     .path
                     .to_str()
                     .ok_or_else(|| DbError::Serialization("non UTF-8 root".into()))?,
-                &roots[0].checkout.as_ref().unwrap().checkout,
+                &roots[0]
+                    .checkout
+                    .as_ref()
+                    .ok_or_else(|| DbError::Serialization("missing checkout identity".into()))?
+                    .checkout,
                 &targets,
                 ParentKind::External,
                 authority,
@@ -339,12 +370,18 @@ impl Database {
             if !self.supplied_claim_live(request, claim, 0).await? {
                 return Err(DbError::Serialization("supplied claim lost".into()));
             }
-            let authority = authority.unwrap();
+            let authority = authority.ok_or_else(|| {
+                DbError::Serialization("missing supplied parent authority".into())
+            })?;
             let source = roots[0]
                 .path
                 .to_str()
                 .ok_or_else(|| DbError::Serialization("non UTF-8 root".into()))?;
-            let source_identity = &roots[0].checkout.as_ref().unwrap().checkout;
+            let source_identity = &roots[0]
+                .checkout
+                .as_ref()
+                .ok_or_else(|| DbError::Serialization("missing checkout identity".into()))?
+                .checkout;
             let parent = open_authorized_parent(
                 &authority.path,
                 source,
@@ -355,7 +392,9 @@ impl Database {
             )?;
             let parent_identity = fd_identity(&parent)?;
             let (identity, _): (String, [String; 0]) = compose_workspace_links(
-                custody_destination.as_ref().unwrap(),
+                custody_destination
+                    .as_ref()
+                    .ok_or_else(|| DbError::Serialization("missing custody destination".into()))?,
                 &[],
                 &[],
                 &parent_identity,
@@ -382,16 +421,33 @@ impl Database {
             }
             let targets: [PathBuf; 3] = std::array::from_fn(|i| roots[i].path.clone());
             let identities = [
-                roots[0].checkout.as_ref().unwrap().checkout.clone(),
-                roots[1].checkout.as_ref().unwrap().checkout.clone(),
-                roots[2].directory.as_ref().unwrap().clone(),
+                roots[0]
+                    .checkout
+                    .as_ref()
+                    .ok_or_else(|| DbError::Serialization("missing checkout identity".into()))?
+                    .checkout
+                    .clone(),
+                roots[1]
+                    .checkout
+                    .as_ref()
+                    .ok_or_else(|| DbError::Serialization("missing checkout identity".into()))?
+                    .checkout
+                    .clone(),
+                roots[2]
+                    .directory
+                    .as_ref()
+                    .ok_or_else(|| DbError::Serialization("missing directory identity".into()))?
+                    .clone(),
             ];
             let (directory, links) = compose_workspace_links(
                 std::path::Path::new(destination),
                 &targets,
                 &identities,
-                parent.unwrap(),
-                roots[0].path.to_str().unwrap(),
+                parent.ok_or_else(|| DbError::Serialization("missing parent identity".into()))?,
+                roots[0]
+                    .path
+                    .to_str()
+                    .ok_or_else(|| DbError::Serialization("non UTF-8 root".into()))?,
                 &identities[0],
                 ParentKind::External,
                 authority,
@@ -407,7 +463,7 @@ impl Database {
                 ));
             }
             for (ordinal, link) in links.iter().enumerate() {
-                sqlx::query("INSERT INTO project_supplied_links(request_id,ordinal,link_identity) VALUES (?1,?2,?3)").bind(request).bind(ordinal as i64).bind(link).execute(&mut *tx).await?;
+                sqlx::query("INSERT INTO project_supplied_links(request_id,ordinal,link_identity) VALUES (?1,?2,?3)").bind(request).bind(i64::try_from(ordinal).map_err(|_| DbError::Serialization("invalid link ordinal".into()))?).bind(link).execute(&mut *tx).await?;
             }
             tx.commit().await?;
         }
