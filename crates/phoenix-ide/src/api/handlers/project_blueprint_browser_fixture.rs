@@ -11622,6 +11622,14 @@ async fn managed_single_project_real_browser() {
             .unwrap()
             .success());
     }
+    let alternate = root.join("alternate-source");
+    assert!(phoenix_core::git::test_command(&[])
+        .arg("clone")
+        .arg(&source)
+        .arg(&alternate)
+        .status()
+        .unwrap()
+        .success());
     #[cfg(target_os = "linux")]
     let parent = root.join("compositions");
     #[cfg(target_os = "macos")]
@@ -11670,6 +11678,7 @@ async fn managed_single_project_real_browser() {
             crate::api::federation::gate::TEST_OWNER_PASSWORD,
         )
         .env("PHOENIX_PROJECT_GIT_ROOT", &source)
+        .env("PHOENIX_PROJECT_ALTERNATE_ROOT", &alternate)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -11842,6 +11851,7 @@ async fn managed_single_project_real_browser() {
         "single browser failed: {status}; {remaining}"
     );
     assert!(remaining.contains("single-cold-followup"));
+    assert!(remaining.contains("single-project-edited-archived"));
     server.abort();
 }
 

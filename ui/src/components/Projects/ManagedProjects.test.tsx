@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { ManagedProjectRecoveryReview } from './ManagedProjects';
+import { ManagedProjectRecoveryReview, ManagedProjects } from './ManagedProjects';
 
 const roots: [string, string][] = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
 
@@ -36,5 +36,28 @@ describe('managed Project recovery review', () => {
     expect(await screen.findByText(/archived, unavailable, or unsupported/)).toBeInTheDocument();
     expect(screen.getByText('Git checkout 2: saved /second')).toBeInTheDocument();
     expect(screen.queryByText(/current \/changed/)).not.toBeInTheDocument();
+  });
+});
+
+
+describe('managed Project lifecycle', () => {
+  it('retains a stale edit and reviews current data without silently replacing it', async () => {
+    const original = { id: 'p', name: 'Original', checkout_one: '/first', checkout_two: null, shared_folder: null };
+    const changed = { ...original, name: 'Changed elsewhere' };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => [original] })
+      .mockResolvedValueOnce({ ok: false, status: 409 })
+      .mockResolvedValueOnce({ ok: true, json: async () => [changed] });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<ManagedProjects onSelect={() => {}} />);
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    const name = screen.getByDisplayValue('Original');
+    fireEvent.change(name, { target: { value: 'My unsaved draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your draft was not saved');
+    fireEvent.click(screen.getByRole('button', { name: 'Review current Project' }));
+    expect(await screen.findByText(/Current: Changed elsewhere/)).toBeInTheDocument();
+    expect(screen.getByDisplayValue('My unsaved draft')).toBeInTheDocument();
   });
 });

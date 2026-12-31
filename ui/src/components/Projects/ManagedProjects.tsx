@@ -49,6 +49,9 @@ export function ManagedProjects({ onSelect }: { onSelect: (project: ManagedProje
   const [sharedFolder, setSharedFolder] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<ManagedProject | null>(null);
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [currentReview, setCurrentReview] = useState<ManagedProject | 'unavailable' | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -86,6 +89,54 @@ export function ManagedProjects({ onSelect }: { onSelect: (project: ManagedProje
     }
   }
 
+  async function update(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editing) return;
+    const data = new FormData(event.currentTarget);
+    const replacement = {
+      name: String(data.get('name') ?? ''), checkout_one: String(data.get('checkout_one') ?? ''),
+      checkout_two: String(data.get('checkout_two') ?? '') || null,
+      shared_folder: String(data.get('shared_folder') ?? '') || null,
+    };
+    const { id, ...expected } = editing;
+    setBusy(true); setError('');
+    try {
+      const response = await fetch(`/api/managed-projects/${encodeURIComponent(id)}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expected, replacement }),
+      });
+      if (response.status === 409) throw new Error('Project changed or was archived. Your draft was not saved; review the current Project before trying again.');
+      if (!response.ok) throw new Error('Project could not be saved. Check the name and roots.');
+      const project = await response.json() as ManagedProject;
+      setProjects(previous => (previous ?? []).map(item => item.id === id ? project : item));
+      onSelect(project); setEditing(null);
+    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Project could not be saved.'); }
+    finally { setBusy(false); }
+  }
+
+  async function reviewCurrent() {
+    if (!editing) return;
+    setBusy(true);
+    try {
+      const response = await fetch('/api/managed-projects');
+      if (!response.ok) throw new Error('Unable to review the current Project.');
+      const list = await response.json() as ManagedProject[];
+      setCurrentReview(list.find(project => project.id === editing.id) ?? 'unavailable');
+    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Unable to review the current Project.'); }
+    finally { setBusy(false); }
+  }
+
+  async function archive() {
+    if (!selected) return;
+    setBusy(true); setError('');
+    try {
+      const response = await fetch(`/api/managed-projects/${encodeURIComponent(selected)}/archive`, { method: 'POST' });
+      if (!response.ok) throw new Error('Project could not be archived; refresh the Project list.');
+      setProjects(previous => (previous ?? []).filter(item => item.id !== selected));
+      setSelected(''); onSelect(null); setEditing(null); setConfirmArchive(false);
+    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Project could not be archived.'); }
+    finally { setBusy(false); }
+  }
+
   return (
     <section className="managed-projects" aria-label="Managed Projects">
       <h2>Managed Projects</h2>
@@ -94,14 +145,34 @@ export function ManagedProjects({ onSelect }: { onSelect: (project: ManagedProje
         <>
           <label>Project <select value={selected} onChange={(event) => {
             const id = event.target.value;
-            setSelected(id);
+            setSelected(id); setEditing(null); setConfirmArchive(false); setCurrentReview(null);
             const project = projects.find((entry) => entry.id === id);
             onSelect(project ?? null);
           }}>
             <option value="">Select a Project</option>
             {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select></label>
-          {selected && <p>Enter an objective below and send it to create a managed Project conversation.</p>}
+          {selected && <>
+            <p>Enter an objective below and send it to create a managed Project conversation.</p>
+            {!editing && <button type="button" onClick={() => setEditing(projects.find(item => item.id === selected) ?? null)}>Edit Project</button>}
+            {editing && <form key={editing.id} onSubmit={event => void update(event)}>
+              <p>Changes apply to future conversations only; existing conversations retain their captured roots.</p>
+              <label>Name <input name="name" required defaultValue={editing.name} /></label>
+              <label>Git checkout 1 <input name="checkout_one" required defaultValue={editing.checkout_one} /></label>
+              <label>Git checkout 2 <input name="checkout_two" defaultValue={editing.checkout_two ?? ''} /></label>
+              <label>Shared folder <input name="shared_folder" defaultValue={editing.shared_folder ?? ''} /></label>
+              <button type="button" disabled={busy} onClick={() => void reviewCurrent()}>Review current Project</button>
+              {currentReview === 'unavailable' && <p>Current Project is archived or unavailable.</p>}
+              {currentReview && currentReview !== 'unavailable' && <p>Current: {currentReview.name}; {currentReview.checkout_one}; {currentReview.checkout_two ?? '(absent)'}; {currentReview.shared_folder ?? '(absent)'}</p>}
+              <button type="submit" disabled={busy}>Save changes</button>
+              <button type="button" disabled={busy} onClick={() => setEditing(null)}>Cancel edit</button>
+            </form>}
+            {!confirmArchive ? <button type="button" onClick={() => setConfirmArchive(true)}>Archive Project</button> : <div>
+              <p>Archive this Project? Existing conversations and History remain unchanged.</p>
+              <button type="button" disabled={busy} onClick={() => void archive()}>Confirm archive</button>
+              <button type="button" disabled={busy} onClick={() => setConfirmArchive(false)}>Cancel archive</button>
+            </div>}
+          </>}
           <details>
             <summary>Save a Project</summary>
             <form onSubmit={(event) => void save(event)}>

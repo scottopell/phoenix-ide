@@ -59,6 +59,18 @@ pub(super) fn routes() -> RecordedRouter<AppState> {
     RecordedRouter::new()
         .route("/api/managed-projects", get(list).post(save))
         .route(
+            "/api/managed-projects/{project_id}",
+            axum::routing::put(edit),
+        )
+        .route(
+            "/api/managed-projects/{project_id}/archive",
+            super::post(archive),
+        )
+        .route(
+            "/api/managed-projects/conversations/{conversation_id}/project",
+            get(member_project),
+        )
+        .route(
             "/api/managed-projects/{project_id}/members",
             super::post(create_member),
         )
@@ -176,6 +188,26 @@ async fn save(
     Json(input): Json<NewProject>,
 ) -> Result<(StatusCode, Json<Project>), StatusCode> {
     enabled()?;
+    let project = blueprint(uuid::Uuid::new_v4().to_string(), input)?;
+    let check = project.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::project_root_observation::validate_blueprint(&check)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    state
+        .db
+        .insert_project_blueprint(&project.id, &project.name, &project.roots)
+        .await
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(supported(project).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?),
+    ))
+}
+
+fn blueprint(id: String, input: NewProject) -> Result<ProjectBlueprint, StatusCode> {
     let mut roots = vec![ProjectBlueprintRoot {
         kind: ProjectRootKind::GitCheckout,
         location: input.checkout_one,
@@ -194,27 +226,82 @@ async fn save(
         }
         _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
     }
-    let project = ProjectBlueprint {
-        id: uuid::Uuid::new_v4().to_string(),
+    Ok(ProjectBlueprint {
+        id,
         name: input.name,
         roots,
-    };
-    let check = project.clone();
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditProject {
+    expected: NewProject,
+    replacement: NewProject,
+}
+
+async fn edit(
+    _owner: OwnerAuthenticated,
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(input): Json<EditProject>,
+) -> Result<Json<Project>, StatusCode> {
+    enabled()?;
+    let expected = blueprint(id.clone(), input.expected)?;
+    let replacement = blueprint(id, input.replacement)?;
+    let check = replacement.clone();
     tokio::task::spawn_blocking(move || {
         crate::project_root_observation::validate_blueprint(&check)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-    state
+    if !state
         .db
-        .insert_project_blueprint(&project.id, &project.name, &project.roots)
+        .compare_replace_project_blueprint(&expected, &replacement)
         .await
-        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(supported(project).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?),
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(Json(
+        supported(replacement).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
     ))
+}
+
+async fn archive(
+    _owner: OwnerAuthenticated,
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    enabled()?;
+    if !state
+        .db
+        .archive_project_blueprint(&id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct MemberProject {
+    name: String,
+    archived: bool,
+}
+
+async fn member_project(
+    _owner: OwnerAuthenticated,
+    State(state): State<AppState>,
+    axum::extract::Path(conversation_id): axum::extract::Path<String>,
+) -> Result<Json<MemberProject>, StatusCode> {
+    enabled()?;
+    let row: Option<(String, bool)> = sqlx::query_as("SELECT project.name, project.archived FROM conversations conversation JOIN work_scopes scope ON scope.id=conversation.work_scope_id JOIN managed_project_members member ON member.request_id=scope.project_mapping_request_id JOIN product_creation_projects capture ON capture.request_id=member.request_id JOIN named_projects project ON project.id=capture.project_id WHERE conversation.id=?1")
+        .bind(conversation_id).fetch_optional(state.db.pool()).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (name, archived) = row.ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(MemberProject { name, archived }))
 }
 
 #[derive(Deserialize)]
