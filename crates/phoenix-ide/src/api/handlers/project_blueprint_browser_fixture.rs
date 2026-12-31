@@ -11231,6 +11231,36 @@ async fn managed_project_real_browser_first_response() {
         .await
         .unwrap();
     let plan = db.managed_project_plan(request_id).await.unwrap();
+    let mut expected_parent_entries = initial_parent_entries.clone();
+    expected_parent_entries.push(
+        std::path::Path::new(&managed_root)
+            .file_name()
+            .unwrap()
+            .to_os_string(),
+    );
+    expected_parent_entries.sort();
+    assert_eq!(
+        std::path::Path::new(&managed_root).parent(),
+        Some(parent.as_path())
+    );
+    assert!(std::path::Path::new(&managed_root).is_dir());
+    assert_eq!(parent_entries(&parent), expected_parent_entries);
+    for (ordinal, source) in [&first, &second].into_iter().enumerate() {
+        let after = git_snapshot(source, &["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            after
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            initial_worktrees[ordinal]
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count()
+                + 1,
+            "exact replay must not create another linked worktree"
+        );
+    }
+
     let first_exposure = plan
         .roots()
         .iter()

@@ -425,7 +425,11 @@ mod tests {
             axum::extract::Path("unused-project".into()),
             Json(ManagedMemberRequest {
                 creation: request,
-                expected_roots: Vec::new(),
+                expected_roots: vec![
+                    ("git_checkout".into(), "/unused".into()),
+                    ("git_checkout".into(), "/unused-second".into()),
+                    ("directory".into(), "/unused-shared".into()),
+                ],
             }),
         )
         .await;

@@ -776,6 +776,49 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
   });
 
+  it('keeps polling after a stale paused 404 while the explicit retry is still pending', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    const expectedRoots = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
+    seedStoredCreation('request-1', { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots, guidance: 'Restore first' });
+    const oldGet = deferred<ProductConversationCreationObservation>();
+    const retry = deferred<{ request_id: string; product_conversation_id: string }>();
+    apiMock.getProductConversationCreation.mockReturnValueOnce(oldGet.promise).mockResolvedValue(published);
+    apiMock.createProductConversation.mockReturnValueOnce(retry.promise);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    let retryResult: Promise<void> | undefined;
+    await act(async () => {
+      retryResult = hook.result.current.retryMissingRoot();
+      await Promise.resolve();
+      oldGet.reject(new ApiResponseError('Not found', 404));
+      await Promise.resolve();
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(2);
+    expect(hook.navigate).toHaveBeenCalledWith('/c/canonical-product-1');
+    expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+    await act(async () => { retry.resolve({ request_id: 'request-1', product_conversation_id: 'product-1' }); await retryResult; });
+    expect(storedCreation()).toBeNull();
+  });
+
+  it('retries publication cleanup when clearing the stored request fails', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    const expectedRoots = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
+    seedStoredCreation('request-1', { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots, guidance: 'Restore first' });
+    creationStoreMock.clearProductCreationRequest.mockRejectedValueOnce(new Error('disk unavailable'));
+    apiMock.getProductConversationCreation.mockResolvedValue(published);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(hook.result.current.error).toContain('Unable to clear the published creation');
+    expect(storedCreation()).toMatchObject({ kind: 'managed-accepted', request });
+    expect(hook.navigate).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(2);
+    expect(hook.navigate).toHaveBeenCalledWith('/c/canonical-product-1');
+    expect(storedCreation()).toBeNull();
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
   it('does not resend a managed uncertain request when recovery storage fails and reload sees 404', async () => {
     const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
     const expectedRoots = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
@@ -920,7 +963,7 @@ describe('exact-request creation observation', () => {
     apiMock.getProductConversationCreation.mockResolvedValue({ ...(kind === 'failed' ? failed : cancelled), request_id: 'request-2' });
     await act(async () => { await hook.result.current.handleSend(); });
     expect(readManagedRecoveryDraft()).toBeNull();
-    expect(storedCreation()).toEqual(expect.objectContaining({ requestId: 'request-2' }));
+    expect(storedCreation()).toMatchObject({ kind: 'managed-accepted', request: { request_id: 'request-2' }, managedProjectId: 'selected-project', productConversationId: 'product-1' });
     hook.unmount();
     const reloaded = mountCreation();
     await prepareCreation(reloaded);

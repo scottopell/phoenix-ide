@@ -378,7 +378,15 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setCreationObservation(result);
         setError(null);
         if (result.kind === 'published') {
-          await clearProductCreationRequest(observedRequestId);
+          try {
+            await clearProductCreationRequest(observedRequestId);
+          } catch (error) {
+            if (isCurrent()) {
+              setError(`Unable to clear the published creation; checking again. ${error instanceof Error ? error.message : ''}`);
+              timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
+            }
+            return;
+          }
           if (!isCurrent()) return;
           activeRequestRef.current = null;
           setObservedRequest(null);
@@ -405,7 +413,11 @@ export function useCreateConversation(navigate: (path: string) => void) {
           return;
         }
       } catch (err) {
-        if (!isCurrent() || activeRequestRef.current !== issuedFor) return;
+        if (!isCurrent()) return;
+        if (activeRequestRef.current !== issuedFor) {
+          timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
+          return;
+        }
         if (err instanceof ApiResponseError && err.status === 404) {
           const active = activeRequestRef.current;
           if (active?.kind === 'managed-accepted') {
