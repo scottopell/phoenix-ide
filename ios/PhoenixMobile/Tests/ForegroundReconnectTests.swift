@@ -425,20 +425,35 @@ final class ForegroundReconnectTests: XCTestCase {
         let session = try await open()
         session.setFirstOpenDeadlineForTesting(0.5)
         model.backgrounded()
-        server.stalls = 4
-        server.forget()
+        server.stalls = .max
+
+        func waitingToRetry() -> Bool {
+            if case .waitingToRetry = session.connection { return true }
+            return false
+        }
+
+        // An open deadline can expire before the loopback server receives the
+        // request. Count the two attempts at their distinct client retry states.
         model.foregrounded()
-        await eventually("the second timed out") { session.grownDeadline == 2 }
-        XCTAssertEqual(server.count("/stream"), 2)
-        // Not a return, nor the short attempt it starts with.
+        await eventually("first attempt timed out") { waitingToRetry() }
+        XCTAssertEqual(session.grownDeadline, 1)
+        let firstRetry = session.connection
+        await eventually("second attempt timed out") { waitingToRetry() && session.connection != firstRetry }
+        XCTAssertEqual(session.grownDeadline, 2)
+
+        // A return restarts the short attempt, without resetting the longer deadline.
         model.backgrounded()
         model.foregrounded()
-        await eventually("the short one timed out") {
-            if case .waitingToRetry = session.connection { return true } else { return false }
-        }
+        await eventually("foreground attempt timed out") { waitingToRetry() }
         XCTAssertEqual(session.grownDeadline, 2)
+        let foregroundRetry = session.connection
+
         session.reconnectNow()
         XCTAssertEqual(session.grownDeadline, 2)
+        await eventually("manual attempt timed out") { waitingToRetry() && session.connection != foregroundRetry }
+        XCTAssertEqual(session.grownDeadline, 2)
+        XCTAssertFalse(session.showsLatest)
+        server.stalls = 0
         await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
         XCTAssertEqual(session.grownDeadline, 1)
     }

@@ -40,8 +40,10 @@ extension PhoenixMobileFixtureUITests {
 
     func testTheHandlesSelectAcrossBlocks() {
         launchSelecting()
-        let item = block("Watch the error")
-        dragFromTheHeading(to: item.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.6)))
+        // The selection endpoint sits above the finger. Aim a block beyond the bullet
+        // being checked, not at the line that can leave its last character unselected.
+        let quote = block("Nobody deploys")
+        dragFromTheHeading(to: quote.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.6)))
         attachScreenshot(named: "select-2-across")
         XCTAssertTrue(element("noteDock").appears(within: 5))
         XCTAssertTrue(dockText().contains("Drain the old hosts first"), dockText())
@@ -60,9 +62,18 @@ extension PhoenixMobileFixtureUITests {
     /// A handle held at the edge brings the rest of the message into view.
     func testAHandleHeldAtTheEdgeScrolls() {
         launchSelecting()
+        let transcript = element("conversation.transcript")
+        let start = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        // Set up the viewport without a selection. Step 8 must still be out of reach
+        // so only the subsequent handle drag can bring it into view.
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -75)),
+                    withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertTrue(block("Rollout").isHittable)
+        let step = block("Step 8 waits")
+        XCTAssertFalse(step.isHittable, "Step 8 starts offscreen")
         dragFromTheHeading(to: transcriptBottom(), hold: 2)
         attachScreenshot(named: "select-3-edge")
-        XCTAssertTrue(block("Step 8").isHittable, "the transcript scrolled")
+        XCTAssertTrue(step.isHittable, "the transcript scrolled")
         XCTAssertTrue(element("noteDock").exists)
     }
 
