@@ -771,7 +771,7 @@ describe('exact-request creation observation', () => {
       oldGet.reject(new ApiResponseError('Not found', 404));
       await Promise.resolve();
     });
-    expect(storedCreation()).toMatchObject({ kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    expect(storedCreation()).toMatchObject({ kind: 'managed-accepted', request, managedProjectId: 'project-1', expectedRoots, productConversationId: 'product-1' });
     expect(creationStoreMock.clearProductCreationRequest).not.toHaveBeenCalled();
     expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
   });
@@ -803,8 +803,27 @@ describe('exact-request creation observation', () => {
     expect(storedCreation()).toMatchObject({ kind: 'paused', request });
     expect(hook.result.current.error).toContain('disk unavailable');
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
-    expect(storedCreation()).toMatchObject({ kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    expect(storedCreation()).toMatchObject({ kind: 'managed-accepted', request, managedProjectId: 'project-1', expectedRoots, productConversationId: 'product-1' });
     expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(2);
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
+  it('keeps an accepted managed request and its captured roots across 404 and reload', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    const expectedRoots = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
+    const accepted = { version: 3, kind: 'managed-accepted', request, managedProjectId: 'project-1', expectedRoots, productConversationId: 'product-1' };
+    seedStoredCreation('request-1', accepted);
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(storedCreation()).toEqual(accepted);
+    hook.unmount();
+    mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(storedCreation()).toEqual(accepted);
+    expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(3);
+    expect(creationStoreMock.clearProductCreationRequest).not.toHaveBeenCalled();
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
 
@@ -815,7 +834,7 @@ describe('exact-request creation observation', () => {
     apiMock.getProductConversationCreation.mockResolvedValue(pending);
     mountCreation();
     await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
-    expect(storedCreation()).toMatchObject({ kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    expect(storedCreation()).toMatchObject({ kind: 'managed-accepted', request, managedProjectId: 'project-1', expectedRoots, productConversationId: 'product-1' });
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
 

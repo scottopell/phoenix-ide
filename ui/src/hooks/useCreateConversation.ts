@@ -76,6 +76,13 @@ function immutableCreationIntent(request: Omit<CreateProductConversationRequest,
   });
 }
 
+function acceptedCreation(active: PendingCreationRequest, productConversationId: string): PendingCreationRequest {
+  if (active.kind !== 'accepted' && active.managedProjectId) {
+    return { version: 3, kind: 'managed-accepted', request: active.request, managedProjectId: active.managedProjectId, ...(active.expectedRoots ? { expectedRoots: active.expectedRoots } : {}), productConversationId };
+  }
+  return { version: 3, kind: 'accepted', requestId: creationRequestId(active), productConversationId };
+}
+
 export function useCreateConversation(navigate: (path: string) => void) {
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -204,7 +211,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setError(`Unable to restore this tab's creation request; no new request will be sent. ${storageError instanceof Error ? storageError.message : ''}`);
       });
     return () => { active = false; };
-  }, [initialActiveRequestId]);
+  }, [initialActiveRequestId, setDraft]);
 
   useEffect(() => {
     const unsub = subscribeModels(modelsData => {
@@ -285,9 +292,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         : await api.createProductConversation(uncertain.request);
       if (!isCurrent()) return;
       if (response.request_id !== uncertain.request.request_id) throw new Error('Creation acceptance did not match the submitted request.');
-      const accepted: PendingCreationRequest = {
-        version: 3, kind: 'accepted', requestId: response.request_id, productConversationId: response.product_conversation_id,
-      };
+      const accepted = acceptedCreation(uncertain, response.product_conversation_id);
       await storeProductCreationRequest(accepted);
       if (!isCurrent()) return;
       activeRequestRef.current = accepted;
@@ -354,15 +359,13 @@ export function useCreateConversation(navigate: (path: string) => void) {
         const result = await api.getProductConversationCreation(observedRequestId, controller.signal);
         if (!isCurrent()) return;
         const active = activeRequestRef.current;
-        const expectedProductId = active?.kind === 'accepted' ? active.productConversationId : null;
+        const expectedProductId = active?.kind === 'accepted' || active?.kind === 'managed-accepted' ? active.productConversationId : null;
         if (result.request_id !== observedRequestId
           || (expectedProductId !== null && result.product_conversation_id !== expectedProductId)) {
           throw new Error('Creation status did not match the submitted request. Continuing to observe the original request.');
         }
-        if (expectedProductId === null) {
-          const acceptedRequest: PendingCreationRequest = {
-            version: 3, kind: 'accepted', requestId: result.request_id, productConversationId: result.product_conversation_id,
-          };
+        if (active && active.kind !== 'accepted' && active.kind !== 'managed-accepted') {
+          const acceptedRequest = acceptedCreation(active, result.product_conversation_id);
           activeRequestRef.current = acceptedRequest;
           try {
             await storeProductCreationRequest(acceptedRequest);
@@ -405,6 +408,11 @@ export function useCreateConversation(navigate: (path: string) => void) {
         if (!isCurrent() || activeRequestRef.current !== issuedFor) return;
         if (err instanceof ApiResponseError && err.status === 404) {
           const active = activeRequestRef.current;
+          if (active?.kind === 'managed-accepted') {
+            setError('The accepted Project request is not observable yet. Continuing to check the same request.');
+            timeout = window.setTimeout(() => { void checkCreation(); }, CREATION_OBSERVATION_INTERVAL_MS);
+            return;
+          }
           if (active?.kind === 'accepted') {
             const released = await releaseCreation('This conversation creation was removed from the server. You can start a new conversation.');
             if (released) return;

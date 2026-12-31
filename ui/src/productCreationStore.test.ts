@@ -150,6 +150,17 @@ describe('product creation recovery records', () => {
     expect(parsePendingCreationRequest({ ...stored, managedProjectId: '' })).toBeNull();
   });
 
+  it('persists accepted managed identity and captured recipe, including legacy requests without roots', async () => {
+    const request = { request_id: 'managed-request', cwd: '/repo', objective: 'original', model: 'm' };
+    const legacy = { version: 3 as const, kind: 'managed-accepted' as const, request, managedProjectId: 'project-1', productConversationId: 'product-1' };
+    const captured = { ...legacy, expectedRoots: [['git_checkout', '/repo'], ['git_checkout', '/other'], ['directory', '/shared']] as [string, string][] };
+    await storeProductCreationRequest(captured);
+    expect(await readProductCreationRequest(request.request_id)).toEqual(captured);
+    expect(parsePendingCreationRequest(legacy)).toEqual(legacy);
+    expect(parsePendingCreationRequest({ ...captured, managedProjectId: '' })).toBeNull();
+    expect(parsePendingCreationRequest({ ...captured, productConversationId: '' })).toBeNull();
+  });
+
   it('rejects a saved recipe without its managed Project identity', () => {
     const request = { request_id: 'request-1', cwd: '/repo', objective: 'x', model: 'm' };
     const expectedRoots = [['git_checkout', '/repo'], ['git_checkout', '/other'], ['directory', '/shared']];

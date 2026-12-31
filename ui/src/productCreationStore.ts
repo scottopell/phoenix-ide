@@ -8,6 +8,7 @@ const ACTIVE_REQUEST_KEY = 'phoenix-active-product-create-request';
 export type PendingCreationRequest =
   | { readonly version: 3; readonly kind: 'uncertain'; readonly request: CreateProductConversationRequest; readonly managedProjectId?: string; readonly expectedRoots?: [string, string][] }
   | { readonly version: 3; readonly kind: 'paused'; readonly request: CreateProductConversationRequest; readonly managedProjectId: string; readonly expectedRoots: [string, string][]; readonly guidance: string }
+  | { readonly version: 3; readonly kind: 'managed-accepted'; readonly request: CreateProductConversationRequest; readonly managedProjectId: string; readonly expectedRoots?: [string, string][]; readonly productConversationId: string }
   | { readonly version: 3; readonly kind: 'accepted'; readonly requestId: string; readonly productConversationId: string };
 
 export function creationRequestId(pending: PendingCreationRequest): string {
@@ -34,12 +35,16 @@ function isCreateRequest(value: unknown): value is CreateProductConversationRequ
 export function parsePendingCreationRequest(value: unknown): PendingCreationRequest | null {
   if (!value || typeof value !== 'object') return null;
   const stored = value as Record<string, unknown>;
-  if (stored['version'] !== 3 || (stored['kind'] !== 'uncertain' && stored['kind'] !== 'accepted' && stored['kind'] !== 'paused')) return null;
-  if ((stored['kind'] === 'uncertain' || stored['kind'] === 'paused') && isCreateRequest(stored['request'])
+  if (stored['version'] !== 3 || (stored['kind'] !== 'uncertain' && stored['kind'] !== 'accepted' && stored['kind'] !== 'managed-accepted' && stored['kind'] !== 'paused')) return null;
+  if ((stored['kind'] === 'uncertain' || stored['kind'] === 'paused' || stored['kind'] === 'managed-accepted') && isCreateRequest(stored['request'])
     && (stored['managedProjectId'] === undefined || (typeof stored['managedProjectId'] === 'string' && stored['managedProjectId'].length > 0))) {
     const roots = stored['expectedRoots'];
     if (roots !== undefined && (!Array.isArray(roots) || roots.length !== 3 || !roots.every((r: unknown) => Array.isArray(r) && r.length === 2 && r.every((v: unknown) => typeof v === 'string')))) return null;
     if (roots !== undefined && !stored['managedProjectId']) return null;
+    if (stored['kind'] === 'managed-accepted') {
+      if (!stored['managedProjectId'] || typeof stored['productConversationId'] !== 'string' || !stored['productConversationId']) return null;
+      return { version: 3, kind: 'managed-accepted', request: stored['request'], managedProjectId: stored['managedProjectId'] as string, ...(roots ? { expectedRoots: roots as [string, string][] } : {}), productConversationId: stored['productConversationId'] };
+    }
     if (stored['kind'] === 'paused' && (typeof stored['guidance'] !== 'string' || !stored['managedProjectId'] || !roots)) return null;
     if (stored['kind'] === 'paused') return { version: 3, kind: 'paused', request: stored['request'], managedProjectId: stored['managedProjectId'] as string, expectedRoots: roots as [string, string][], guidance: stored['guidance'] as string };
     return { version: 3, kind: 'uncertain', request: stored['request'], ...(stored['managedProjectId'] ? { managedProjectId: stored['managedProjectId'] as string, ...(roots ? { expectedRoots: roots as [string, string][] } : {}) } : {}) };
