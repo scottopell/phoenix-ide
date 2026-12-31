@@ -247,7 +247,7 @@ describe('ProductConversation row actions', () => {
     /></MemoryRouter>);
     fireEvent.click(view.getByRole('button', { name: /^Actions for conversation/ }));
     fireEvent.click(view.getByRole('button', { name: 'Copy link' }));
-    expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/c/${id}`);
+    expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/c/${id}`, undefined, expect.any(HTMLElement));
     expect(await view.findByText('Copied.')).toBeVisible();
     expect(open).not.toHaveBeenCalled();
     expect(view.queryByRole('button', { name: /Mark as|Rename|Close conversation/ })).not.toBeInTheDocument();

@@ -30,8 +30,13 @@ try {
   await page.getByLabel('Conversation actions', { exact: true }).focus();
   await page.keyboard.press('Enter');
   await page.keyboard.press('Tab');
+  // Force the legacy clipboard path, which must keep focus and feedback inside the menu.
+  await page.evaluate(() => Object.defineProperty(navigator.clipboard, 'writeText', {
+    value: () => Promise.reject(new Error('clipboard permission denied')),
+  }));
   await page.keyboard.press('Enter');
   await page.getByText('Copied.', { exact: true }).waitFor();
+  assert.equal(await page.locator(':focus').textContent(), 'Copy link');
   assert.equal(await readClipboard(), copied, 'keyboard copy from header matches sidebar');
 
   fixture.searchParams.set('renamed', '1');

@@ -2020,10 +2020,10 @@ describe('ProductConversationPage', () => {
     await waitForPageReady();
     fireEvent.click(screen.getByLabelText('Conversation actions'));
     fireEvent.click(screen.getByRole('button', { name: 'Copy link' }));
-    expect(copyToClipboard).toHaveBeenNthCalledWith(1, `${window.location.origin}/c/${id}`);
+    expect(copyToClipboard).toHaveBeenNthCalledWith(1, `${window.location.origin}/c/${id}`, undefined, expect.any(HTMLElement));
     expect(await screen.findByText('Copied.')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Copy reference' }));
-    expect(copyToClipboard).toHaveBeenNthCalledWith(2, `@conv:${id}`);
+    expect(copyToClipboard).toHaveBeenNthCalledWith(2, `@conv:${id}`, undefined, expect.any(HTMLElement));
     expect(await screen.findByText('Could not copy.')).toBeVisible();
     expect(screen.queryByText('Copied.')).not.toBeInTheDocument();
   });

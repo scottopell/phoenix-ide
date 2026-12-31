@@ -19,7 +19,7 @@ export function ConversationCopyActions({ id, title }: { id: string; title: stri
           event.stopPropagation();
           const request = ++attempt.current;
           setFeedback('');
-          const copied = await copyToClipboard(value);
+          const copied = await copyToClipboard(value, undefined, event.currentTarget.parentElement ?? undefined);
           if (request === attempt.current) setFeedback(copied ? 'Copied.' : 'Could not copy.');
         }}>{label}</button>
       ))}
