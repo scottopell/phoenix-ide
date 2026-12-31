@@ -119,6 +119,22 @@ fn prompt_path(lookup: &Value) -> String {
     format!("/api/conversations/{head}/system-prompt")
 }
 
+fn write_user_override(fixture: &Fixture) {
+    fixture.write(
+        &fixture.user,
+        CONFIG,
+        &format!(
+            r#"version = 1
+[coordinators.helper]
+enabled = true
+instructions = {USER_PROMPT:?}
+model_route = {{ model = {MODEL:?}, access_plan = {PLAN:?} }}
+mcp_catalog = "follow_user"
+"#
+        ),
+    );
+}
+
 #[tokio::test]
 async fn user_named_config_overrides_and_restores_system_on_restart() {
     let fixture = Fixture::new();
@@ -128,7 +144,7 @@ async fn user_named_config_overrides_and_restores_system_on_restart() {
         &fixture.system,
         CONFIG,
         &format!(
-            r#"version = 1
+                    r"version = 1
 [coordinators.helper]
 enabled = true
 instructions = {SYSTEM_PROMPT:?}
@@ -136,7 +152,7 @@ instructions = {SYSTEM_PROMPT:?}
 enabled = true
 instructions = {OTHER_PROMPT:?}
 "#
-        ),
+                ),
     );
 
     let db = Database::open_migrated_for_test(db_path).await.unwrap();
@@ -175,19 +191,7 @@ instructions = {OTHER_PROMPT:?}
     assert_eq!(message["content"]["text"], MESSAGE_TEXT);
     drop(system);
 
-    fixture.write(
-        &fixture.user,
-        CONFIG,
-        &format!(
-            r#"version = 1
-[coordinators.helper]
-enabled = true
-instructions = {USER_PROMPT:?}
-model_route = {{ model = {MODEL:?}, access_plan = {PLAN:?} }}
-mcp_catalog = "follow_user"
-"#
-        ),
-    );
+    write_user_override(&fixture);
     let user = Startup::start(&fixture, Database::open(db_path).await.unwrap()).await;
     assert_eq!(user.read(HELPER).await, helper);
     assert_eq!(user.read(history_path).await, history);
