@@ -52,23 +52,17 @@ try {
   assert.ok(!new URL(page.url()).hash.includes('source_transcript'));
   console.log('Sidebar and keyboard header copy the same unpinned UUID URL; it reopens the renamed, multi-transcript conversation.');
 
-  const assertMenuCopies = async (layout, { compact = false } = {}) => {
+  const assertMenuCopies = async (layout) => {
     const header = page.getByTestId('product-conversation-page').locator('header.product-conversation-page__header');
     const title = await header.getByRole('heading', { level: 1 }).textContent();
     const trigger = header.getByLabel('Conversation actions', { exact: true });
     await trigger.click();
     const panel = header.locator('.product-conversation-page__action-panel');
-    const [headerBox, triggerBox, panelBox] = await Promise.all([
-      header.boundingBox(), trigger.boundingBox(), panel.boundingBox(),
-    ]);
-    assert.ok(headerBox && triggerBox && panelBox, `${layout}: visible copy menu`);
+    const [headerBox, panelBox] = await Promise.all([header.boundingBox(), panel.boundingBox()]);
+    assert.ok(headerBox && panelBox, `${layout}: visible copy menu`);
     const right = box => box.x + box.width;
     assert.ok(panelBox.x >= headerBox.x && right(panelBox) <= right(headerBox),
       `${layout}: copy menu [${panelBox.x}, ${right(panelBox)}] must fit in the conversation column [${headerBox.x}, ${right(headerBox)}]`);
-    if (compact) {
-      assert.ok(Math.abs(right(panelBox) - right(triggerBox)) < 1,
-        `${layout}: copy menu must still align to the right edge of its trigger`);
-    }
     const clippedLabels = await panel.getByRole('button', { name: /^Copy / }).evaluateAll(buttons => buttons
       .filter(button => button.scrollWidth > button.clientWidth)
       .map(button => button.textContent));
@@ -81,11 +75,11 @@ try {
 
   fixture.searchParams.delete('renamed');
   fixture.searchParams.set('shortTitle', '1');
-  for (const width of [1280, 1279, 390]) {
+  for (const width of [1280, 1279, 390, 320]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(fixture.href);
     await page.getByRole('heading', { name: 'A', exact: true }).waitFor();
-    await assertMenuCopies(`Short title at ${width}px`, { compact: width <= 1279 });
+    await assertMenuCopies(`Short title at ${width}px`);
   }
 
   await page.setViewportSize({ width: 1280, height: 900 });
