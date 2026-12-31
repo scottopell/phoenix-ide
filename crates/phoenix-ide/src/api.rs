@@ -26,6 +26,7 @@ pub(crate) mod handlers;
 mod installation_ownership;
 pub(crate) mod lifecycle_handlers;
 mod local_reveal;
+mod markdown_svg;
 pub(crate) mod pr_monitoring;
 mod process_sample;
 pub(crate) mod product_conversations;

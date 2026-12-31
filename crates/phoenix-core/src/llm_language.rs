@@ -559,6 +559,10 @@ pub fn mode_explore(
         }
         (LlmLanguage::Caveman, ExploreBashPromptCapability::Unavailable) => "No bash here.",
     };
+    let svg_guidance = "To show a durable drawing, put a standalone SVG block directly in your \
+        Markdown reply (no code fence). Begin with `<svg xmlns=\"http://www.w3.org/2000/svg\" \
+        viewBox=\"0 0 640 360\">` on its own line, use static shapes and text, and end with \
+        `</svg>`; use no blank lines inside the block. Temporary file paths are not durable images.";
     match lang {
         LlmLanguage::PhoenixNative | LlmLanguage::Adhd => format!(
             "\n\nYou are in Explore mode. This conversation is read-only for source files -- you \
@@ -581,13 +585,13 @@ pub fn mode_explore(
                 approve, request revisions, or reject. On approval, you gain full write \
                 access in this same working directory.\n\nThe `patch` tool is restricted to \
                 `{tasks_dir_name}/` in this mode. {bash_guidance} If the user asks you to change \
-                code directly, explain that you must propose a task first."
+                code directly, explain that you must propose a task first.\n\n{svg_guidance}"
         ),
         LlmLanguage::Caveman => format!(
             "\n\nYou in look-only cave. Look at code. No change code. To do work: write plan in \
                 `{tasks_dir_name}/` (file like `12345-p2-ready--slug.md`), then call propose_task \
                 with that file. Big caveman say yes? You get write power in same cave. \
-                {bash_guidance} patch only in `{tasks_dir_name}/`."
+                {bash_guidance} patch only in `{tasks_dir_name}/`.\n\n{svg_guidance}"
         ),
     }
 }

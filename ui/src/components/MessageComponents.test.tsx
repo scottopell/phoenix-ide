@@ -2323,7 +2323,8 @@ describe('conversation markdown links', () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByRole('img', { name: 'secret' })).toHaveAttribute('src', '');
+    expect(screen.queryByRole('img', { name: 'secret' })).not.toBeInTheDocument();
+    expect(screen.getByText('Image unavailable: secret.')).toBeVisible();
   });
 
   it('keeps finalized agent remote Markdown image URLs unchanged', () => {
@@ -2435,7 +2436,8 @@ describe('conversation markdown links', () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByRole('img', { name: 'shared screenshot' })).not.toHaveAttribute('src');
+    expect(screen.queryByRole('img', { name: 'shared screenshot' })).not.toBeInTheDocument();
+    expect(screen.getByText('Image unavailable: shared screenshot.')).toBeVisible();
   });
 
   it('opens streaming agent Markdown links in a new tab with safe rel attributes', async () => {

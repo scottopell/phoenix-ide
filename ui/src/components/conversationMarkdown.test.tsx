@@ -92,7 +92,8 @@ describe('ConversationMarkdownAnchor', () => {
     '@transcript:aceb02b4-0735-491e-bd5c-854e844f1591#message-ee6445ef-fc3e-451b-989a-1fa18225aaa2',
   ])('does not promote transcript references used as image sources: %s', (src) => {
     render(<MemoryRouter><MarkdownRenderer mode="conversation" components={createConversationMarkdownComponents()} urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}>{`![Proposal](${src})`}</MarkdownRenderer></MemoryRouter>);
-    expect(screen.getByRole('img', { name: 'Proposal' })).toHaveAttribute('src', '');
+    expect(screen.queryByRole('img', { name: 'Proposal' })).not.toBeInTheDocument();
+    expect(screen.getByText('Image unavailable: Proposal.')).toBeVisible();
   });
 
   it.each([
@@ -126,7 +127,10 @@ describe('ConversationMarkdownAnchor', () => {
         expect(url.searchParams.getAll('source_transcript')).toEqual([id]);
         if (name === 'exact') expect(decodeURIComponent(url.hash.slice('#message-'.length))).toBe(id);
       }
-      if (source !== inline) expect(screen.getByRole('img', { name: 'not a link' })).toHaveAttribute('src', '');
+      if (source !== inline) {
+        expect(screen.queryByRole('img', { name: 'not a link' })).not.toBeInTheDocument();
+        expect(screen.getByText('Image unavailable: not a link.')).toBeVisible();
+      }
       fireEvent.click(screen.getByRole('link', { name: 'exact' }));
       expect(JSON.parse(screen.getByTestId('location-state').textContent!)).toEqual({
         conversationReturnOrigin: { kind: 'coordinator', href: '/global?viewer=inspect' },
@@ -144,7 +148,8 @@ describe('ConversationMarkdownAnchor', () => {
       expect(link).toHaveAttribute('title', 'title');
     }
     expect(screen.getAllByRole('link')).toHaveLength(3);
-    expect(screen.getByRole('img', { name: 'image' })).toHaveAttribute('src', '');
+    expect(screen.queryByRole('img', { name: 'image' })).not.toBeInTheDocument();
+    expect(screen.getByText('Image unavailable: image.')).toBeVisible();
   });
 
   it('does not add typed promotion to standard Markdown or change default unsafe-scheme filtering', () => {
