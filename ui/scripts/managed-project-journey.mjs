@@ -83,7 +83,7 @@ try {
       assert.deepEqual(payload, originalRequest);
       assert.equal((await response.json()).error_type, 'managed_root_unavailable');
       await page.getByRole('status', { name: 'Project restoration recovery' }).getByText(['Git checkout 1', 'Git checkout 2', 'shared folder'][index], { exact: false }).first().waitFor();
-      assert.equal((await context.request.get(`/api/product-conversations/creation/${payload.creation.request_id}`)).status(), 404);
+      assert.equal((await context.request.get(`/api/product-conversations/creation/${payload.creation.request_id}`, { headers: { origin: baseURL } })).status(), 404);
       if (index === 0) {
         const countBeforeReload = memberPostCount;
         const observation = page.waitForResponse(response => new URL(response.url()).pathname === `/api/product-conversations/creation/${payload.creation.request_id}` && response.request().method() === 'GET');
@@ -117,7 +117,7 @@ try {
   await page.unroute(`**${memberPath}`);
   assert.equal(body.request_id, originalRequest.creation.request_id);
   assert.ok(body.request_id && body.product_conversation_id);
-  const replay = await context.request.post(memberPath, { data: originalRequest });
+  const replay = await context.request.post(memberPath, { data: originalRequest, headers: { origin: baseURL } });
   assert.equal(replay.status(), 202, await replay.text());
   assert.deepEqual(await replay.json(), body);
   console.log(JSON.stringify({ phase: 'managed-replayed', requestId: body.request_id, productId: body.product_conversation_id, projectId: project.id }));

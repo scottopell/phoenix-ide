@@ -11208,6 +11208,7 @@ async fn managed_project_real_browser_first_response() {
     let marker: serde_json::Value = serde_json::from_str(&line).expect("first response marker");
     assert_eq!(marker["phase"], "managed-first-response");
     let request_id = marker["requestId"].as_str().unwrap();
+    assert_eq!(request_id, lost_request);
     let job = db
         .get_product_creation_job(request_id)
         .await
@@ -11553,6 +11554,12 @@ async fn managed_project_real_browser_first_response() {
     }
     std::fs::write(root.join("edit-restart.json"), serde_json::to_vec(&serde_json::json!({
         "conversation": runtime_id,
+        "request": lost_request,
+        "product": lost["productId"],
+        "project": project_id,
+        "roots": captured,
+        "managed_root": managed_root,
+        "parent_entry_count": initial_parent_entries.len() + 1,
         "checkout": std::path::Path::new(&managed_root).join(&second_exposure),
         "first_checkout": std::path::Path::new(&managed_root).join(&first_exposure),
         "retained": std::path::Path::new(&edit_outcomes[1].2).join(format!(".phoenix-edit-{}", edit_outcomes[1].1)),
@@ -11582,6 +11589,49 @@ async fn managed_edit_journey_restart_recovery() {
         .unwrap();
     #[cfg(target_os = "macos")]
     let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    let request = marker["request"].as_str().unwrap();
+    let product = marker["product"].as_str().unwrap();
+    let saved_roots: Vec<(String, String)> =
+        serde_json::from_value(marker["roots"].clone()).unwrap();
+    let roots: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(request).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(roots, saved_roots);
+    let acceptance: (String, String, String, String, String) = sqlx::query_as("SELECT j.product_conversation_id, j.status, j.published_conversation_id, p.project_id, j.objective FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id=j.request_id WHERE j.request_id=?1")
+        .bind(request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        acceptance,
+        (
+            product.into(),
+            "published".into(),
+            conversation.into(),
+            marker["project"].as_str().unwrap().into(),
+            "Analyze the managed Project journey.".into()
+        )
+    );
+    for query in [
+        "SELECT count(*) FROM product_creation_jobs WHERE request_id=?1",
+        "SELECT count(*) FROM product_creation_projects WHERE request_id=?1",
+        "SELECT count(*) FROM managed_project_members WHERE request_id=?1",
+    ] {
+        let count: i64 = sqlx::query_scalar(query)
+            .bind(request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+    let managed_root = db
+        .verify_published_managed_project_workspace(request)
+        .await
+        .unwrap();
+    assert_eq!(managed_root, marker["managed_root"].as_str().unwrap());
+    let parent = std::path::Path::new(&managed_root).parent().unwrap();
+    assert_eq!(
+        std::fs::read_dir(parent).unwrap().count(),
+        marker["parent_entry_count"].as_u64().unwrap() as usize
+    );
+    assert!(std::path::Path::new(&managed_root).is_dir());
+    eprintln!("managed journey: fresh-process acceptance, captured roots and workspace verified");
     let provider = std::sync::Arc::new(ManagedJourneyLlm {
         expected_read: "second sentinel",
         ..Default::default()
@@ -11612,6 +11662,19 @@ async fn managed_edit_journey_restart_recovery() {
         .await
         .unwrap();
     });
+    let observation = reqwest::Client::new()
+        .get(format!(
+            "http://{address}/api/product-conversations/creation/{request}"
+        ))
+        .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(observation.status(), reqwest::StatusCode::OK);
+    let observation: serde_json::Value = observation.json().await.unwrap();
+    assert_eq!(observation["kind"], "published");
+    assert_eq!(observation["request_id"], request);
+    assert_eq!(observation["product_conversation_id"], product);
     let url =
         format!("http://{address}/api/managed-projects/conversations/{conversation}/edit-recovery");
     assert_eq!(
