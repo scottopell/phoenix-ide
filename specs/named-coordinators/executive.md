@@ -2,7 +2,7 @@
 
 ## Status
 
-Implemented and verified with disposable SQLite databases, a deterministic model, and a mock MCP server. No live scheduling service or real scheduling data was used.
+The named runtime and owner workflow below were verified with disposable SQLite databases, a deterministic model, and a mock MCP server. No live scheduling service or real scheduling data was used.
 
 | Requirement | Verification |
 | --- | --- |
@@ -14,9 +14,30 @@ Implemented and verified with disposable SQLite databases, a deterministic model
 
 **Trust boundary:** Names separate prompts, transcripts, background activity and model tool grants; they are not private storage. Ordinary Work and enrolled peer callers that already have read-only SQL access can read named application rows under the existing SQL restrictions. Disabling a name does not hide its stored history. Typed peer reads still reject named transcript and message references, and a named runtime gets no SQL tool.
 
+## Choose where to define a name (REQ-NCO-001)
+
+With owner authentication configured, define names in the trusted system file
+`/etc/phoenix-ide/coordinators.toml` or under the Phoenix user's config directory:
+`$XDG_CONFIG_HOME/phoenix-ide/coordinators.toml`, or
+`~/.config/phoenix-ide/coordinators.toml` if `XDG_CONFIG_HOME` is unset or empty.
+Both files use `version = 1` and the same `[coordinators.<name>]` entry format.
+Use a regular UTF-8 file owned by root or the Phoenix user. Neither the file nor
+its parent directories can be group- or world-writable, and the file cannot be a
+symlink. Phoenix does not expand environment variables inside either file.
+Restart Phoenix after editing.
+
+- **Replace:** A user entry replaces the entire system entry for that exact name. Copy any instructions, model pin or `mcp_catalog` option you want to keep; Phoenix does not inherit fields or fold case. `ember` is reserved.
+- **Disable or fall back:** `enabled = false` in the user entry disables the name even if the system entry enables it. Remove the whole user entry to use the system definition again. If the user file is absent, Phoenix uses the system file alone.
+- **Fix a refused configuration:** An invalid entry under a known valid user name blocks only that name. If Phoenix cannot trust or read the user file, or cannot parse its TOML or top-level structure, it runs no named Coordinators rather than using system definitions. A bad system file contributes no definitions, but valid user entries can still run. Diagnostics do not include file contents.
+
+A blocked name keeps its existing product identity and owner history. Extension
+activation and precedence still come from the separate
+[Coordinator Extensions](../coordinator-extensions/requirements.md) policy. See
+[ADR-413](../adrs/413_named-coordinators-use-exact-user-overrides.md) for the decision.
+
 ## Exact model and access plan (REQ-NCO-005)
 
-Use the exact model and connection ID shown by `GET /api/models` for an already authorized route. Set the pair in the trusted `/etc/phoenix-ide/coordinators.toml` and restart:
+Use the exact model and connection ID shown by `GET /api/models` for an already authorized route. Set the pair in the effective named entry and restart:
 
 ```toml
 version = 1
@@ -32,11 +53,11 @@ Accepted work that still owes its first outbound request can wait up to 15 secon
 
 If Phoenix stops again **after materializing the input but before the first listing confirms**, the next startup treats that request as interrupted. There is no durable record that distinguishes this wait from a request that already reached a provider. The transcript shows a recoverable error; the original message and receipt remain readable, but an exact retry will not send it again. Send a new message after the route is ready. A continuation opening that already materialized follows the same rule; its context is already in the successor, so do not issue the opening again.
 
-To leave exact mode deliberately, remove `model_route` and restart; the ordinary model selection policy resumes with the saved pair. No numbered migration, automatic model reassignment, new grants, or restart-free config reload. If the plan has a model listing source, a successful fresh listing must match the exact route. The named history stays readable while an initial listing is pending or when the listing fails. Plans without a listing use the static registered pair. Phoenix rechecks the same selected service immediately before handing it owner content. That local check does not promise remote provider availability or bind the provider to a catalog snapshot.
+To leave exact mode deliberately, remove `model_route` from the effective entry and restart; the ordinary model selection policy resumes with the saved pair. No numbered migration, automatic model reassignment, new grants, or restart-free config reload. If the plan has a model listing source, a successful fresh listing must match the exact route. The named history stays readable while an initial listing is pending or when the listing fails. Plans without a listing use the static registered pair. Phoenix rechecks the same selected service immediately before handing it owner content. That local check does not promise remote provider availability or bind the provider to a catalog snapshot.
 
 ## Synthetic workflow
 
-1. Add the following to `/etc/phoenix-ide/coordinators.toml` on an instance with owner authentication. Restart Phoenix to provision the name.
+1. Add the following to either trusted file on an instance with owner authentication. Make sure it is the effective entry, then restart Phoenix to provision the name.
 
    ```toml
    version = 1

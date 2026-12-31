@@ -426,21 +426,23 @@ describe('Sidebar — ProductConversation navigation', () => {
     await waitFor(() => expect(apiMock.closeProductConversation).toHaveBeenCalledWith('pc-race'));
   });
 
-  it('does not expose product conversation actions for history rows', async () => {
+  it('offers copy but not mutation actions for history rows', async () => {
     apiMock.listProductConversations.mockResolvedValue({
       product_conversations: [makeProductConversation('pc-history', {
         lifecycle: { state: 'history' },
       })],
     });
 
-    const { queryByRole, container } = render(
+    const { getByRole, queryByRole, container } = render(
       <MemoryRouter initialEntries={['/product-conversations/pc-history']}>
         <Sidebar collapsed={false} onToggle={vi.fn()} conversations={[]} archivedConversations={[]} activeSlug="pc-history" onConversationCreated={vi.fn()} />
       </MemoryRouter>,
     );
 
     await waitFor(() => expect(container.querySelector('[data-product-conversation-id="pc-history"]')).not.toBeNull());
-    expect(queryByRole('button', { name: /^Actions for conversation/ })).toBeNull();
+    fireEvent.click(getByRole('button', { name: /^Actions for conversation/ }));
+    expect(getByRole('button', { name: 'Copy link' })).toBeVisible();
+    expect(queryByRole('button', { name: /Mark as|Rename|Close conversation/ })).not.toBeInTheDocument();
   });
 
   it('keeps the route\'s snapshot while a list refresh rereads it', async () => {

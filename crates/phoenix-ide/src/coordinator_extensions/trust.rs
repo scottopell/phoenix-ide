@@ -93,6 +93,19 @@ impl PathTrust {
     /// [`TrustError::Missing`] when a component does not exist;
     /// [`TrustError::Unsafe`] for any untrusted component.
     pub fn resolve_dir(&self, path: &Path) -> Result<PathBuf, TrustError> {
+        self.resolve_dir_inner(path, false)
+    }
+
+    /// Resolve the directory of a precedence override. A dangling directory link is not absence.
+    pub(crate) fn resolve_override_dir(&self, path: &Path) -> Result<PathBuf, TrustError> {
+        self.resolve_dir_inner(path, true)
+    }
+
+    fn resolve_dir_inner(
+        &self,
+        path: &Path,
+        fail_on_dangling_link: bool,
+    ) -> Result<PathBuf, TrustError> {
         if !path.is_absolute() {
             return Err(unsafe_path(format!("{} is not absolute", path.display())));
         }
@@ -106,12 +119,12 @@ impl PathTrust {
             return Err(unsafe_path("trust anchor is not a directory"));
         }
         self.check_dir(&resolved, &anchor_meta)?;
-        let mut pending: VecDeque<OsString> = relative
+        let mut pending: VecDeque<(OsString, bool)> = relative
             .components()
-            .map(|c| c.as_os_str().to_owned())
+            .map(|c| (c.as_os_str().to_owned(), false))
             .collect();
         let mut hops = 0usize;
-        while let Some(part) = pending.pop_front() {
+        while let Some((part, part_of_link_target)) = pending.pop_front() {
             if part == "." {
                 continue;
             }
@@ -126,7 +139,11 @@ impl PathTrust {
             let meta = match std::fs::symlink_metadata(&candidate) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(TrustError::Missing)
+                    return Err(if fail_on_dangling_link && part_of_link_target {
+                        unsafe_path("override directory has a dangling symlink")
+                    } else {
+                        TrustError::Missing
+                    })
                 }
                 Err(e) => return Err(unsafe_path(format!("{}: {e}", candidate.display()))),
             };
@@ -147,14 +164,14 @@ impl PathTrust {
                     })?;
                     resolved.clone_from(&self.anchor);
                     for component in inside.components().rev() {
-                        pending.push_front(component.as_os_str().to_owned());
+                        pending.push_front((component.as_os_str().to_owned(), true));
                     }
                 } else {
                     for component in target.components().rev() {
                         if matches!(component, Component::RootDir | Component::Prefix(_)) {
                             return Err(unsafe_path("unsupported symlink target"));
                         }
-                        pending.push_front(component.as_os_str().to_owned());
+                        pending.push_front((component.as_os_str().to_owned(), true));
                     }
                 }
                 continue;

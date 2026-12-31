@@ -1,0 +1,26 @@
+.conversation-copy-actions {
+  display: grid;
+}
+
+.conversation-copy-actions > button {
+  min-height: 44px;
+  padding-inline: 8px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.conversation-copy-actions > button:hover {
+  background: var(--bg-tertiary);
+}
+
+.conversation-copy-actions > [role='status']:not(:empty) {
+  padding: 4px 8px;
+  color: var(--text-secondary);
+  font-size: 0.85em;
+}

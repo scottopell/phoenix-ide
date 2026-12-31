@@ -1,3 +1,4 @@
+import { ConversationCopyActions } from './ConversationCopyActions';
 import { Fragment, memo, useState, useEffect, useRef, useMemo, useCallback, useLayoutEffect, useId } from 'react';
 import type { ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -241,13 +242,13 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
           <PrBadge pr={row.cached_pr} interactive={!isMobileList} />
         </span>
       )}
-      {!closed && (
       <div ref={menuRef} className="conv-item-menu-container product-conversation-actions">
           <button type="button" className="conv-item-menu-btn conv-action-btn"
             aria-label={`Actions for conversation ${displayTitle}`} aria-expanded={isMenuOpen}
             onClick={(event) => onToggleMenu(event, row.product_conversation_id)}>⋮</button>
           {isMenuOpen && <div className="conv-item-actions" aria-label={`Actions for ${displayTitle}`}>
-          <button
+          <ConversationCopyActions id={row.product_conversation_id} title={displayTitle} />
+          {!closed && <button
             type="button"
             className="conv-action-btn"
             onClick={(event) => {
@@ -260,7 +261,7 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
             title={unread ? 'Mark as read' : 'Mark as unread to revisit later'}
           >
             {unread ? 'Mark as read' : 'Mark as unread'}
-          </button>
+          </button>}
           {canRename && onProductConversationRename && (
             <button
               type="button"
@@ -296,7 +297,6 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
           )}
           </div>}
       </div>
-      )}
     </li>
   );
 });
