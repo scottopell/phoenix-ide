@@ -157,6 +157,11 @@ try {
   const newPayload = newMember.request().postDataJSON();
   const newBody = await newMember.json();
   assert.deepEqual(newPayload.expected_roots, [['git_checkout', alternate]]);
+  await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor();
+  const groupsBefore = await (await context.request.get('/api/managed-projects/member-groups')).json();
+  assert.ok(groupsBefore.some(row => row.project_id === project.id && row.product_conversation_id === newBody.product_conversation_id && !row.archived));
+  console.log(JSON.stringify({ phase: 'single-disposable-member', requestId: newBody.request_id, productId: newBody.product_conversation_id, projectId: project.id }));
+  await waitForHarness();
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
   assert.equal(readFileSync(`${secondCheckout}/original`, 'utf8'), 'edited managed content');
@@ -183,11 +188,17 @@ try {
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
   await page.getByText('Final Project name · Archived', { exact: true }).waitFor();
+  const groupsAfter = await (await context.request.get('/api/managed-projects/member-groups')).json();
+  assert.ok(groupsAfter.some(row => row.project_id === project.id && row.product_conversation_id === newBody.product_conversation_id && row.archived));
   await page.getByRole('button', { name: /^History/ }).click();
+  await page.locator(`[data-product-conversation-id="${newBody.product_conversation_id}"] .conv-item-main`).click();
+  await page.getByText('Same Project disposable History witness.', { exact: false }).first().waitFor();
   await page.locator(`[data-product-conversation-id="${process.env.PHOENIX_HISTORY_PRODUCT}"] .conv-item-main`).click();
   await page.getByText('Disposable History witness retained.', { exact: false }).first().waitFor();
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
+  assert.equal(readFileSync(`${secondCheckout}/original`, 'utf8'), 'edited managed content');
+  assert.equal(readFileSync(`${firstCheckout}/original`, 'utf8'), 'original content');
   console.log(JSON.stringify({ phase: 'single-project-edited-archived', oldRequest: secondBody.request_id, newRequest: newBody.request_id, staleEditRefused: true, explicitReview: true, secondStaleRefused: true, replayAccepted: true, archivedRefused: true, historyRetained: true }));
   await context.close();
 } finally { await browser.close(); }
