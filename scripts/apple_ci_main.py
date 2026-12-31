@@ -30,7 +30,7 @@ SUITE_WORKFLOWS = {
 
 
 # Reviewed private controller. Set to an empty string to force hosted validation.
-REVIEWED_CONTROL_PIN = "bc72933296784a15346110579f39e60d76bc7d3c"
+REVIEWED_CONTROL_PIN = "ba0a783e0b843ddab0a9fe2f2cb02f80fbb0b798"
 # Any change to the hosted suite requires a fresh parity review, even on the same private pin.
 REVIEWED_BASH_RECIPE = "ca7f1271772dd436eb10b09a5bb8b49aa417b1d75b7865ad418746a143027dc9"
 PUBLIC_REPO = "scottopell/phoenix-ide"
