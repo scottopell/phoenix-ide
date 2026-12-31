@@ -69,8 +69,7 @@ impl NamedModelPin {
 #[serde(deny_unknown_fields)]
 struct Config {
     version: u32,
-    #[serde(default)]
-    coordinators: BTreeMap<String, toml::Value>,
+    coordinators: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -260,16 +259,24 @@ fn parse_entries(content: &str) -> Result<BTreeMap<String, toml::Value>, String>
     if config.version != 1 {
         return Err(format!("unsupported {FILE} version"));
     }
-    Ok(config.coordinators)
+    match config.coordinators {
+        None => Ok(BTreeMap::new()),
+        Some(toml::Value::Table(entries)) => Ok(entries.into_iter().collect()),
+        Some(_) => Err(format!("invalid coordinators table in {FILE}")),
+    }
 }
 
 fn parse_entry(name: &str, value: toml::Value) -> Result<Option<EnabledCoordinator>, String> {
     if !is_valid_coordinator_name(name) || name == "ember" {
         return Err(format!("invalid or reserved name in {FILE}"));
     }
-    let entry: Entry = value
-        .try_into()
-        .map_err(|_| format!("invalid entry in {FILE}"))?;
+    let invalid = |_| format!("invalid entry in {FILE}");
+    let toml::Value::Table(entry) = value else {
+        return Err(format!("invalid entry in {FILE}"));
+    };
+    // Strict TOML decoding preserves string vs datetime in every nested field.
+    let document = toml::to_string(&entry).map_err(|_| format!("invalid entry in {FILE}"))?;
+    let entry: Entry = toml::from_str(&document).map_err(invalid)?;
     let model_pin = entry
         .model_route
         .map(NamedModelPin::from_config)
@@ -371,6 +378,8 @@ mod tests {
             "enabled = 'false'",
             "enabled = true",
             "enabled = true\nmodel_route = { model = 'incomplete' }",
+            "enabled = true\ninstructions = 2026-12-31",
+            "enabled = true\ninstructions = 'Synthetic'\nmodel_route = { model = 2026-12-31, access_plan = 'exact-plan' }",
         ] {
             files.set_user(&format!("version = 1\n[coordinators.helper]\n{entry}"));
             let user = files.snapshot();
@@ -392,6 +401,7 @@ mod tests {
             "version = 2",
             "version = 1\n[coordinators.helper",
             "version = 1\ncoordinators = false",
+            "version = 1\ncoordinators = 2026-12-31",
         ] {
             files.set_user(body);
             assert!(files.snapshot().is_empty());
@@ -414,6 +424,25 @@ mod tests {
             files.snapshot().instructions("helper").as_deref(),
             Some("User helper")
         );
+    }
+
+    #[test]
+    fn malformed_system_entry_discards_the_system_file() {
+        let files = ConfigFixture::new();
+        std::fs::write(
+            files.system.join(FILE),
+            r#"
+            version = 1
+            [coordinators.helper]
+            enabled = true
+            instructions = 2026-12-31
+            [coordinators.other]
+            enabled = true
+            instructions = "System other"
+        "#,
+        )
+        .unwrap();
+        assert!(files.snapshot().is_empty());
     }
 
     #[test]
