@@ -4,7 +4,7 @@ Shared fixture matrix: `fixtures/conversation-links/matrix.json`.
 
 ## What Agents Should Emit
 
-- **Conversations (durable, follows continuations):** `[label](@conv:<uuid>)` or `[label](/c/<slug>)`
+- **Conversations (durable, follows rename and continuation):** `[label](@conv:<uuid>)` or `/c/<product-uuid>`. Copy link in the sidebar or header adds the current server origin; it does not grant access. `/c/<slug>` is readable but can change on rename.
 - **Exact transcript / exact turn:** `[label](@transcript:<id>)` or `[label](@transcript:<id>#message-<message_id>)`
 - **Global Coordinator:** `[Ember](/global)`
 - **Workspace / Coordinator-home documents:** plain relative paths (`[design](evidence/example/design.md)`, `./notes.md`, `src/main.rs:42`, `evidence/example/design.md#L10-L24`) or allowlisted absolute server paths

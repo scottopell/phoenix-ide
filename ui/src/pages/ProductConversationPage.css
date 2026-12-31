@@ -341,12 +341,13 @@
 }
 
 .product-conversation-page__header:has(> .product-conversation-page__actions) {
+  position: relative;
   padding-block: 2px;
 }
 
 .product-conversation-page__actions {
-  position: relative;
   flex: 0 0 auto;
+  order: -1;
 }
 
 .product-conversation-page__actions > summary {
@@ -374,12 +375,19 @@
   position: absolute;
   z-index: 30;
   top: 100%;
-  right: 0;
+  left: 0;
+  width: max-content;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 4px;
   border: 1px solid var(--border-color);
   border-radius: 8px;
   background: var(--bg-secondary);
   box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
+}
+
+.product-conversation-page__action-panel .conversation-copy-actions > button {
+  white-space: normal;
 }
 
 .product-conversation-page__action-panel .mark-unread-btn {

@@ -6,7 +6,11 @@
  *
  * Returns true on success, false if copying fails or is aborted before fallback.
  */
-export async function copyToClipboard(text: string, signal?: AbortSignal): Promise<boolean> {
+export async function copyToClipboard(
+  text: string,
+  signal?: AbortSignal,
+  fallbackContainer: HTMLElement = document.body,
+): Promise<boolean> {
   if (signal?.aborted) return false;
 
   if (navigator.clipboard?.writeText) {
@@ -19,19 +23,23 @@ export async function copyToClipboard(text: string, signal?: AbortSignal): Promi
     }
   }
 
-  if (signal?.aborted) return false;
+  if (signal?.aborted || !fallbackContainer.isConnected) return false;
 
+  const focused = document.activeElement;
   const textarea = document.createElement('textarea');
   textarea.value = text;
   textarea.style.position = 'fixed';
   textarea.style.opacity = '0';
-  document.body.appendChild(textarea);
+  fallbackContainer.appendChild(textarea);
   textarea.select();
   try {
     return document.execCommand('copy');
   } catch {
     return false;
   } finally {
-    document.body.removeChild(textarea);
+    if (document.activeElement === textarea && focused instanceof HTMLElement) {
+      focused.focus({ preventScroll: true });
+    }
+    textarea.remove();
   }
 }
