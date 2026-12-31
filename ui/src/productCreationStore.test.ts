@@ -165,7 +165,7 @@ describe('product creation recovery records', () => {
   it('does not let a delayed paused write replace accepted or cleared recovery state', async () => {
     const request = { request_id: 'managed-request', cwd: '/repo', objective: 'original', model: 'm' };
     const uncertain = { version: 3 as const, kind: 'uncertain' as const, request, managedProjectId: 'project-1' };
-    const paused = { ...uncertain, kind: 'paused' as const, guidance: 'Restore root' };
+    const paused = { ...uncertain, kind: 'paused' as const, expectedRoots: [['git_checkout', '/repo'], ['git_checkout', '/repo2'], ['directory', '/shared']] as [string, string][], guidance: 'Restore root' };
     const accepted = { ...uncertain, kind: 'managed-accepted' as const, productConversationId: 'product-1' };
     await storeProductCreationRequest(uncertain);
     await pauseProductCreationRequest(paused);
