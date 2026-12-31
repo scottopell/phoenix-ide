@@ -374,7 +374,7 @@
   position: absolute;
   z-index: 30;
   top: 100%;
-  left: 0;
+  right: 0;
   padding: 4px;
   border: 1px solid var(--border-color);
   border-radius: 8px;
@@ -382,10 +382,26 @@
   box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
 }
 
-@media (width <= 1279px) {
+@media (width > 1279px) {
+  .product-conversation-page__header {
+    position: relative;
+  }
+
+  .product-conversation-page__actions {
+    position: static;
+    order: -1;
+  }
+
   .product-conversation-page__action-panel {
-    right: 0;
-    left: auto;
+    right: auto;
+    left: 0;
+    width: max-content;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .product-conversation-page__action-panel .conversation-copy-actions > button {
+    white-space: normal;
   }
 }
 

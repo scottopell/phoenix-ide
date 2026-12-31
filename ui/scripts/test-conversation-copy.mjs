@@ -52,32 +52,62 @@ try {
   assert.ok(!new URL(page.url()).hash.includes('source_transcript'));
   console.log('Sidebar and keyboard header copy the same unpinned UUID URL; it reopens the renamed, multi-transcript conversation.');
 
+  const assertMenuCopies = async (layout, { compact = false } = {}) => {
+    const header = page.getByTestId('product-conversation-page').locator('header.product-conversation-page__header');
+    const title = await header.getByRole('heading', { level: 1 }).textContent();
+    const trigger = header.getByLabel('Conversation actions', { exact: true });
+    await trigger.click();
+    const panel = header.locator('.product-conversation-page__action-panel');
+    const [headerBox, triggerBox, panelBox] = await Promise.all([
+      header.boundingBox(), trigger.boundingBox(), panel.boundingBox(),
+    ]);
+    assert.ok(headerBox && triggerBox && panelBox, `${layout}: visible copy menu`);
+    const right = box => box.x + box.width;
+    assert.ok(panelBox.x >= headerBox.x && right(panelBox) <= right(headerBox),
+      `${layout}: copy menu [${panelBox.x}, ${right(panelBox)}] must fit in the conversation column [${headerBox.x}, ${right(headerBox)}]`);
+    if (compact) {
+      assert.ok(Math.abs(right(panelBox) - right(triggerBox)) < 1,
+        `${layout}: copy menu must still align to the right edge of its trigger`);
+    }
+    const clippedLabels = await panel.getByRole('button', { name: /^Copy / }).evaluateAll(buttons => buttons
+      .filter(button => button.scrollWidth > button.clientWidth)
+      .map(button => button.textContent));
+    assert.deepEqual(clippedLabels, [], `${layout}: copy labels fit inside their buttons`);
+    await panel.getByRole('button', { name: 'Copy title', exact: true }).click();
+    await panel.getByText('Copied.', { exact: true }).waitFor();
+    assert.equal(await readClipboard(), title);
+    console.log(`${layout}: copy menu fits and copies.`);
+  };
+
   fixture.searchParams.delete('renamed');
   fixture.searchParams.set('shortTitle', '1');
   for (const width of [1280, 1279, 390]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(fixture.href);
-    await page.locator('main[data-product-conversation-fixture-ready]').waitFor();
     await page.getByRole('heading', { name: 'A', exact: true }).waitFor();
-    const pane = page.getByTestId('product-conversation-page');
-    const trigger = pane.getByLabel('Conversation actions', { exact: true });
-    await trigger.click();
-    const panel = pane.locator('.product-conversation-page__action-panel');
-    const [paneBox, triggerBox, panelBox] = await Promise.all([
-      pane.boundingBox(), trigger.boundingBox(), panel.boundingBox(),
-    ]);
-    assert.ok(paneBox && triggerBox && panelBox, `visible copy menu at ${width}px`);
-    const right = box => box.x + box.width;
-    assert.ok(panelBox.x >= paneBox.x && right(panelBox) <= right(paneBox),
-      `at ${width}px the copy menu [${panelBox.x}, ${right(panelBox)}] must fit in the conversation pane [${paneBox.x}, ${right(paneBox)}]`);
-    if (width <= 1279) {
-      assert.ok(Math.abs(right(panelBox) - right(triggerBox)) < 1,
-        `at ${width}px the copy menu must still align to the right edge of its trigger`);
-    }
-    await panel.getByRole('button', { name: 'Copy title', exact: true }).click();
-    await panel.getByText('Copied.', { exact: true }).waitFor();
-    assert.equal(await readClipboard(), 'A');
-    console.log(`Short title: copy menu fits and copies at ${width}px.`);
+    await assertMenuCopies(`Short title at ${width}px`, { compact: width <= 1279 });
+  }
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const longTitle = new URL(buildLadleStoryUrl(base, 'conversation-copy--copy-link', { longTitle: '1' }));
+  await page.goto(longTitle.href);
+  const heading = page.getByRole('heading', { name: /^A desktop conversation about preserving/ });
+  assert.ok(await heading.evaluate(element => element.scrollWidth > element.clientWidth), 'desktop title is truncated');
+  await assertMenuCopies('Long title on desktop');
+
+  const history = new URL(buildLadleStoryUrl(base, 'product-conversation--history-read-only'));
+  await page.goto(history.href);
+  await page.getByTestId('product-conversation-history').waitFor();
+  await assertMenuCopies('Read-only History on desktop');
+
+  longTitle.searchParams.set('fixtureEntry', `/product-conversations/${id}?viewer=message&presentation=pane&message=6&message_id=work-2`);
+  history.searchParams.set('fixtureEntry', '/product-conversations/fixture-product-conversation?viewer=message&presentation=pane&message=4&message_id=history-4');
+  for (const [layout, url] of [['Long title', longTitle], ['Read-only History', history]]) {
+    await page.goto(url.href);
+    const divider = page.getByRole('separator', { name: 'Resize viewer pane' });
+    await divider.press('Home');
+    assert.equal(await divider.getAttribute('aria-valuenow'), await divider.getAttribute('aria-valuemax'));
+    await assertMenuCopies(`${layout} beside maximized message viewer`);
   }
 } finally {
   await browser.close();

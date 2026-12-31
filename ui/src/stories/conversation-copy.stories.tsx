@@ -6,7 +6,9 @@ export function CopyLink() {
   const scenario = getProductConversationScenario('desktop-multi-segment-qa-work');
   if (!scenario.snapshot) throw new Error('Copy fixture requires a snapshot');
   const params = new URLSearchParams(window.location.search);
-  const title = params.has('shortTitle') ? 'A' : params.has('renamed') ? 'Renamed conversation' : 'Original conversation';
+  const title = params.has('longTitle')
+    ? 'A desktop conversation about preserving the full conversation title when resizing the message viewer, including how the copy menu should behave in archived conversations and when coming back to a narrow split pane'
+    : params.has('shortTitle') ? 'A' : params.has('renamed') ? 'Renamed conversation' : 'Original conversation';
   const slug = title.toLowerCase().replaceAll(' ', '-');
   const id = '12345678-1234-4234-8234-123456789abc';
   const snapshot = {
