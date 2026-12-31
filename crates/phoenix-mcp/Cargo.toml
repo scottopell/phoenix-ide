@@ -10,6 +10,7 @@ description = "MCP (Model Context Protocol) client engine for Phoenix IDE: the J
 broker-test-support = []
 # Process-local loopback transport for the isolated Chromium child.
 gmail-desktop-test-support = []
+ready-return-test-support = []
 
 [lib]
 path = "src/lib.rs"

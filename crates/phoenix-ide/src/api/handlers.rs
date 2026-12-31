@@ -125,6 +125,7 @@ const MCP_STATUS_PATH: &str = "/api/mcp/status";
 const MCP_SAVED_DESKTOP_GRANT_PATH: &str =
     "/api/mcp/servers/{name}/saved-desktop-grant/{kind}/{grant}";
 const MCP_OAUTH_RECEIPT_PATH: &str = "/api/mcp/oauth/receipt/{id}";
+const MCP_READY_RETURN_PATH: &str = "/api/mcp/servers/{name}/reauthorize/result";
 
 async fn peer_fallback_auth(
     State(state): State<AppState>,
@@ -579,6 +580,7 @@ pub(crate) fn create_router_with_inventory(
             "/api/mcp/servers/{name}/reauthorize",
             post(reauthorize_mcp_server),
         )
+        .route(MCP_READY_RETURN_PATH, get(mcp_ready_reauthorization_result))
         .route("/api/mcp/oauth/callback", get(mcp_oauth_callback))
         .route(MCP_OAUTH_RECEIPT_PATH, get(mcp_oauth_receipt))
         .route(
@@ -10742,14 +10744,13 @@ async fn mcp_review_response(
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
-    let receipt = request
+    let matched_path = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .is_some_and(|path| path.as_str() == MCP_OAUTH_RECEIPT_PATH);
-    let inspection = request
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .is_some_and(|path| path.as_str() == MCP_SAVED_DESKTOP_GRANT_PATH)
+        .map(axum::extract::MatchedPath::as_str);
+    let receipt = matched_path == Some(MCP_OAUTH_RECEIPT_PATH);
+    let ready_return = matched_path == Some(MCP_READY_RETURN_PATH);
+    let inspection = matched_path == Some(MCP_SAVED_DESKTOP_GRANT_PATH)
         || (request.uri().path() == MCP_STATUS_PATH
             && Query::<McpStatusQuery>::try_from_uri(request.uri()).map_or(
                 true,
@@ -10762,11 +10763,15 @@ async fn mcp_review_response(
                         || query.consumer_product.is_some()
                 },
             ));
-    let denied = if (receipt || inspection) && state.password.is_none() {
+    let denied = if state.password.is_some() {
+        None
+    } else if receipt || inspection {
         super::auth::reject_disallowed_passwordless_review_origin(
             &request,
             state.deployment.tls.enabled,
         )
+    } else if ready_return {
+        super::auth::reject_disallowed_browser_origin(&request, state.deployment.tls.enabled)
     } else {
         None
     };
@@ -10774,7 +10779,7 @@ async fn mcp_review_response(
         Some(response) => response,
         None => next.run(request).await,
     };
-    if receipt {
+    if receipt || ready_return {
         mcp_oauth_response(response)
     } else if inspection {
         mcp_inspection_response(response)
@@ -11282,6 +11287,38 @@ async fn reauthorize_mcp_server(
         StatusCode::BAD_REQUEST.into_response()
     };
     mcp_inspection_response(response)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpReadyReturnQuery {
+    attempt_id: uuid::Uuid,
+}
+
+#[derive(serde::Serialize)]
+struct McpReadyReturn {
+    status: phoenix_mcp::ReadyReauthorizationResult,
+}
+
+async fn mcp_ready_reauthorization_result(
+    State(state): State<AppState>,
+    _owner: super::auth::OwnerAuthenticated,
+    name: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    uri: axum::http::Uri,
+) -> Response {
+    let (Ok(Path(name)), Ok(Query(query))) =
+        (name, Query::<McpReadyReturnQuery>::try_from_uri(&uri))
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !phoenix_skills::external::is_valid_extension_name(&name) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let status = state
+        .mcp_manager
+        .ready_reauthorization_result(&name, query.attempt_id)
+        .await;
+    Json(McpReadyReturn { status }).into_response()
 }
 
 async fn persist_mcp_server_enabled(

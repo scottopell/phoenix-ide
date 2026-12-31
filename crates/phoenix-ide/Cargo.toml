@@ -171,7 +171,7 @@ ts-rs = { workspace = true, features = ["serde-compat", "chrono-impl"] }
 transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
-phoenix-mcp = { workspace = true, features = ["broker-test-support", "gmail-desktop-test-support"] }
+phoenix-mcp = { workspace = true, features = ["broker-test-support", "gmail-desktop-test-support", "ready-return-test-support"] }
 phoenix-time = { workspace = true, features = ["test-support"] }
 # Browser managers in tests use private state, never the real Phoenix home.
 phoenix-browser = { workspace = true, features = ["test-support"] }

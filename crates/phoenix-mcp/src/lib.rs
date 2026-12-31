@@ -18,7 +18,9 @@ pub mod http;
 pub mod oauth;
 mod reauthorize;
 pub mod stdio;
-pub use reauthorize::{ReadyReauthorizationStart, ReadyReauthorizationStartError};
+pub use reauthorize::{
+    ReadyReauthorizationResult, ReadyReauthorizationStart, ReadyReauthorizationStartError,
+};
 mod supervisor;
 
 pub use http::HttpTransport;
@@ -1979,6 +1981,11 @@ enum OAuthCancellation<'a> {
     ReadyAttemptEnded,
 }
 
+enum PendingOAuthEnd {
+    Canceled,
+    Committed,
+}
+
 impl FlowSnapshot {
     fn refresh_target(&self) -> McpOAuthRefreshTarget {
         McpOAuthRefreshTarget {
@@ -2104,6 +2111,7 @@ struct OAuthRuntime {
     pending_publications: tokio::sync::watch::Sender<u64>,
     pending: std::sync::Mutex<HashMap<String, PendingAuthFlow>>,
     completed_native_grants: std::sync::Mutex<HashMap<uuid::Uuid, (McpOAuthGrantId, i64)>>,
+    ready_returns: std::sync::Mutex<reauthorize::ReadyReturns>,
     unpersisted_refresh_tokens: std::sync::Mutex<HashMap<String, PendingTokenRefresh>>,
     /// Loopback callback listeners, keyed by server name. A server whose
     /// pre-registered OAuth app only allows a fixed `http://localhost:<port>/callback`
@@ -2133,6 +2141,7 @@ impl Default for OAuthRuntime {
             pending_publications: tokio::sync::watch::channel(0).0,
             pending: std::sync::Mutex::new(HashMap::new()),
             completed_native_grants: std::sync::Mutex::new(HashMap::new()),
+            ready_returns: std::sync::Mutex::default(),
             unpersisted_refresh_tokens: std::sync::Mutex::new(HashMap::new()),
             broker_renewals: broker_renewal::BrokerRenewals::default(),
             loopback_listeners: std::sync::Mutex::new(HashMap::new()),
@@ -3548,11 +3557,23 @@ async fn publish_oauth_flow(
             .insert(name.to_string(), handle);
     }
 
-    oauth_rt
-        .pending
-        .lock()
-        .unwrap()
-        .insert(name.to_string(), flow);
+    let attempt = flow
+        .ready_reauthorization
+        .as_ref()
+        .map(reauthorize::ReadyReauthorization::return_id);
+    let mut pending = oauth_rt.pending.lock().unwrap();
+    let mut returns = oauth_rt.ready_returns.lock().unwrap();
+    let previous = pending.insert(name.to_string(), flow);
+    if let Some(previous) = previous.and_then(|flow| flow.ready_reauthorization) {
+        returns.finish(
+            name,
+            previous.return_id(),
+            reauthorize::ReadyReturnOutcome::Superseded,
+        );
+    }
+    if let Some(attempt) = attempt {
+        returns.publish(name, attempt);
+    }
     Ok(())
 }
 
@@ -4195,7 +4216,26 @@ impl McpClientManager {
     /// surfaced URL (`PendingAuthorizationCancelled`). Returns the cancelled
     /// flow's config when one existed.
     async fn cancel_pending_oauth_flow(&self, name: &str) -> Option<McpServerConfig> {
-        let flow = self.oauth.pending.lock().unwrap().remove(name);
+        self.clear_pending_oauth_flow(name, PendingOAuthEnd::Canceled)
+            .await
+    }
+
+    async fn clear_pending_oauth_flow(
+        &self,
+        name: &str,
+        end: PendingOAuthEnd,
+    ) -> Option<McpServerConfig> {
+        let flow = {
+            let mut pending = self.oauth.pending.lock().unwrap();
+            if let PendingOAuthEnd::Canceled = end {
+                self.record_pending_ready_return(
+                    name,
+                    pending.get(name),
+                    reauthorize::ReadyReturnOutcome::Canceled,
+                );
+            }
+            pending.remove(name)
+        };
         if let Some(listener) = self.oauth.loopback_listeners.lock().unwrap().remove(name) {
             listener.abort();
         }
@@ -4206,6 +4246,21 @@ impl McpClientManager {
             tracing::info!(server = %name, "Cancelled pending MCP OAuth authorization");
         }
         config
+    }
+
+    fn record_pending_ready_return(
+        &self,
+        name: &str,
+        flow: Option<&PendingAuthFlow>,
+        outcome: reauthorize::ReadyReturnOutcome,
+    ) {
+        if let Some(attempt) = flow.and_then(|flow| flow.ready_reauthorization.as_ref()) {
+            self.oauth
+                .ready_returns
+                .lock()
+                .unwrap()
+                .finish(name, attempt.return_id(), outcome);
+        }
     }
 
     /// Discard a stored token the reloaded config can no longer use: the
@@ -4577,6 +4632,9 @@ impl McpClientManager {
             let reason = match cancellation {
                 OAuthCancellation::ProviderDenied { issuer } => {
                     flow.validate_callback_issuer(issuer)?;
+                    if flow.ready_reauthorization.as_ref().is_some_and(reauthorize::ReadyReauthorization::is_claimed) {
+                        return Err(OAuthCallbackError::Superseded);
+                    }
                     "The authorization server denied sign-in. Reload MCP to try again."
                 }
                 OAuthCancellation::ReadyAttemptEnded if flow.ready_reauthorization.is_some() => {
@@ -4597,6 +4655,13 @@ impl McpClientManager {
                     "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in."
                 }
             };
+            let outcome = match cancellation {
+                OAuthCancellation::ProviderDenied { .. } => reauthorize::ReadyReturnOutcome::Failed,
+                OAuthCancellation::ReadyAttemptEnded | OAuthCancellation::ListenerExpired => {
+                    reauthorize::ReadyReturnOutcome::Canceled
+                }
+            };
+            self.record_pending_ready_return(&name, Some(flow), outcome);
             (
                 pending
                     .remove(&name)
@@ -5082,7 +5147,7 @@ impl McpClientManager {
         if enabled {
             self.disabled_servers.write().await.remove(name);
         } else {
-            self.disabled_servers.write().await.insert(name.to_owned());
+            let mut disabled = self.disabled_servers.write().await;
             if let Some(attempt) = self
                 .oauth
                 .pending
@@ -5091,8 +5156,14 @@ impl McpClientManager {
                 .get(name)
                 .and_then(|flow| flow.ready_reauthorization.as_ref())
             {
+                self.oauth.ready_returns.lock().unwrap().finish(
+                    name,
+                    attempt.return_id(),
+                    reauthorize::ReadyReturnOutcome::Canceled,
+                );
                 attempt.invalidate();
             }
+            disabled.insert(name.to_owned());
         }
         Ok(())
     }
@@ -8320,7 +8391,15 @@ impl McpClientManager {
             self.removal_errors.write().await.remove(&name);
             let existing = self.servers.read().await.get(&name).cloned();
             if existing.is_none() {
-                let stale_flow = self.oauth.pending.lock().unwrap().remove(&name);
+                let stale_flow = {
+                    let mut pending = self.oauth.pending.lock().unwrap();
+                    self.record_pending_ready_return(
+                        &name,
+                        pending.get(&name),
+                        reauthorize::ReadyReturnOutcome::Canceled,
+                    );
+                    pending.remove(&name)
+                };
                 if stale_flow.is_some() {
                     self.pending_oauth_urls.write().await.remove(&name);
                 }

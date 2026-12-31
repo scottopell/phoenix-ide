@@ -337,6 +337,11 @@
   overflow-wrap: anywhere;
 }
 
+.mcp-reauthorize-saved {
+  color: var(--success-color, #00865b);
+  font-weight: 700;
+}
+
 .mcp-reauthorize .mcp-reauthorize-details {
   margin: 0;
   color: var(--text-secondary);

@@ -620,6 +620,67 @@ async fn ordinary_call(
     calls[before].1.clone()
 }
 
+fn ready_return_path(slot: &str, attempt: &str) -> String {
+    format!("/api/mcp/servers/{slot}/reauthorize/result?attempt_id={attempt}")
+}
+
+async fn expect_ready_return(app: &Router, cookie: &str, slot: &str, attempt: &str, status: &str) {
+    let path = ready_return_path(slot, attempt);
+    let response = send(
+        app,
+        Request::get(path)
+            .header(header::COOKIE, cookie)
+            .header("sec-fetch-site", "same-origin")
+            .extension(ConnectInfo(
+                "192.0.2.23:32001".parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(&body[..], format!(r#"{{"status":"{status}"}}"#).as_bytes());
+}
+
+async fn check_ready_return_ingress(app: &Router, cookie: &str, passwordless: &Router) {
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = ready_return_path(SLOT, &id);
+    for (router, proof, site, expected) in [
+        (app, "", "same-origin", StatusCode::UNAUTHORIZED),
+        (app, cookie, "cross-site", StatusCode::FORBIDDEN),
+        (passwordless, "", "cross-site", StatusCode::FORBIDDEN),
+    ] {
+        let response = send(
+            router,
+            Request::get(&path)
+                .header(header::COOKIE, proof)
+                .header("sec-fetch-site", site)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), expected);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let response = settings(
+        app,
+        cookie,
+        "GET",
+        &ready_return_path(SLOT, "not-an-attempt"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap()
+        .is_empty());
+    expect_ready_return(passwordless, "", SLOT, &id, "unverified").await;
+}
+
 async fn run_callback(app: &Router, path: &str) -> Response {
     send(
         app,
@@ -730,8 +791,16 @@ async fn exercise_named_pins(
     }
 }
 
+enum ReadyJourney {
+    Normal,
+    Interrupted,
+    UncertainSave,
+}
+
 #[allow(clippy::too_many_lines)]
-async fn journey(home: &Path, interrupt: bool) {
+async fn journey(home: &Path, mode: ReadyJourney) {
+    let interrupt = matches!(mode, ReadyJourney::Interrupted);
+    let normal = matches!(mode, ReadyJourney::Normal);
     let (provider, base, server) = synthetic_provider(0, interrupt).await;
     let db_path = home.join("fixture.db");
     let db = Database::open_migrated_for_test(db_path.to_str().unwrap())
@@ -751,9 +820,8 @@ async fn journey(home: &Path, interrupt: bool) {
     let manager = state.mcp_manager.clone();
     let db = state.db.clone();
     configure_trusted_slot(home, &manager, &provider.endpoint);
-    manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
-        db.clone(),
-    )));
+    let store = Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(db.clone()));
+    manager.set_oauth_store(store.clone());
     manager.set_oauth_redirect_base(base.clone());
     db.upsert_mcp_oauth_registration(&phoenix_db::McpOAuthRegistrationRow {
         auth_server: provider.issuer.clone(),
@@ -790,12 +858,12 @@ async fn journey(home: &Path, interrupt: bool) {
         })
         .await
         .unwrap();
-    let app = create_router(state);
+    let app = create_router(state.clone());
     let cookie = owner_session(&app).await;
-    if interrupt {
-        json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
-        manager.wait_for_servers_settled().await;
-    } else {
+    state.password = None;
+    let passwordless = create_router(state);
+    check_ready_return_ingress(&app, &cookie, &passwordless).await;
+    if normal {
         // A historical row has no exchange provenance; a new ordinary callback would populate it.
         write_slot(home, &provider.endpoint, false);
         json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
@@ -822,12 +890,11 @@ async fn journey(home: &Path, interrupt: bool) {
         manager.wait_for_servers_settled().await;
         assert_eq!(provider.refreshes.load(Ordering::Relaxed), 1);
         assert_eq!(provider.consents.load(Ordering::Relaxed), 0);
-    }
-    let predecessor_bearer = if interrupt {
-        OLD_ACCESS
     } else {
-        RENEWED_ACCESS
-    };
+        json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
+        manager.wait_for_servers_settled().await;
+    }
+    let predecessor_bearer = if normal { RENEWED_ACCESS } else { OLD_ACCESS };
     let old_row = saved_grant(&db).await;
     assert!(old_row.token.access_token == predecessor_bearer);
     assert_eq!(old_row.grant_id, legacy);
@@ -875,15 +942,23 @@ async fn journey(home: &Path, interrupt: bool) {
                 reqwest::Url::parse(retry["authorization_url"].as_str().unwrap()).unwrap();
             url.query_pairs_mut().append_pair("decision", decision);
             let response = browser.get(url).send().await.unwrap();
-            response.headers()[header::LOCATION]
+            let callback = response.headers()[header::LOCATION]
                 .to_str()
                 .unwrap()
                 .strip_prefix(base)
                 .unwrap()
-                .to_string()
+                .to_string();
+            (callback, retry["attempt_id"].as_str().unwrap().to_owned())
         }
     };
-    if !interrupt {
+    if normal {
+        let (earlier_denial, prior_id) = callback_for("deny").await;
+        expect_ready_return(&app, &cookie, SLOT, &prior_id, "unverified").await;
+        assert_eq!(
+            run_callback(&app, &earlier_denial).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        expect_ready_return(&app, &cookie, SLOT, &prior_id, "failed").await;
         for (error, expected_message) in [
             ("access_denied", "Check that you used the intended account"),
             (
@@ -902,7 +977,15 @@ async fn journey(home: &Path, interrupt: bool) {
                 "The authorization server denied sign-in or reported an error",
             ),
         ] {
-            let callback = callback_for("deny").await;
+            let (callback, attempt) = callback_for("deny").await;
+            if error == "access_denied" {
+                assert_eq!(
+                    run_callback(&app, &earlier_denial).await.status(),
+                    StatusCode::BAD_REQUEST
+                );
+                expect_ready_return(&app, &cookie, SLOT, &prior_id, "failed").await;
+                expect_ready_return(&app, &cookie, SLOT, &attempt, "unverified").await;
+            }
             let mut url = reqwest::Url::parse(&format!("{base}{callback}")).unwrap();
             let nonce = url
                 .query_pairs()
@@ -945,11 +1028,19 @@ async fn journey(home: &Path, interrupt: bool) {
             assert!(!body.contains("private-diagnostic"));
             assert!(!body.contains("synthetic-private-error"));
             assert!(!body.contains(&nonce));
+            expect_ready_return(&app, &cookie, SLOT, &attempt, "failed").await;
             assert_eq!(provider.exchanges.load(Ordering::Relaxed), 0);
             assert!(saved_grant(&db).await == old_row);
             expect_ready(&app, &cookie, ReadyState::Eligible).await;
         }
         provider.consents.store(0, Ordering::Relaxed);
+    }
+    if matches!(mode, ReadyJourney::UncertainSave) {
+        let (callback, attempt) = callback_for("replace").await;
+        check_uncertain_save(&app, &cookie, &store, &db, legacy, &callback, &attempt).await;
+        manager.shutdown().await;
+        server.abort();
+        return;
     }
     if interrupt {
         provider.hold_old_call.store(true, Ordering::SeqCst);
@@ -957,12 +1048,13 @@ async fn journey(home: &Path, interrupt: bool) {
         let _inflight =
             tokio::spawn(async move { caller.call_tool(SLOT, "example_read", json!({})).await });
         provider.old_call_arrived.notified().await;
-        let callback = callback_for("replace").await;
-        let app = app.clone();
-        let _owner = tokio::spawn(async move { run_callback(&app, &callback).await });
+        let (callback, attempt) = callback_for("replace").await;
+        let callback_app = app.clone();
+        let _owner = tokio::spawn(async move { run_callback(&callback_app, &callback).await });
         provider.retirement_arrived.notified().await;
         let saved = saved_grant(&db).await;
         assert_ne!(saved.grant_id, legacy);
+        expect_ready_return(&app, &cookie, SLOT, &attempt, "unverified").await;
         assert!(saved.token.refresh_target.is_some());
         assert_eq!(
             provider.calls.lock().unwrap().len(),
@@ -1006,7 +1098,7 @@ async fn journey(home: &Path, interrupt: bool) {
     *provider.advertised_scopes.lock().unwrap() = vec![BROADER_SCOPE.to_owned()];
     provider.challenge_only.store(true, Ordering::SeqCst);
     let probes = provider.unauthenticated_probes.load(Ordering::Relaxed);
-    let callback = callback_for("replace").await;
+    let (callback, canceled_id) = callback_for("replace").await;
     assert_eq!(
         provider.unauthenticated_probes.load(Ordering::Relaxed),
         probes + 1
@@ -1042,6 +1134,7 @@ async fn journey(home: &Path, interrupt: bool) {
     provider.release_candidate.notify_one();
     let rejected_callback = inflight.await.unwrap();
     assert_eq!(rejected_callback.status(), StatusCode::BAD_REQUEST);
+    expect_ready_return(&app, &cookie, SLOT, &canceled_id, "canceled").await;
     assert_eq!(
         rejected_callback.headers()[header::CACHE_CONTROL],
         "no-store"
@@ -1058,6 +1151,7 @@ async fn journey(home: &Path, interrupt: bool) {
         old_session
     );
 
+    let mut saved_attempt = None;
     for (decision, exchanges, status) in [
         ("deny", 1, StatusCode::BAD_REQUEST),
         ("token_rejected", 2, StatusCode::BAD_REQUEST),
@@ -1140,6 +1234,7 @@ async fn journey(home: &Path, interrupt: bool) {
                 .unwrap()
                 .contains("does not match the authorization server"));
             expect_ready(&app, &cookie, ReadyState::ConsentPending(attempt_id)).await;
+            expect_ready_return(&app, &cookie, SLOT, attempt_id, "unverified").await;
             assert_eq!(
                 provider.exchanges.load(Ordering::Relaxed),
                 exchanges - usize::from(decision != "deny")
@@ -1149,7 +1244,12 @@ async fn journey(home: &Path, interrupt: bool) {
         if decision == "shared_session" {
             provider.reuse_old_session.store(true, Ordering::SeqCst);
         }
-        let response = run_callback(&app, callback).await;
+        let response = if decision == "replace" {
+            complete_despite_duplicate_denial(&app, &cookie, &provider, &base, callback, attempt_id)
+                .await
+        } else {
+            run_callback(&app, callback).await
+        };
         assert_eq!(response.status(), status);
         if decision == "shared_session" {
             assert_eq!(provider.deletions.load(Ordering::Relaxed), deletions);
@@ -1184,7 +1284,24 @@ async fn journey(home: &Path, interrupt: bool) {
                 StatusCode::BAD_REQUEST
             );
             assert_eq!(provider.exchanges.load(Ordering::Relaxed), exchanges);
+            expect_ready_return(&app, &cookie, SLOT, attempt_id, "saved").await;
+            expect_ready_return(&passwordless, "", SLOT, attempt_id, "saved").await;
+            expect_ready_return(&app, &cookie, "another-slot", attempt_id, "unverified").await;
+            expect_ready_return(
+                &app,
+                &cookie,
+                SLOT,
+                &uuid::Uuid::new_v4().to_string(),
+                "unverified",
+            )
+            .await;
+            store.set_unavailable_token_read_slot(Some(SLOT));
+            expect_ready_return(&app, &cookie, SLOT, attempt_id, "unverified").await;
+            store.set_unavailable_token_read_slot(None);
+            expect_ready_return(&app, &cookie, SLOT, attempt_id, "saved").await;
+            saved_attempt = Some(attempt_id.to_owned());
         } else {
+            expect_ready_return(&app, &cookie, SLOT, attempt_id, "failed").await;
             if decision == "deny" {
                 assert!(manager
                     .call_tool(SLOT, "example_read", json!({}))
@@ -1239,7 +1356,92 @@ async fn journey(home: &Path, interrupt: bool) {
         settings(&app, &cookie, "POST", START).await.status(),
         StatusCode::CONFLICT
     );
+    let later = db
+        .replace_mcp_oauth_token(&replacement.token)
+        .await
+        .unwrap();
+    assert_ne!(later, replacement.grant_id);
+    expect_ready_return(&app, &cookie, SLOT, &saved_attempt.unwrap(), "superseded").await;
     server.abort();
+}
+
+async fn check_uncertain_save(
+    app: &Router,
+    cookie: &str,
+    store: &crate::mcp_oauth_store::DbOAuthStore,
+    db: &Database,
+    old: McpOAuthGrantId,
+    callback: &str,
+    attempt: &str,
+) {
+    let (held, resume) = store.hold_lost_ready_save_ack();
+    let callback = callback.to_owned();
+    let app_for_callback = app.clone();
+    let completing = tokio::spawn(async move { run_callback(&app_for_callback, &callback).await });
+    phoenix_time::timer::timeout(Duration::from_secs(10), held)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(saved_grant(db).await.grant_id, old);
+    assert_eq!(
+        settings(
+            app,
+            cookie,
+            "POST",
+            &format!("/api/mcp/servers/{SLOT}/disable")
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    expect_ready_return(app, cookie, SLOT, attempt, "unverified").await;
+    resume.send(()).unwrap();
+    let response = completing.await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("could not confirm the outcome"));
+    expect_ready_return(app, cookie, SLOT, attempt, "unverified").await;
+}
+
+async fn complete_despite_duplicate_denial(
+    app: &Router,
+    cookie: &str,
+    provider: &Provider,
+    base: &str,
+    callback: &str,
+    attempt: &str,
+) -> Response {
+    provider.hold_initialize.store(true, Ordering::SeqCst);
+    let completing = {
+        let app = app.clone();
+        let callback = callback.to_owned();
+        tokio::spawn(async move { run_callback(&app, &callback).await })
+    };
+    phoenix_time::timer::timeout(
+        Duration::from_secs(10),
+        provider.candidate_arrived.notified(),
+    )
+    .await
+    .expect("the claimed callback reached its private initialize");
+    let mut duplicate = reqwest::Url::parse(&format!("{base}{callback}")).unwrap();
+    let fields: Vec<_> = duplicate
+        .query_pairs()
+        .filter(|(key, _)| key != "code")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    duplicate
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(fields)
+        .append_pair("error", "access_denied");
+    let response = run_callback(app, duplicate.as_str().strip_prefix(base).unwrap()).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("superseded"));
+    expect_ready(app, cookie, ReadyState::ConsentPending(attempt)).await;
+    expect_ready_return(app, cookie, SLOT, attempt, "unverified").await;
+    provider.release_candidate.notify_one();
+    completing.await.unwrap()
 }
 
 fn fresh_scope_path(grant: McpOAuthGrantId) -> String {
@@ -2056,8 +2258,11 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
         let expired_home = expired.path().canonicalize().unwrap();
         let bound = tempfile::tempdir().unwrap();
         let bound_home = bound.path().canonicalize().unwrap();
+        let uncertain = tempfile::tempdir().unwrap();
+        let uncertain_home = uncertain.path().canonicalize().unwrap();
         for (home, phase, marker) in [
             (&home, "normal", COMPLETE),
+            (&uncertain_home, "uncertain-save", COMPLETE),
             (&expired_home, "expired", COMPLETE),
             (&bound_home, "identity", COMPLETE),
             (&restart_home, "interrupt", CUTOVER_INTERRUPTED),
@@ -2099,10 +2304,13 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
                 Duration::from_secs(30),
                 Box::pin(async {
                     match std::env::var("PHOENIX_TEST_REAUTH_PHASE").unwrap().as_str() {
-                        "normal" => journey(Path::new(&home), false).await,
+                        "normal" => journey(Path::new(&home), ReadyJourney::Normal).await,
+                        "uncertain-save" => {
+                            journey(Path::new(&home), ReadyJourney::UncertainSave).await;
+                        }
                         "expired" => expired_legacy_journey(Path::new(&home)).await,
                         "identity" => bound_identity_scope_journey(Path::new(&home)).await,
-                        "interrupt" => journey(Path::new(&home), true).await,
+                        "interrupt" => journey(Path::new(&home), ReadyJourney::Interrupted).await,
                         "restart" => verify_restart(Path::new(&home)).await,
                         _ => panic!("unknown fixture phase"),
                     }

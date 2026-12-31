@@ -187,6 +187,9 @@ pub trait OAuthStore: Send + Sync {
         Err("Ready OAuth replacement is unsupported by this store".into())
     }
 
+    #[cfg(feature = "ready-return-test-support")]
+    async fn after_ready_save_failed_for_test(&self) {}
+
     /// Save a management grant only over the exact configured read-only predecessor.
     /// A mismatch, unsupported store, or rejected guard returns `false` without
     /// changing the saved row. The synchronous guard runs at the final save
