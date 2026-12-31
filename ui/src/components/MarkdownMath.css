@@ -1,0 +1,15 @@
+.markdown-math-display {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.markdown-math-display .katex-display {
+  min-width: max-content;
+  margin: 0;
+}
+
+.markdown-math-source {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

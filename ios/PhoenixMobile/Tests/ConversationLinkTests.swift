@@ -446,10 +446,74 @@ final class ConversationLinkTests: XCTestCase {
             "/c/slug",
             "src/main.rs:42#L10",
             "src/main.rs:0",
+            "www.example.com",
+            "1.2",
+            "..md",
+            ".gitignore.",
+            ".env..",
+            "+.rs",
+            "proof.blood:01",
+            "proof.blood#L01",
+            "product-conversations/source",
+            "settings/profile",
         ] {
             let url = try XCTUnwrap(URL(string: invalid))
             XCTAssertNil(ConversationFileTarget(url: url), invalid)
         }
+    }
+
+    /// Reproduces natural niche-extension sibling and parent-relative links inside a viewed README
+    /// (`/example/project/turn/README.md` under workspace root `/example`).
+    func testNicheExtensionSiblingAndParentRelativeDocumentLinksWithinAuthorizedWorkspace() throws {
+        let workspaceRoot = "/example"
+        let viewedReadme = "/example/project/turn/README.md"
+
+        let mainBlood = try XCTUnwrap(ConversationFileTarget(url: try XCTUnwrap(URL(string: "main.blood"))))
+        XCTAssertEqual(mainBlood, ConversationFileTarget(rawPath: "main.blood"))
+        XCTAssertEqual(
+            RootBoundPathResolution.resolve(mainBlood, activeRoot: workspaceRoot, relativeToDocument: viewedReadme),
+            .resolved(absolutePath: "/example/project/turn/main.blood", displayPath: "project/turn/main.blood")
+        )
+
+        let proofBlood = try XCTUnwrap(ConversationFileTarget(url: try XCTUnwrap(URL(string: "./proof.blood:42"))))
+        XCTAssertEqual(proofBlood, ConversationFileTarget(rawPath: "./proof.blood", line: 42))
+        XCTAssertEqual(
+            RootBoundPathResolution.resolve(proofBlood, activeRoot: workspaceRoot, relativeToDocument: viewedReadme),
+            .resolved(absolutePath: "/example/project/turn/proof.blood", displayPath: "project/turn/proof.blood")
+        )
+
+        let alliumRule = try XCTUnwrap(
+            ConversationFileTarget(url: try XCTUnwrap(URL(string: "../../other-repo/specs/bedrock/bedrock.allium#L1788")))
+        )
+        XCTAssertEqual(
+            alliumRule,
+            ConversationFileTarget(rawPath: "../../other-repo/specs/bedrock/bedrock.allium", line: 1788)
+        )
+        XCTAssertEqual(
+            RootBoundPathResolution.resolve(alliumRule, activeRoot: workspaceRoot, relativeToDocument: viewedReadme),
+            .resolved(
+                absolutePath: "/example/other-repo/specs/bedrock/bedrock.allium",
+                displayPath: "other-repo/specs/bedrock/bedrock.allium"
+            )
+        )
+
+        // When the confirmed active root is narrower (`/example/project`), the same `../../` link escapes it and fails closed.
+        if case .unavailable(let title, _) = RootBoundPathResolution.resolve(
+            alliumRule, activeRoot: "/example/project", relativeToDocument: viewedReadme
+        ) {
+            XCTAssertEqual(title, "Outside workspace root")
+        } else {
+            XCTFail("Expected parent-relative escape outside narrower activeRoot to fail closed")
+        }
+
+        // Known extensionless files, dotfiles, and binary-extension candidates are valid file syntax
+        // (server `/api/files/read` decides binary vs readable text).
+        let makefile = try XCTUnwrap(ConversationFileTarget(url: try XCTUnwrap(URL(string: "./Makefile:12"))))
+        XCTAssertEqual(makefile, ConversationFileTarget(rawPath: "./Makefile", line: 12))
+        let gitignore = try XCTUnwrap(ConversationFileTarget(url: try XCTUnwrap(URL(string: ".gitignore"))))
+        XCTAssertEqual(gitignore, ConversationFileTarget(rawPath: ".gitignore"))
+        let pdf = try XCTUnwrap(ConversationFileTarget(url: try XCTUnwrap(URL(string: "docs/manual.pdf"))))
+        XCTAssertEqual(pdf, ConversationFileTarget(rawPath: "docs/manual.pdf"))
     }
 
     func testActiveFileRootAndReadFileResponseDecoding() throws {

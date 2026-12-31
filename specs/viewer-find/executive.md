@@ -30,7 +30,7 @@ The table describes implementation coverage, not release or production deploymen
 | **REQ-IVF-004:** Match Counts and Navigation | ✅ Complete | Every eligible surface derives count, active ordinal, and wraparound navigation from the shared session match list |
 | **REQ-IVF-005:** Navigation to Off-Screen Matches | ✅ Complete | Typed reveal commands scroll Pierre ranges, mount Virtuoso rows, and expand collapsed renderer-owned fragments before exact highlighting |
 | **REQ-IVF-005A:** Every Result Has Stable Identity and Reveal Semantics | ✅ Complete | Every session match carries branded stable identity and an adapter-owned target; mutable line and row coordinates are reveal metadata rather than identity |
-| **REQ-IVF-006:** Visible Match Indication | ✅ Complete | Active occurrence is distinguished from other rendered matches; fallback location indication is documented where exact substring styling is renderer-limited |
+| **REQ-IVF-006:** Visible Match Indication | ✅ Complete | Active occurrence is distinguished from other rendered matches; supported Markdown formulas mark the whole typeset formula rather than an individual glyph; unsupported formulas mark the visible literal fallback |
 | **REQ-IVF-007:** Focus Lifecycle | ✅ Complete | Shared session commands preserve the original focus origin, refocus repeated shortcuts, and restore valid focus on close |
 | **REQ-IVF-008:** Escape Closes Find Before the Enclosing Surface | ✅ Complete | Escape dismisses find without dismissing the enclosing viewer/approval surface |
 | **REQ-IVF-009:** Scope-Local State and Overlay Isolation | ✅ Complete | Each surface owns one structural session and the central keyboard router prevents obscured lower layers from reacting |

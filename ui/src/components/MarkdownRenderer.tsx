@@ -4,6 +4,7 @@ import type { Root } from 'mdast';
 import { remarkDetails } from './remarkDetails';
 import { remarkConversationTranscriptLinks } from './conversationMarkdownImages';
 import { prepareMarkdown, type MarkdownMode } from './prepareMarkdown';
+import { MarkdownMath } from './MarkdownMath';
 import { MarkdownDetails, MarkdownSummary } from './MarkdownDetails';
 import { useScopedFootnoteProps } from '../utils/footnoteScope';
 
@@ -29,7 +30,11 @@ export function MarkdownRenderer({
     [remarkDetails, { tree: prepared }],
     ...(mode === 'conversation' ? [remarkConversationTranscriptLinks] : []),
   ] as NonNullable<ComponentProps<typeof ReactMarkdown>['remarkPlugins']>, [prepared, mode]);
-  const mapped = useMemo(() => mode === 'conversation' ? { ...components, ...disclosureComponents } : components, [components, mode]);
+  const mapped = useMemo(() => ({
+    span: MarkdownMath,
+    ...components,
+    ...(mode === 'conversation' ? disclosureComponents : {}),
+  }), [components, mode]);
   const scopedFootnotes = useScopedFootnoteProps(footnoteScope, remarkRehypeOptions, rehypePlugins);
   return (
     <ReactMarkdown

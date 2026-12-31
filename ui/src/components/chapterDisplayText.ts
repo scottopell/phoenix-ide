@@ -1,3 +1,4 @@
+import { mathSource } from './markdownMathSyntax';
 import type { Nodes } from 'mdast';
 import type {} from './markdown-disclosures/types';
 import { prepareMarkdown } from './prepareMarkdown';
@@ -12,6 +13,7 @@ const MAY_CONTAIN_MARKDOWN = /[\\`*_[\]<>~|&]|^[ \t]*(?:#|[-+=]|\d+[.)])/m;
 
 function plainText(node: Nodes): string {
   switch (node.type) {
+    case 'inlineMath': return mathSource(node);
     case 'text':
     case 'inlineCode':
     case 'code':

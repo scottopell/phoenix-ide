@@ -15,7 +15,7 @@ import { api, type ContentBlock, type ConversationState, type InputOrigin, type 
 import { copyToClipboard } from '../utils/clipboard';
 import { createInitialAtom } from '../conversation/atom';
 import { buildRenderUnits } from '../conversation/renderUnits';
-import { buildAgentTextFragments, buildReadFileOutputProjection } from './viewer-find/searchProjections';
+import { buildAgentTextFragments, buildConversationSearchProjection, buildReadFileOutputProjection } from './viewer-find/searchProjections';
 import { parseConversationState } from '../utils';
 
 describe('subscription event UserMessage branch', () => {
@@ -1506,8 +1506,9 @@ describe('message copy affordances', () => {
   });
 
   it('copies finalized agent text blocks as markdown from the mobile copy button', async () => {
+    const source = 'First **markdown** block.\n\n$$\nx^2\n$$';
     const message = agentMessage('agent-copy', [
-      { type: 'text', text: 'First **markdown** block.' },
+      { type: 'text', text: source },
       { type: 'tool_use', id: 'tool-1', name: 'bash', input: { cmd: 'pwd' } },
       { type: 'text', text: 'Second block.' },
     ]);
@@ -1525,7 +1526,7 @@ describe('message copy affordances', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Copy Phoenix message' }));
 
     await waitFor(() => {
-      expect(copyToClipboard).toHaveBeenCalledWith('First **markdown** block.\n\nSecond block.', expect.any(AbortSignal));
+      expect(copyToClipboard).toHaveBeenCalledWith(`${source}\n\nSecond block.`, expect.any(AbortSignal));
     });
   });
 
@@ -1746,6 +1747,32 @@ describe('agent Markdown find activation', () => {
     expect(container.querySelector('[data-fragment-id="agent-text-0"]')?.textContent).toBe('Read bold docs at the guide.');
     expect(container.querySelector('[data-fragment-id="agent-text-0"] a')).toHaveAttribute('href', 'https://example.test/hidden');
     expect(container.querySelector('[data-fragment-id="agent-text-0"] strong')).toHaveTextContent('bold docs');
+  });
+
+  it('uses shared Find offsets to reveal visible math and following transcript prose', () => {
+    const sourceText = String.raw`Before $A\subseteq B$ and $\unsupported{literal}$.` + '\n\nSecond **target**.';
+    const message = agentMessage('agent-math-find', [{ type: 'text', text: sourceText }]);
+    const units = [{ kind: 'agent_turn' as const, key: 'agent-math-find', agent: message, toolResultsByUseId: new Map(), isFirstInTurn: true }];
+    const withQuery = (query: string) => {
+      const [match] = buildConversationSearchProjection(units, query).matches;
+      expect(match?.target).toMatchObject({ kind: 'unit-text', fragmentId: 'agent-text-0' });
+      expect(match?.sourceText.slice(match.start, match.end)).toBe(query);
+      const { start, end } = match!;
+      return <MemoryRouter><AgentMessage message={message} toolResults={new Map()}
+        activeHighlight={{ owner: 'agent-text', fragmentId: 'agent-text-0', start, end }}
+      /></MemoryRouter>;
+    };
+    const { container, rerender } = render(withQuery('⊆'));
+    const active = () => container.querySelector('mark[data-viewer-find-active-target]');
+    expect(active()?.querySelector('.katex-html')?.textContent).toBe('A⊆B');
+    expect(buildConversationSearchProjection(units, 'subseteq').matches).toHaveLength(0);
+    expect(buildConversationSearchProjection(units, '.\nSecond').matches).toHaveLength(0);
+    rerender(withQuery('literal'));
+    expect(active()).toHaveTextContent('literal');
+    expect(active()?.closest('.markdown-math-source')).toBeInTheDocument();
+    rerender(withQuery('target'));
+    expect(active()).toHaveTextContent('target');
+    expect(active()?.closest('strong')).toBeInTheDocument();
   });
 
   it('preserves list structure while highlighting a rendered Markdown item', () => {

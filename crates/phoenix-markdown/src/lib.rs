@@ -91,26 +91,22 @@ pub fn conversation_link(url: &str) -> Option<String> {
     normalize_file_path_link(url)
 }
 
-const FILE_EXTENSIONS: &[&str] = &[
-    "md", "markdown", "rs", "ts", "tsx", "js", "jsx", "py", "go", "json", "yaml", "yml", "toml",
-    "txt", "css", "scss", "html", "htm", "vue", "svelte", "sh", "bash", "sql", "graphql", "proto",
-    "xml", "ini", "env", "conf", "cfg", "lock", "c", "h", "cpp", "hpp", "java", "kt", "swift",
-    "rb", "php", "ex", "exs", "hs", "ml", "zig", "scala", "mod", "sum", "png", "jpg", "jpeg",
-    "gif", "svg", "webp", "ico", "bmp", "tiff", "tif",
-];
-
 const KNOWN_EXTENSIONLESS_FILES: &[&str] = &[
     "Makefile",
     "Dockerfile",
     "Justfile",
     "README",
     "LICENSE",
+    "CHANGELOG",
+    "NOTICE",
+    "AUTHORS",
     "Gemfile",
     "Rakefile",
-    ".gitignore",
-    ".gitattributes",
-    ".dockerignore",
-    ".editorconfig",
+    "Brewfile",
+    "Procfile",
+    "Vagrantfile",
+    "BUILD",
+    "WORKSPACE",
 ];
 
 /// Exact allowlisted non-conversation Phoenix web-only SPA routes aligned with
@@ -171,15 +167,24 @@ fn is_valid_line_hash(frag: &str) -> bool {
     let Some(rest) = frag.strip_prefix('L') else {
         return false;
     };
+    let parse_line_with_optional_col = |part: &str| match part.split_once('C') {
+        Some((line, col)) => {
+            parse_positive_line(line).filter(|_| parse_positive_line(col).is_some())
+        }
+        None => parse_positive_line(part),
+    };
     match rest.split_once('-') {
         Some((start, end)) => {
             let end = end.strip_prefix('L').unwrap_or(end);
-            match (parse_positive_line(start), parse_positive_line(end)) {
+            match (
+                parse_line_with_optional_col(start),
+                parse_line_with_optional_col(end),
+            ) {
                 (Some(s), Some(e)) => e >= s,
                 _ => false,
             }
         }
-        None => parse_positive_line(rest).is_some(),
+        None => parse_line_with_optional_col(rest).is_some(),
     }
 }
 
@@ -209,14 +214,14 @@ fn split_colon_line_suffix(value: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn parse_positive_line(value: &str) -> Option<u64> {
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if value.is_empty() || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     value.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
 fn is_valid_file_path_core(path: &str) -> bool {
-    let is_path_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    let is_path_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-');
     if let Some(rest) = path.strip_prefix('/') {
         let segments: Vec<&str> = rest.split('/').collect();
         if segments.len() < 2 {
@@ -243,11 +248,14 @@ fn is_valid_file_path_core(path: &str) -> bool {
             return false;
         }
         let filename = segments[segments.len() - 1];
-        return has_recognized_extension(filename) || KNOWN_EXTENSIONLESS_FILES.contains(&filename);
+        return is_file_name_candidate(filename, false);
     }
 
     let segments: Vec<&str> = path.split('/').collect();
     if segments.is_empty() {
+        return false;
+    }
+    if segments.len() > 1 && segments[0].to_ascii_lowercase().starts_with("www.") {
         return false;
     }
     let last = segments[segments.len() - 1];
@@ -260,17 +268,50 @@ fn is_valid_file_path_core(path: &str) -> bool {
     {
         return false;
     }
-    has_recognized_extension(last)
+    is_file_name_candidate(last, segments.len() == 1)
 }
 
-fn has_recognized_extension(filename: &str) -> bool {
+fn is_file_name_candidate(filename: &str, is_bare_single_segment: bool) -> bool {
+    if KNOWN_EXTENSIONLESS_FILES.contains(&filename) {
+        return true;
+    }
+    // Dotfiles such as `.gitignore`, `.env`, `.env.local`, `.editorconfig`.
+    if let Some(after_dot) = filename.strip_prefix('.') {
+        return !after_dot.ends_with('.')
+            && !after_dot.contains("..")
+            && after_dot
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            && after_dot
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    }
     let Some((stem, ext)) = filename.rsplit_once('.') else {
         return false;
     };
-    !stem.is_empty()
-        && FILE_EXTENSIONS
-            .iter()
-            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    if stem.is_empty()
+        || stem.starts_with('.')
+        || stem.ends_with('.')
+        || !stem
+            .bytes()
+            .any(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return false;
+    }
+    if ext.is_empty()
+        || ext.len() > 20
+        || !ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+'))
+        || !ext.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    if is_bare_single_segment && filename.to_ascii_lowercase().starts_with("www.") {
+        return false;
+    }
+    true
 }
 
 /// `/c/<id>`, `/product-conversations/<id>`, `/chains/<id>`, `/transcript?source_transcript=<id>`,

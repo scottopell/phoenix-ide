@@ -5,7 +5,7 @@ import { MetaViewer } from './viewer/MetaViewer';
 import { classifyViewerFile } from './viewer/viewerFileTypes';
 import type { MetaViewerPayload, PatchContext, TextRenderMode, ViewerFocus } from './viewer/metaViewerTypes';
 import type { TextCategory } from '../generated/TextCategory';
-import { encodedPreviewUrlForAbsolutePath } from '../utils/filePathTarget';
+import { encodedPreviewUrlForAbsolutePath, resolveFilePathAgainstRoot } from '../utils/filePathTarget';
 
 /**
  * FileViewer — the file loader/adapter.
@@ -69,10 +69,10 @@ export function FileViewer({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const absolutePath = useMemo(() => {
-    if (filePath.startsWith('/')) return filePath;
-    return rootDir.endsWith('/') ? rootDir + filePath : rootDir + '/' + filePath;
-  }, [filePath, rootDir]);
+  const absolutePath = useMemo(
+    () => resolveFilePathAgainstRoot(filePath, rootDir),
+    [filePath, rootDir],
+  );
   const fileName = filePath.split('/').pop() || filePath;
 
   useEffect(() => {

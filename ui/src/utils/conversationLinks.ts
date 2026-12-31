@@ -1,4 +1,4 @@
-import { BARE_FILENAME_LINE_REGEX, parseFilePathTarget, resolveRelativeDocumentPath } from './filePathTarget';
+import { isBareFilenameWithLine, parseFilePathTarget, resolveRelativeDocumentPath } from './filePathTarget';
 
 export type ConversationLinkClassification =
   | {
@@ -77,7 +77,7 @@ export function extractUnsupportedScheme(rawUrl: string): string | null {
   if (!trimmed) return null;
   if (/^@conv:/i.test(trimmed)) return 'conv';
   if (/^@transcript:/i.test(trimmed)) return 'transcript';
-  if (BARE_FILENAME_LINE_REGEX.test(trimmed)) return null;
+  if (isBareFilenameWithLine(trimmed)) return null;
   const match = EXPLICIT_SCHEME_RE.exec(trimmed);
   if (!match?.[1]) return null;
   const scheme = match[1].toLowerCase();
@@ -187,11 +187,21 @@ export function classifyConversationLink(
   }
 
   // Step 3: Local/server/worktree file paths (including viewed-file-relative links in FileViewer).
-  if (options.baseFilePath) {
+  if (
+    options.baseFilePath
+    && !trimmed.startsWith('/')
+    && !trimmed.startsWith('?')
+    && (!EXPLICIT_SCHEME_RE.test(trimmed) || isBareFilenameWithLine(trimmed))
+  ) {
     const docRelative = resolveRelativeDocumentPath(options.baseFilePath, trimmed);
     if (docRelative) {
       return { kind: 'file_path', ...docRelative };
     }
+    return {
+      kind: 'unsupported',
+      ...(hint ? { scheme: hint } : {}),
+      reason: unsupportedLinkReason(hint),
+    };
   }
   const fileTarget = parseFilePathTarget(trimmed);
   if (fileTarget) {

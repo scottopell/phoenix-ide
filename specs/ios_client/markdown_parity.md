@@ -27,6 +27,18 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Mermaid | diagram, source controls, falls back to source | MC "renders mermaid fences as diagrams with source controls", "falls back to source when mermaid rendering fails" | source code block | golden |
 | Raw HTML | never parsed; its text is shown literally | MD "does not enable raw HTML parsing inside or outside an envelope"; rendered | visible source | golden |
 
+### Math fallback on iPhone and iPad
+
+The native app does not typeset Markdown math. Conversation messages and the
+Markdown document sheet show dollar delimiters and TeX commands as ordinary
+paragraph text. Markdown soft breaks become spaces: a `$$` block with
+`\text{Reachable} \subseteq \text{Acceptable}` on its own line displays as
+`$$ \text{Reachable} \subseteq \text{Acceptable} $$`, not a centered equation.
+Same-line `$$x^2$$` and inline `$x^2$` also remain text.
+
+`MarkdownRowsTests.testMathStaysReadableAsProseInMessagesAndDocuments` covers the
+row projection for streaming and finalized messages and Markdown documents.
+
 ## Links, images, references
 
 | Feature | Web behavior | Evidence | iOS target | iOS test |
@@ -39,7 +51,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | `@conv:` link | routes to the conversation | CM "routes the actual typed conversation citation through the Markdown sanitizer and router" | opens the conversation in the app; only `@conv:` with a UUID, as on the web | `links_into_phoenix_take_the_webs_forms`, `ConversationLinkTests` |
 | `@transcript:` link | routes with exact pinning | CM "routes the literal transcript citation with exact pinning and return state (%s)" | opens that transcript in the app, at `#message-<id>` when given; going back returns to the conversation it was followed from | `links_into_phoenix_take_the_webs_forms`, `ConversationLinkTests` |
 | In-app paths | routed before file detection | CM "routes supported path %s before local file detection, including same-origin absolute URLs" | relative `/c/`, `/product-conversations/`, `/chains/`, `/transcript?source_transcript=...`, `/global`, `#message-<id>` anchors AND exact configured same-origin absolute conversation URLs open in the app; exact allowlisted non-conversation web-only SPA routes (`/`, `/new`, `/terminal`, `/about`, `/usage`, `/codex/login`, `/settings/{llm-language,slack,mcp}`, `/s/<token>`) prompt explicit same-origin Safari handoff without sharing app credentials (ADR-406; explicit web escapes such as `SvgArtifact` "Open on the web" remain Safari; peer/unrelated origins always open externally; unrecognized routes stay plain text) | `links_into_phoenix_take_the_webs_forms`, `ConversationLinkTests` |
-| File paths | open the authorized in-app file viewer (including `:line` and `#Lline-Lend`) | CM "preserves local file-path viewer behavior"; conversationLinkRegression | tap-only read-only document sheet (`DocumentSheetView`, ADR-406) using lexical client-side root containment against the confirmed active conversation root and Bearer-authenticated `GET /api/files/read` (which enforces the server's shared instance-wide canonical allowlist, not per-conversation isolation), verifying non-redirected exact same-origin JSON/image responses and supporting sibling relative links and `:line`/`#Lline-Lend` anchors; archived/unconfirmed/outside-root paths show explicit unavailable states; general file browser and file-review annotations (`REQ-IOS-019`–`021`) remain deferred by ADR-309 | `shared_conversation_link_matrix_matches_phoenix_markdown_contract`, `ConversationLinkTests` |
+| File paths | open the authorized in-app file viewer for any plausible text/source filename regardless of niche extension (sibling, parent-relative, dotfiles, known extensionless files, `:line` and `#Lline-Lend`; bare prose requires `/`) | CM "preserves local file-path viewer behavior"; conversationLinkRegression | tap-only read-only document sheet (`DocumentSheetView`, ADR-406) accepting any plausible file path regardless of niche extension (sibling & parent-relative inside the confirmed active conversation root, dotfiles, known extensionless files, `:line`/`#Lline-Lend`), using lexical client-side root containment and Bearer-authenticated `GET /api/files/read` (which enforces the server's shared instance-wide canonical allowlist and distinguishes 404 inaccessible vs 400 unsupported binary from unsupported link syntax), verifying non-redirected exact same-origin JSON/image responses; archived/unconfirmed/outside-root paths show explicit unavailable states; general file browser and file-review annotations (`REQ-IOS-019`–`021`) remain deferred by ADR-309 | `shared_conversation_link_matrix_matches_phoenix_markdown_contract`, `ConversationLinkTests` |
 | References | full, collapsed, shortcut; first definition wins | CM "resolves full, collapsed, and shortcut reference links without promoting shared image definitions"; IN "uses source-order first wins and keeps definition node identity" | same | golden |
 | Unused definition | hidden | rendered | hidden, as on the web | golden |
 | Footnotes | superscript links, one "Footnotes" section, first definition wins | MC "keeps finalized agent message footnotes enabled when GFM syntax is present"; SD "couples cross-code late footnotes with global order, duplicate refs, first definition wins and one footer" | the same for a note that is referred to; one that is not is shown where it stands (see below) | shared vectors, golden |

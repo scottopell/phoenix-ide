@@ -2,11 +2,23 @@ import type { Nodes, Root } from 'mdast';
 import remarkGfm from 'remark-gfm';
 import remarkParse from 'remark-parse';
 import { unified } from 'unified';
-import { basicOptions, gfmOptions, interpretMarkdown } from './remarkDetails';
+import { basicOptions, gfmOptions, interpretMarkdown, type MarkdownConfiguration } from './remarkDetails';
+import { mathSyntax, mathCompiler, markDisplayMath, remarkMathSyntax } from './markdownMathSyntax';
 
 export type MarkdownMode = 'conversation' | 'standard';
-const standardBasicParser = unified().use(remarkParse);
 const standardGfmParser = unified().use(remarkParse).use(remarkGfm);
+const standardGfmMathParser = unified().use(remarkParse).use(remarkGfm).use(remarkMathSyntax);
+
+function withMath(options: MarkdownConfiguration): MarkdownConfiguration {
+  return {
+    ...options,
+    extensions: [...(options.extensions ?? []), mathSyntax],
+    mdastExtensions: [...(options.mdastExtensions ?? []), mathCompiler],
+  };
+}
+
+const basicMathOptions = withMath(basicOptions);
+const gfmMathOptions = withMath(gfmOptions);
 
 /** Visits each line once; the equivalent backtracking regex is quadratic in pipes. */
 function pipeLineBeforeDashLine(text: string): boolean {
@@ -31,20 +43,25 @@ export function usesGfmSyntax(text: string): boolean {
   return false;
 }
 
-export function prepareMarkdown(source: string, mode: MarkdownMode): Root {
+export function prepareMarkdown(source: string, mode: MarkdownMode, enableMath = true): Root {
   const gfm = usesGfmSyntax(source);
+  const math = enableMath && source.includes('$');
   const definitions = new Map<string, Extract<Nodes, { type: 'definition' }>>();
   let tree: Root;
   if (mode === 'conversation') {
-    const interpreted = interpretMarkdown(source, gfm ? gfmOptions : basicOptions);
+    const options = gfm ? (math ? gfmMathOptions : gfmOptions) : (math ? basicMathOptions : basicOptions);
+    const interpreted = interpretMarkdown(source, options);
     tree = interpreted.tree;
+    if (math) markDisplayMath(tree);
     if (interpreted.definitions.length === 0) return tree;
     for (const def of interpreted.definitions) {
       const key = def.identifier.toUpperCase();
       if (!definitions.has(key)) definitions.set(key, def);
     }
   } else {
-    tree = (gfm ? standardGfmParser : standardBasicParser).parse(source);
+    const parser = math ? standardGfmMathParser : standardGfmParser;
+    tree = parser.parse(source);
+    if (math) markDisplayMath(tree);
     // Resolve once in AST form so selected roots retain global, first-wins references.
     const stack: Nodes[] = [tree];
     while (stack.length) {

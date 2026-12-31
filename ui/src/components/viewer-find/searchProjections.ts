@@ -1,3 +1,6 @@
+import type { Nodes } from 'mdast';
+import { markdownMathProperties, searchableMarkdownMath } from '../markdownMathPresentation';
+import { mathSource } from '../markdownMathSyntax';
 import { eventCardFragments } from '../ConversationEventCard';
 import { prepareMarkdown, type MarkdownMode } from '../prepareMarkdown';
 
@@ -26,6 +29,7 @@ export interface SearchableSource<TTarget> {
   id: string;
   text: string;
   target: TTarget;
+  searchBreaks?: readonly number[];
 }
 
 export interface SearchableSourceProjection<TTarget, TSource extends SearchableSource<TTarget>> {
@@ -247,6 +251,7 @@ export type ConversationFragmentRevealTarget =
 export interface ConversationTextFragment {
   fragmentId: string;
   semanticText: string;
+  searchBreaks?: readonly number[];
   display: ConversationTextFragmentDisplay;
   revealTarget: ConversationFragmentRevealTarget;
 }
@@ -341,64 +346,73 @@ export type ConversationSearchProjection = SearchableSourceProjection<
   ConversationSearchSource
 >;
 
-interface MarkdownNodePosition {
-  start?: { line?: number; offset?: number | undefined };
-  end?: { line?: number; offset?: number | undefined };
-}
-
-interface MarkdownNode {
-  type: string;
-  position?: MarkdownNodePosition | undefined;
-  children?: MarkdownNode[];
-  value?: string | undefined;
-  alt?: string | null | undefined;
-  lang?: string | null | undefined;
-}
-
 export interface MarkdownDisplayBlock {
   id: string;
   lineNumber: number;
   sourceRange: { start: number; end: number };
   searchableText: string;
+  searchBreaks: readonly number[];
   kind: string;
   language?: string;
 }
 
-function renderedMarkdownText(node: MarkdownNode): string {
+function renderedMarkdownText(node: Nodes, enableMath: boolean) {
   const text: string[] = [];
+  const breaks = new Set<number>();
+  let length = 0;
+  const append = (value: string) => {
+    length += value.length;
+    text.push(value);
+  };
   const stack = [node];
   while (stack.length) {
     const current = stack.pop()!;
-    if (current.type === 'image' || current.type === 'imageReference') continue;
-    if (typeof current.value === 'string') text.push(current.value);
-    else if (current.children) for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]!);
+    if (current.type === 'image' || current.type === 'imageReference' || current.type === 'break' || current.type === 'footnoteReference') {
+      if (enableMath) breaks.add(length);
+      continue;
+    }
+    if (current.type === 'inlineMath') {
+      const props = markdownMathProperties(current.data?.hProperties);
+      const rendered = props && searchableMarkdownMath(props.tex, props.display);
+      if (rendered) {
+        breaks.add(length);
+        for (const offset of rendered.breaks) breaks.add(length + offset);
+        append(rendered.text);
+        breaks.add(length);
+      } else {
+        if (props?.display) breaks.add(length);
+        append(mathSource(current));
+        if (props?.display) breaks.add(length);
+      }
+    } else if ('value' in current && typeof current.value === 'string') append(current.value);
+    else if ('children' in current) for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]!);
   }
-  return text.join('');
+  return { searchableText: text.join(''), searchBreaks: [...breaks] };
 }
 
-export function buildMarkdownDisplayBlocks(markdown: string, mode: MarkdownMode): readonly MarkdownDisplayBlock[] {
-  const tree: MarkdownNode = prepareMarkdown(markdown, mode);
+export function buildMarkdownDisplayBlocks(markdown: string, mode: MarkdownMode, enableMath = true): readonly MarkdownDisplayBlock[] {
+  const tree = prepareMarkdown(markdown, mode, enableMath);
   const blocks: MarkdownDisplayBlock[] = [];
-  const stack: { node: MarkdownNode; path: number[] }[] = [{ node: tree, path: [] }];
+  const stack: { node: Nodes; path: number[] }[] = [{ node: tree, path: [] }];
   while (stack.length) {
     const { node, path } = stack.pop()!;
     if (node.type !== 'root' && node.position?.start?.line && node.position.start.offset !== undefined && node.position.end?.offset !== undefined) {
       const isDisplayBlock = ['paragraph', 'heading', 'tableCell', 'code', 'disclosureSummary'].includes(node.type);
       if (isDisplayBlock) {
-        const searchableText = renderedMarkdownText(node);
-        if (searchableText) {
+        const projected = renderedMarkdownText(node, enableMath);
+        if (projected.searchableText) {
           blocks.push({
             id: `markdown:${path.join('.')}:${node.position.start.offset}-${node.position.end.offset}`,
             lineNumber: node.position.start.line,
             sourceRange: { start: node.position.start.offset, end: node.position.end.offset },
-            searchableText,
+            ...projected,
             kind: node.type,
-            ...(node.lang ? { language: node.lang } : {}),
+            ...(node.type === 'code' && node.lang ? { language: node.lang } : {}),
           });
         }
       }
     }
-    if (node.children) for (let i = node.children.length - 1; i >= 0; i--) stack.push({ node: node.children[i]!, path: [...path, i] });
+    if ('children' in node) for (let i = node.children.length - 1; i >= 0; i--) stack.push({ node: node.children[i]!, path: [...path, i] });
   }
   return blocks;
 }
@@ -427,6 +441,7 @@ export function buildMarkdownFileSearchProjection(content: string, query: string
     kind: 'line',
     lineNumber: block.lineNumber,
     text: block.searchableText,
+    searchBreaks: block.searchBreaks,
     target: { kind: 'file-line', lineNumber: block.lineNumber, startColumn: 0, endColumn: 0 },
   }));
   return { sources, matches: projectMatches(sources, query, (source, match, matchOrdinal) => ({
@@ -575,6 +590,7 @@ export function buildConversationSearchProjection(
             source.text,
             source.fragmentId,
             source.revealTarget,
+            source.searchBreaks,
           );
         }
         break;
@@ -598,6 +614,7 @@ export function buildConversationSearchProjection(
               source.text,
               source.fragmentId,
               source.revealTarget,
+              source.searchBreaks,
             );
           }
         }
@@ -695,6 +712,7 @@ function addConversationSource(
   text: string,
   fragmentId?: string,
   revealTarget?: ConversationFragmentRevealTarget,
+  searchBreaks?: readonly number[],
 ): void {
   if (text.length === 0) return;
   out.push({
@@ -706,6 +724,7 @@ function addConversationSource(
     role,
     ...(fragmentId ? { fragmentId } : {}),
     ...(revealTarget ? { revealTarget } : {}),
+    ...(searchBreaks ? { searchBreaks } : {}),
     text,
     target: {
       kind: 'unit-text',
@@ -1430,10 +1449,18 @@ export function buildAgentTextFragments(
     const semanticText = options.forSearch
       ? markdownBlocks.map((markdownBlock) => markdownBlock.searchableText).join('\n')
       : sourceText;
+    let blockStart = 0;
+    const searchBreaks: number[] = [];
+    for (const block of markdownBlocks) {
+      searchBreaks.push(...block.searchBreaks.map((offset) => blockStart + offset));
+      blockStart += block.searchableText.length;
+      searchBreaks.push(blockStart, ++blockStart);
+    }
     const fragmentId = `agent-text-${index}`;
     out.push({
       fragmentId,
       semanticText,
+      ...(options.forSearch ? { searchBreaks } : {}),
       revealTarget: { kind: 'agent-text', key: fragmentId },
       display: { mode: 'full', summaryText: semanticText, sourceText },
     });
@@ -1467,11 +1494,11 @@ function agentTurnSources(
   isLatestAgentMessage: boolean,
   liveBashProgress: Readonly<Record<string, { progress: BashToolProgress }>>,
   trackingTitleHints?: ReadonlyMap<string, string>,
-): Array<{ role: string; text: string; fragmentId?: string; revealTarget?: ConversationFragmentRevealTarget }> {
+): Array<{ role: string; text: string; fragmentId?: string; revealTarget?: ConversationFragmentRevealTarget; searchBreaks?: readonly number[] }> {
   const forceExpandedText = isLatestAgentMessage
     || (message.display_data as { forceExpandedText?: boolean } | null | undefined)?.forceExpandedText === true;
   const blocks = Array.isArray(message.content) ? (message.content as ContentBlock[]) : [];
-  const out: Array<{ role: string; text: string; fragmentId?: string; revealTarget?: ConversationFragmentRevealTarget }> = [];
+  const out: Array<{ role: string; text: string; fragmentId?: string; revealTarget?: ConversationFragmentRevealTarget; searchBreaks?: readonly number[] }> = [];
   const textFragments = new Map(
     buildAgentTextFragments(blocks, 'full', { forceExpandedText, forSearch: true })
       .map((fragment) => [fragment.fragmentId, fragment] as const),
@@ -1480,7 +1507,7 @@ function agentTurnSources(
     if (block.type === 'text') {
       const fragment = textFragments.get(`agent-text-${index}`);
       if (fragment) {
-        out.push({ role: fragment.fragmentId, text: fragment.semanticText, fragmentId: fragment.fragmentId, revealTarget: fragment.revealTarget });
+        out.push({ role: fragment.fragmentId, text: fragment.semanticText, fragmentId: fragment.fragmentId, revealTarget: fragment.revealTarget, ...(fragment.searchBreaks ? { searchBreaks: fragment.searchBreaks } : {}) });
       }
       return;
     }
@@ -1621,7 +1648,7 @@ export function projectMatches<TTarget, TSource extends SearchableSource<TTarget
   const out: SearchableSourceMatch<TTarget>[] = [];
   let matchOrdinal = 0;
   for (const source of sources) {
-    for (const match of findLiteralMatches(source.text, query).matches) {
+    for (const match of matchesInSearchRuns(source.text, query, source.searchBreaks)) {
       out.push({
         sourceId: source.id,
         sourceText: source.text,
@@ -1633,4 +1660,15 @@ export function projectMatches<TTarget, TSource extends SearchableSource<TTarget
     }
   }
   return out;
+}
+
+function* matchesInSearchRuns(text: string, query: string, breaks: readonly number[] | undefined): Iterable<ViewerFindMatch> {
+  let start = 0;
+  for (const end of [...(breaks ?? []), text.length]) {
+    if (end <= start) continue;
+    for (const match of findLiteralMatches(text.slice(start, end), query).matches) {
+      yield { start: start + match.start, end: start + match.end };
+    }
+    start = end;
+  }
 }
