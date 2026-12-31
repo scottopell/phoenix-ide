@@ -3,6 +3,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { startTransition, StrictMode, Suspense, useEffect, useLayoutEffect } from 'react';
 import { MemoryRouter, Route, Routes, useNavigate, useLocation } from 'react-router-dom';
 import { ProductConversationPage } from './ProductConversationPage';
+import { copyToClipboard } from '../utils/clipboard';
+
+vi.mock('../utils/clipboard', () => ({ copyToClipboard: vi.fn() }));
 import { ViewJourneyLifecycle, defaultViewIdentity } from '../hooks/conversationViewLifecycle';
 import { ViewJourneyReporter } from '../hooks/conversationViewTelemetry';
 import { ConversationRouteRedirect } from '../App';
@@ -2008,6 +2011,23 @@ describe('ProductConversationPage', () => {
     expect(props.conversationId).toBe('pc-aligned-prefix-tail');
   });
 
+  it('copies the product link, not the exact turn URL, from the open header', async () => {
+    const { api } = await import('../api');
+    const id = '12345678-1234-4234-8234-123456789abc';
+    vi.mocked(copyToClipboard).mockReset().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValue(makeSnapshot({ product_conversation_id: id }));
+    renderPage(`/product-conversations/${id}?source_transcript=row-1#message-earlier`);
+    await waitForPageReady();
+    fireEvent.click(screen.getByLabelText('Conversation actions'));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy link' }));
+    expect(copyToClipboard).toHaveBeenNthCalledWith(1, `${window.location.origin}/c/${id}`);
+    expect(await screen.findByText('Copied.')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Copy reference' }));
+    expect(copyToClipboard).toHaveBeenNthCalledWith(2, `@conv:${id}`);
+    expect(await screen.findByText('Could not copy.')).toBeVisible();
+    expect(screen.queryByText('Copied.')).not.toBeInTheDocument();
+  });
+
   it.each([['open', 1], ['history', 0]] as const)('offers Mark unread in the header of an %s conversation %d time', async (lifecycle, count) => {
     const { api } = await import('../api');
     vi.mocked(api.getProductConversationHistorySnapshot).mockResolvedValue(makeSnapshot({ ordinary_lifecycle: lifecycle }));
@@ -3245,7 +3265,7 @@ describe('ProductConversationPage', () => {
     await waitForPageReady();
 
     fireEvent.click(screen.getByRole('button', { name: 'Recall' }));
-    expect(await screen.findByRole('status')).toHaveTextContent('Loading Recall…');
+    expect(await screen.findByText('Loading Recall…')).toBeVisible();
     expect(screen.queryByLabelText('recall draft')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Ask recall' })).not.toBeInTheDocument();
     expect(chainQaColumnSpy).not.toHaveBeenCalled();

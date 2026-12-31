@@ -9,6 +9,9 @@ import { render, fireEvent, within, act, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import type { ProductConversationListRow } from '../api';
 import { api } from '../api';
+import { copyToClipboard } from '../utils/clipboard';
+
+vi.mock('../utils/clipboard', () => ({ copyToClipboard: vi.fn() }));
 import { FocusScopeProvider } from '../hooks/useFocusScope';
 import { ShortcutHelpPanel } from './ShortcutHelpPanel';
 
@@ -234,14 +237,20 @@ describe('ProductConversation row actions', () => {
     expect(trigger).toHaveFocus();
   });
 
-  it('offers no actions for offline History or mismatched callbacks', () => {
-    const view = render(<MemoryRouter><ConversationList {...defaultProps} showArchived archivedProductConversations={[makeProductConversation('empty', { lifecycle: { state: 'history' } })]} onProductConversationRename={vi.fn()} onProductConversationClose={vi.fn()} /></MemoryRouter>);
-    expect(view.queryByRole('button', { name: /^Actions for conversation/ })).not.toBeInTheDocument();
-  });
-
-  it('offers a closed row no actions', () => {
-    const view = render(<MemoryRouter><ConversationList {...defaultProps} showArchived archivedProductConversations={[makeProductConversation('closed', { lifecycle: { state: 'history' } })]} /></MemoryRouter>);
-    expect(view.queryByRole('button', { name: /^Actions for conversation/ })).not.toBeInTheDocument();
+  it('copies a stable link from History without exposing mutations or opening the row', async () => {
+    vi.mocked(copyToClipboard).mockReset().mockResolvedValue(true);
+    const id = '12345678-1234-4234-8234-123456789abc';
+    const open = vi.fn();
+    const view = render(<MemoryRouter><ConversationList {...defaultProps} showArchived
+      archivedProductConversations={[makeProductConversation(id, { lifecycle: { state: 'history' } })]}
+      onProductConversationClick={open} onProductConversationRename={vi.fn()} onProductConversationClose={vi.fn()}
+    /></MemoryRouter>);
+    fireEvent.click(view.getByRole('button', { name: /^Actions for conversation/ }));
+    fireEvent.click(view.getByRole('button', { name: 'Copy link' }));
+    expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/c/${id}`);
+    expect(await view.findByText('Copied.')).toBeVisible();
+    expect(open).not.toHaveBeenCalled();
+    expect(view.queryByRole('button', { name: /Mark as|Rename|Close conversation/ })).not.toBeInTheDocument();
   });
 
   it('shows no unread dot on a closed row, whatever read state it carries', () => {

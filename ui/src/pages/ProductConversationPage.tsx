@@ -1,3 +1,4 @@
+import { ConversationCopyActions } from '../components/ConversationCopyActions';
 import { Suspense, lazy, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Ellipsis } from 'lucide-react';
@@ -841,32 +842,30 @@ function ProductConversationHeader({
       <h1 className="product-conversation-page__title" title={snapshot.presentation.display_name}>
         {snapshot.presentation.display_name}
       </h1>
-      {snapshot.ordinary_lifecycle !== 'history' && (
-        compact ? (
-          <details
-            key={productConversationId}
-            className="product-conversation-page__actions"
-            onBlur={(event) => {
-              if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== 'Escape' || !event.currentTarget.open) return;
-              event.preventDefault();
-              event.stopPropagation();
-              event.currentTarget.open = false;
-              event.currentTarget.querySelector('summary')?.focus();
-            }}
-          >
-            <summary aria-label="Conversation actions">
-              <Ellipsis aria-hidden="true" size={18} />
-            </summary>
-            <div className="product-conversation-page__action-panel">
-              <MarkUnreadButton productConversationId={productConversationId} />
-            </div>
-          </details>
-        ) : (
-          <MarkUnreadButton productConversationId={productConversationId} className="product-conversation-page__mark-unread" />
-        )
+      <details
+        key={productConversationId}
+        className="product-conversation-page__actions"
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== 'Escape' || !event.currentTarget.open) return;
+          event.preventDefault();
+          event.stopPropagation();
+          event.currentTarget.open = false;
+          event.currentTarget.querySelector('summary')?.focus();
+        }}
+      >
+        <summary aria-label="Conversation actions" title="Conversation actions">
+          <Ellipsis aria-hidden="true" size={18} />
+        </summary>
+        <div className="product-conversation-page__action-panel">
+          <ConversationCopyActions id={productConversationId} title={snapshot.presentation.display_name} />
+          {compact && snapshot.ordinary_lifecycle !== 'history' && <MarkUnreadButton productConversationId={productConversationId} />}
+        </div>
+      </details>
+      {!compact && snapshot.ordinary_lifecycle !== 'history' && (
+        <MarkUnreadButton productConversationId={productConversationId} className="product-conversation-page__mark-unread" />
       )}
       <div className="product-conversation-page__context">
         {source?.status === 'present' && (

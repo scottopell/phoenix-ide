@@ -36,9 +36,11 @@ THE SYSTEM SHALL serialize allocation and mutation in the same database write tr
 
 THE SYSTEM SHALL publish the current canonical conversation route as `/c/<allocated-root-slug>`, percent-encoding the UTF-8 slug as one path component.
 
-THE SYSTEM SHALL provide this route consistently in aggregate snapshots, list rows, published creation responses, and newly produced ordinary conversation links.
+THE SYSTEM SHALL provide this route consistently in aggregate snapshots, list rows, published creation responses, and newly produced ordinary navigation links.
 
 THE SYSTEM SHALL keep the permanent ProductConversation UUID as the API, cache, and durable-reference identity; a readable route SHALL NOT replace that identity.
+
+WHEN a user copies a conversation link from the ordinary conversation list or header, THE SYSTEM SHALL copy the current server's absolute `/c/<product-uuid>` URL without a transcript selector or message target. The same actions SHALL offer the display title, ProductConversation UUID, and `@conv:<product-uuid>` reference. Copying SHALL NOT change access or create a share token.
 
 ### REQ-CID-004 — Continuation and exact evidence
 
