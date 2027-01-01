@@ -398,6 +398,12 @@ async function retryWinnerJourney(workspace) {
     await choice.click();
     await recoveryTab.getByRole('button', { name: 'Retry original request' }).waitFor();
     assert.equal(await recoveryTab.evaluate(() => localStorage.getItem('phoenix-new-conversation-draft')), ordinary);
+    const loser = await context.newPage();
+    loser.setDefaultTimeout(120000);
+    await loser.goto('/new');
+    await selectSavedRecovery(loser, original.creation.request_id);
+    await loser.getByRole('button', { name: 'Retry original request' }).waitFor();
+    await loser.goto('/about');
     renameSync(`${missing}.unavailable`, missing);
     const retried = recoveryTab.waitForResponse(r => new URL(r.url()).pathname === memberPath && r.request().method() === 'POST');
     const publication = recoveryTab.waitForResponse(async r => {
@@ -415,7 +421,25 @@ async function retryWinnerJourney(workspace) {
     assert.equal(await recoveryTab.locator('textarea.new-conv-textarea:visible').inputValue(), ordinary);
     assert.equal(await recoveryTab.evaluate(() => sessionStorage.getItem('phoenix-managed-recovery-draft')), null);
     assert.equal(await recoveryTab.getByText('The original Project selection is not restored. Select a Project above before sending.').count(), 0);
-    console.log(JSON.stringify({ phase: 'paused-retry-winner', workspace, exact_retry: true, publication: true, ordinary_draft_after_winner: true }));
+    let releaseObservation;
+    let observationStarted;
+    const observed = new Promise(resolve => { observationStarted = resolve; });
+    const observationGate = new Promise(resolve => { releaseObservation = resolve; });
+    await loser.route('**/api/product-conversations/creation/**', async route => {
+      observationStarted();
+      await observationGate;
+      await route.continue();
+    }, { times: 1 });
+    await loser.goto('/new');
+    await observed;
+    const edited = `${ordinary} edited while observing`;
+    await loser.locator('textarea.new-conv-textarea:visible').fill(edited);
+    releaseObservation();
+    await loser.waitForFunction(() => sessionStorage.getItem('phoenix-managed-recovery-draft') === null);
+    await loser.waitForFunction(value => localStorage.getItem('phoenix-new-conversation-draft') === value, edited);
+    assert.equal(await loser.locator('textarea.new-conv-textarea:visible').inputValue(), edited);
+    await loser.waitForFunction(() => [...document.querySelectorAll('button.new-conv-send')].some(button => button.getClientRects().length && !button.disabled));
+    console.log(JSON.stringify({ phase: 'paused-retry-winner', workspace, exact_retry: true, publication: true, ordinary_draft_after_winner: true, loser_inflight_edit: true }));
   } finally {
     if (existsSync(`${missing}.unavailable`)) renameSync(`${missing}.unavailable`, missing);
     await context.close();

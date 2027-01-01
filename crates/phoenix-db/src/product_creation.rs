@@ -10849,32 +10849,22 @@ mod product_creation_tests {
         }
         let project = db.get_project_blueprint("old").await.unwrap().unwrap();
         let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
-        let expected = vec![
-            (
-                "git_checkout".to_string(),
-                checkout_one.to_str().unwrap().to_string(),
-            ),
-            (
-                "git_checkout".to_string(),
-                checkout_two.to_str().unwrap().to_string(),
-            ),
-            (
-                "directory".to_string(),
-                shared.to_str().unwrap().to_string(),
-            ),
-        ];
-        let request = intent("old", "inspect");
-        db.accept_managed_project_member_classified(
-            "old-request",
-            "old",
-            &expected,
-            Some(&capture),
-            |_| Ok(request.clone()),
-        )
-        .await
-        .established()
-        .unwrap()
-        .unwrap();
+        sqlx::query("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros) VALUES ('old-request', 'old-product', 'old', 'inspect', 'phoenix-native', 'accepted', 0, 0)")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES ('old-request', 'old', 'managed', 3)")
+            .execute(db.pool()).await.unwrap();
+        for (ordinal, (kind, location, resolved, identity, directory_identity)) in
+            capture.roots().iter().enumerate()
+        {
+            sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES ('old-request', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
+                .bind(i64::try_from(ordinal).unwrap()).bind(kind).bind(location).bind(resolved)
+                .bind(identity.as_ref().map(|value| &value.checkout))
+                .bind(identity.as_ref().map(|value| &value.git_dir))
+                .bind(identity.as_ref().map(|value| &value.common_dir))
+                .bind(directory_identity).execute(db.pool()).await.unwrap();
+        }
+        sqlx::query("INSERT INTO managed_project_members (request_id) VALUES ('old-request')")
+            .execute(db.pool()).await.unwrap();
         assert!(db
             .managed_project_plan("old-request")
             .await
@@ -16353,39 +16343,14 @@ mod product_creation_tests {
         assert!(rows.iter().all(|row| row.request_id != "req-delete-hidden"));
     }
 
-    async fn install_seed_only_custody_epoch(db: &Database) {
-        sqlx::query("CREATE TABLE project_parent_first_preparations (request_id TEXT NOT NULL, destination TEXT NOT NULL)")
-            .execute(db.pool()).await.unwrap();
-        sqlx::query("CREATE TABLE product_creation_custody_epoch (singleton INTEGER PRIMARY KEY, reservation_events INTEGER NOT NULL)")
-            .execute(db.pool()).await.unwrap();
-        sqlx::query("INSERT INTO product_creation_custody_epoch VALUES (1, 0)")
-            .execute(db.pool())
-            .await
-            .unwrap();
-    }
-
-    async fn remove_seed_only_custody_epoch(db: &Database) {
-        sqlx::query("DROP TABLE project_parent_first_preparations")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        sqlx::query("DROP TABLE product_creation_custody_epoch")
-            .execute(db.pool())
-            .await
-            .unwrap();
-    }
-
     #[tokio::test]
     async fn worktree_identity_migration_upgrades_source_identity_schema() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("candidate.db");
         let path = path.to_str().unwrap();
         let db = Database::open_prefix_for_test(path, 227).await.unwrap();
-        install_seed_only_custody_epoch(&db).await;
-        db.accept_product_creation("candidate", &intent("/repo/a", "preserve"))
-            .await
-            .unwrap();
-        remove_seed_only_custody_epoch(&db).await;
+        sqlx::query("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros) VALUES ('candidate', 'candidate-product', '/repo/a', 'preserve', 'phoenix-native', 'accepted', 0, 0)")
+            .execute(db.pool()).await.unwrap();
         db.pool().close().await;
         drop(db);
 

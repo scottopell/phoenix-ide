@@ -287,6 +287,100 @@ describe('exact-request creation observation', () => {
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
   });
 
+  it.each(['original removed', 'successor still accepted'] as const)(
+    'releases the losing tab on exact publication when %s, preserving edits and Send', async (ordering) => {
+      localStorage.setItem('phoenix-new-conversation-draft', 'Ordinary draft');
+      const successor = ordering === 'successor still accepted';
+      recoveryDraft.writeRecoveryDraft('Managed objective', successor ? 'original' : 'request-1', successor ? 'request-1' : undefined);
+      if (successor) creationStoreState.records.set('request-1', {
+        version: 3, kind: 'managed-accepted', managedProjectId: 'project-1', productConversationId: 'product-1',
+        request: { request_id: 'request-1', cwd: '/repo', objective: 'Managed objective', model: 'model-1' },
+      });
+      if (successor) {
+        apiMock.getProductConversationCreation.mockResolvedValueOnce(pending);
+        const beforePublication = mountCreation();
+        await act(async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); });
+        expect(readManagedRecoveryDraft()).toEqual({ requestId: 'original', successor: 'request-1' });
+        expect(beforePublication.result.current.recoverySelectionRequired).toBe(true);
+        beforePublication.unmount();
+        apiMock.getProductConversationCreation.mockClear();
+      }
+      const observation = deferred<ProductConversationCreationObservation>();
+      apiMock.getProductConversationCreation.mockReturnValueOnce(observation.promise);
+      generateUUIDMock.mockReturnValue('fresh-request');
+      apiMock.createProductConversation.mockResolvedValue({ request_id: 'fresh-request', product_conversation_id: 'product-1' });
+      const hook = mountCreation();
+      await act(async () => {
+        hook.result.current.setCwd('/repo');
+        hook.result.current.setDirStatus('exists');
+        for (let i = 0; i < 12; i++) await Promise.resolve();
+      });
+      expect(apiMock.getProductConversationCreation).toHaveBeenCalledWith('request-1');
+      expect(hook.result.current.canSend).toBe(false);
+      act(() => hook.result.current.updateDraft('Edited ordinary draft'));
+      await act(async () => { observation.resolve(published); for (let i = 0; i < 16; i++) await Promise.resolve(); });
+      expect(readManagedRecoveryDraft()).toBeNull();
+      expect(hook.result.current.draft).toBe('Edited ordinary draft');
+      expect(hook.result.current.canSend).toBe(true);
+      expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Edited ordinary draft');
+      expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+      expect(hook.navigate).not.toHaveBeenCalled();
+      apiMock.getProductConversationCreation.mockResolvedValue(pending);
+      await act(async () => { await hook.result.current.handleSend(); });
+      expect(apiMock.createProductConversation).toHaveBeenCalledWith(
+        expect.objectContaining({ request_id: 'fresh-request', objective: 'Edited ordinary draft' }),
+      );
+    },
+  );
+
+  it.each(['original missing', 'successor accepted'] as const)(
+    'keeps the marker for unconfirmed publication when %s', async (ordering) => {
+      const successor = ordering === 'successor accepted';
+      recoveryDraft.writeRecoveryDraft('Managed objective', successor ? 'original' : 'request-1', successor ? 'request-1' : undefined);
+      if (successor) creationStoreState.records.set('request-1', {
+        version: 3, kind: 'managed-accepted', managedProjectId: 'project-1', productConversationId: 'product-1',
+        request: { request_id: 'request-1', cwd: '/repo', objective: 'Managed objective', model: 'model-1' },
+      });
+      apiMock.getProductConversationCreation.mockResolvedValueOnce(pending);
+      const hook = mountCreation();
+      await act(async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); });
+      expect(readManagedRecoveryDraft()).not.toBeNull();
+      expect(hook.result.current.recoverySelectionRequired).toBe(true);
+    },
+  );
+
+  it('does not release an original marker for another request’s publication', async () => {
+    recoveryDraft.writeRecoveryDraft('Managed objective', 'request-1');
+    apiMock.getProductConversationCreation.mockResolvedValueOnce({ ...published, request_id: 'another' });
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); });
+    expect(readManagedRecoveryDraft()).toEqual({ requestId: 'request-1' });
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+  });
+
+  it('does not release a deliberately retained start-over draft on publication', async () => {
+    recoveryDraft.writeRecoveryDraft('Start over objective', 'request-1', undefined, true);
+    apiMock.getProductConversationCreation.mockResolvedValue(published);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); });
+    expect(readManagedRecoveryDraft()).toEqual({ requestId: 'request-1', startOverObjective: 'Start over objective' });
+    expect(hook.result.current.draft).toBe('Start over objective');
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+    expect(apiMock.getProductConversationCreation).not.toHaveBeenCalled();
+  });
+
+  it('does not clear a different recovery marker while publication is in flight', async () => {
+    recoveryDraft.writeRecoveryDraft('Managed objective', 'request-1');
+    const observation = deferred<ProductConversationCreationObservation>();
+    apiMock.getProductConversationCreation.mockReturnValueOnce(observation.promise);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    recoveryDraft.writeRecoveryDraft('Another objective', 'another', 'another-successor');
+    await act(async () => { observation.resolve(published); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(readManagedRecoveryDraft()).toEqual({ requestId: 'another', successor: 'another-successor' });
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+  });
+
   it('settles submit on acceptance, observes pending/retry serially, and navigates only on exact publication', async () => {
     const publication = deferred<ProductConversationCreationObservation>();
     apiMock.getProductConversationCreation.mockResolvedValueOnce(pending).mockReturnValueOnce(publication.promise);

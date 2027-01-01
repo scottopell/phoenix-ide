@@ -169,7 +169,12 @@ async fn paused_project_settlement_real_browser() {
             (
                 "paused-retry-winner",
                 None,
-                &["exact_retry", "publication", "ordinary_draft_after_winner"][..],
+                &[
+                    "exact_retry",
+                    "publication",
+                    "ordinary_draft_after_winner",
+                    "loser_inflight_edit",
+                ][..],
             ),
             (
                 "paused-settlement-successor",

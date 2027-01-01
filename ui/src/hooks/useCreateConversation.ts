@@ -319,37 +319,39 @@ export function useCreateConversation(navigate: (path: string) => void) {
     if (!marker) { recoveryDraftRestoreReady.current = true; return; }
     recoveryDraftRestoreReady.current = false;
     let active = true;
+    const matchesMarker = () => {
+      const current = readManagedRecoveryDraft();
+      return current?.requestId === marker.requestId && current.successor === marker.successor
+        && current.startOverObjective === marker.startOverObjective;
+    };
     void readProductCreationRequest(marker.requestId).then(async (pending) => {
-      const latestMarker = readManagedRecoveryDraft();
-      if (!active || latestMarker?.requestId !== marker.requestId || latestMarker.successor !== marker.successor
-        || draftRevision.current !== 0) return;
+      if (!active || !matchesMarker()) return;
       const recovery = marker.successor ? await readProductCreationRequest(marker.successor) : null;
-      if (!active || readManagedRecoveryDraft()?.requestId !== marker.requestId) return;
-      if (recovery?.kind === 'managed-accepted' || recovery?.kind === 'accepted') {
-        recoveryDraftRestoreReady.current = true;
-        return;
-      }
+      if (!active || !matchesMarker()) return;
       const request = pending && pending.kind !== 'accepted' ? pending.request
         : recovery?.kind === 'recovery-ready' || recovery?.kind === 'paused' ? recovery.request
         : recovery?.kind === 'uncertain' ? recovery.recoveryOriginalRequest : undefined;
-      if (!request) {
-        if (!marker.successor) {
-          if (marker.startOverObjective !== undefined && draftRevision.current === 0) setDraft(marker.startOverObjective);
-          recoveryDraftRestoreReady.current = true;
-          return;
-        }
-        const observation = await api.getProductConversationCreation(marker.successor);
-        const current = readManagedRecoveryDraft();
-        if (!active || current?.requestId !== marker.requestId || current.successor !== marker.successor) return;
-        if ((observation.kind !== 'published' && observation.kind !== 'historical_published') || observation.request_id !== marker.successor) throw new Error('The saved Project recovery is unavailable.');
-        clearPublishedManagedRecoveryDraft(marker.successor);
+      const accepted = recovery?.kind === 'managed-accepted' || recovery?.kind === 'accepted';
+      if ((!request || accepted) && marker.startOverObjective === undefined) {
+        const observedId = marker.successor ?? marker.requestId;
+        const observation = await api.getProductConversationCreation(observedId);
+        if (!active || !matchesMarker()) return;
+        if ((observation.kind !== 'published' && observation.kind !== 'historical_published') || observation.request_id !== observedId) throw new Error('The saved Project recovery is unavailable.');
+        clearPublishedManagedRecoveryDraft(observedId);
         if (readManagedRecoveryDraft() !== null) throw new Error('Unable to clear the completed Project recovery marker.');
         recoveryDraftRestoreReady.current = true;
         setRecoverySelectionRequired(false);
         setRecoverySelectionVersion(version => version + 1);
-        setDraft(readNewConversationDraft());
+        setRequestId(generateUUID());
+        if (draftRevision.current === 0) setDraft(readNewConversationDraft());
         return;
       }
+      if (!request) {
+        if (marker.startOverObjective !== undefined && draftRevision.current === 0) setDraft(marker.startOverObjective);
+        recoveryDraftRestoreReady.current = true;
+        return;
+      }
+      if (draftRevision.current !== 0) return;
       const recoveryDraft = recovery && (recovery.kind === 'recovery-ready' || recovery.kind === 'uncertain') ? recovery.recoveryDraftObjective : undefined;
       recoveryDraftRevision.current = recovery && (recovery.kind === 'recovery-ready' || recovery.kind === 'uncertain') ? recovery.recoveryDraftRevision ?? 0 : 0;
       if (draftRevision.current === 0) setDraft(recoveryDraft ?? request.objective);
@@ -363,7 +365,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       setImages(request.images ?? []);
       recoveryDraftRestoreReady.current = true;
     }).catch((error: unknown) => {
-      if (active) setError(`Unable to restore the original Project request. ${error instanceof Error ? error.message : ''}`);
+      if (active && matchesMarker()) setError(`Unable to restore the original Project request. ${error instanceof Error ? error.message : ''}`);
     });
     return () => { active = false; };
   }, [selectEffort, selectModel, setDraft]);
@@ -431,7 +433,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     }
     if (active && active.kind !== 'accepted' && active.managedProjectId) return;
     writeNewConversationDraft(draft);
-  }, [draft]);
+  }, [draft, recoverySelectionVersion]);
 
   const releaseCreation = useCallback(async (message: string | null, rotate = true): Promise<boolean> => {
     const active = activeRequestRef.current;
