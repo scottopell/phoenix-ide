@@ -3623,7 +3623,11 @@ impl Database {
                            OR (p.shared_link_attempted=0 AND p.shared_link_identity IS NULL AND EXISTS (SELECT 1 FROM product_creation_projects c WHERE c.request_id=p.request_id AND c.expected_root_count=1) AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=p.request_id)=1 AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=p.request_id AND r.ordinal=0 AND r.kind='git_checkout')=1))))
                      OR (?7 = 1 AND EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id=?1 AND u.destination=?3
                        AND u.generation=?4 AND u.worker_id=?5 AND u.claim_token=?6
-                       AND u.directory_identity IS NOT NULL AND u.checkout_link_identity IS NOT NULL AND u.shared_link_identity IS NOT NULL)))",
+                       AND u.directory_identity IS NOT NULL AND u.checkout_link_identity IS NOT NULL AND u.shared_link_identity IS NOT NULL))
+                     OR (?7 = 1 AND EXISTS (SELECT 1 FROM project_supplied_preparations u JOIN product_creation_projects p ON p.request_id=u.request_id AND p.git_policy='direct'
+                       WHERE u.request_id=?1 AND u.destination=?3
+                         AND ((p.expected_root_count=1 AND u.parent_identity IS NULL AND u.directory_identity IS NULL AND u.custody_destination IS NOT NULL AND u.custody_identity IS NOT NULL AND u.destination=(SELECT resolved_path FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0 AND kind='git_checkout') AND NOT EXISTS (SELECT 1 FROM project_supplied_links l WHERE l.request_id=?1))
+                           OR (p.expected_root_count=3 AND u.parent_identity IS NOT NULL AND u.directory_identity IS NOT NULL AND (SELECT count(*) FROM project_supplied_links l WHERE l.request_id=?1)=3)))))",
             )
             .bind(&input.request_id)
             .bind(scope_id.as_str())
