@@ -1871,10 +1871,9 @@ impl Database {
                 "SELECT outcome, successor_request_id, accepted_product_conversation_id, intent_fingerprint FROM project_paused_settlements WHERE request_id=?1",
             ).bind(request_id).fetch_optional(&mut *tx).await?;
             if let Some((outcome, successor, _, stored_fingerprint)) = &receipt {
+                if stored_fingerprint != &fingerprint { return Ok(PausedProjectSettlement::Conflict); }
                 if outcome == "successor" {
-                    return if stored_fingerprint == &fingerprint {
-                        Ok(PausedProjectSettlement::Successor(successor.clone().ok_or_else(|| DbError::Serialization("successor settlement omitted its request ID".to_string()))?))
-                    } else { Ok(PausedProjectSettlement::Conflict) };
+                    return Ok(PausedProjectSettlement::Successor(successor.clone().ok_or_else(|| DbError::Serialization("successor settlement omitted its request ID".to_string()))?));
                 }
             }
             let job = Self::get_product_creation_job_on(&mut tx, request_id).await?;
@@ -1884,9 +1883,6 @@ impl Database {
                 .bind(request_id).fetch_one(&mut *tx).await?;
             if job.is_none() && deleted { return Ok(PausedProjectSettlement::Conflict); }
             if reserved {
-                if receipt.as_ref().is_some_and(|(_, _, _, saved)| saved != &fingerprint) {
-                    return Ok(PausedProjectSettlement::Conflict);
-                }
                 sqlx::query("INSERT OR IGNORE INTO project_successor_submissions(request_id,intent_fingerprint) VALUES (?1,?2)")
                     .bind(request_id).bind(&fingerprint).execute(&mut *tx).await?;
                 let saved: String = sqlx::query_scalar("SELECT intent_fingerprint FROM project_successor_submissions WHERE request_id=?1")
@@ -1986,11 +1982,11 @@ impl Database {
             let reserved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
                 .bind(request_id).fetch_one(&mut *tx).await?;
             if !reserved { return Ok(ProjectSubmissionBinding::Proceed); }
-            sqlx::query("INSERT OR IGNORE INTO project_successor_submissions(request_id,intent_fingerprint) VALUES (?1,?2)")
-                .bind(request_id).bind(&fingerprint).execute(&mut *tx).await?;
-            let saved: String = sqlx::query_scalar("SELECT intent_fingerprint FROM project_successor_submissions WHERE request_id=?1")
-                .bind(request_id).fetch_one(&mut *tx).await?;
-            Ok(if saved == fingerprint { ProjectSubmissionBinding::Proceed } else { ProjectSubmissionBinding::Conflict })
+            if bound.is_none() {
+                sqlx::query("INSERT INTO project_successor_submissions(request_id,intent_fingerprint) VALUES (?1,?2)")
+                    .bind(request_id).bind(&fingerprint).execute(&mut *tx).await?;
+            }
+            Ok(ProjectSubmissionBinding::Proceed)
         }.await;
         match decision {
             Ok(outcome) => match tx.commit().await {
@@ -11951,10 +11947,14 @@ mod product_creation_tests {
             .established()
             .unwrap()
             .unwrap();
-        assert!(
-            matches!((first_model_settlement, explicit_model_settlement),
-            (PausedProjectSettlement::Accepted(first), PausedProjectSettlement::Accepted(second)) if first == second)
-        );
+        assert!(matches!(
+            first_model_settlement,
+            PausedProjectSettlement::Accepted(_)
+        ));
+        assert!(matches!(
+            explicit_model_settlement,
+            PausedProjectSettlement::Conflict
+        ));
         assert!(matches!(
             db.settle_managed_project_request_classified(
                 "model-replay",
