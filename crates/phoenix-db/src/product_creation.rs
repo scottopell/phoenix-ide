@@ -10920,7 +10920,9 @@ mod product_creation_tests {
                 .bind(directory_identity).execute(db.pool()).await.unwrap();
         }
         sqlx::query("INSERT INTO managed_project_members (request_id) VALUES ('old-request')")
-            .execute(db.pool()).await.unwrap();
+            .execute(db.pool())
+            .await
+            .unwrap();
         assert!(db
             .managed_project_plan("old-request")
             .await
