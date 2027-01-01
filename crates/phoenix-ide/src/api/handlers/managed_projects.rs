@@ -437,6 +437,7 @@ async fn settle_member(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 async fn create_member(
     _owner: OwnerAuthenticated,
     State(state): State<AppState>,

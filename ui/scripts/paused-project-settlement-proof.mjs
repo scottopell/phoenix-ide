@@ -330,7 +330,26 @@ async function restoredSymlinkCollisionJourney(workspace) {
     const late = await write(context, memberPath, original);
     assert.equal(late.status(), 400, await late.text());
     assert.equal((await late.json()).error_type, 'managed_request_settled');
-    console.log(JSON.stringify({ phase: 'restored-symlink-collision', workspace, exact_retry: true, no_job: true, explicit_reselection: true, objective_preserved: true, late_original_fenced: true }));
+    if (workspace === 'use_this_checkout') await page.getByRole('radio', { name: /use these checkouts/i }).check();
+    const freshPath = `/api/managed-projects/${freshProject.id}/members`;
+    const publishedPromise = page.waitForResponse(async response => {
+      if (response.request().method() !== 'GET' || !new URL(response.url()).pathname.startsWith('/api/product-conversations/creation/') || !response.ok()) return false;
+      const body = await response.json();
+      return body.kind === 'published' && body.request_id === decision.successor_request_id;
+    }, { timeout: 120000 });
+    const acceptedPromise = page.waitForResponse(r => new URL(r.url()).pathname === freshPath && r.request().method() === 'POST');
+    await page.locator('button.new-conv-send:visible').click();
+    const accepted = await acceptedPromise;
+    assert.equal(accepted.status(), 202, await accepted.text());
+    const next = accepted.request().postDataJSON();
+    assert.equal(next.creation.request_id, decision.successor_request_id);
+    assert.equal(next.creation.objective, objective);
+    assert.equal(next.creation.workspace ?? 'managed_worktree', workspace);
+    const acceptedBody = await accepted.json();
+    const published = await (await publishedPromise).json();
+    assert.equal(published.product_conversation_id, acceptedBody.product_conversation_id);
+    await page.waitForURL(new URL(published.canonical_route, baseURL).href, { timeout: 120000 });
+    console.log(JSON.stringify({ phase: 'restored-symlink-collision', workspace, exact_retry: true, no_job: true, explicit_reselection: true, objective_preserved: true, late_original_fenced: true, successor_published: true }));
   } finally {
     if (existsSync(alias)) unlinkSync(alias);
     rmSync(collisionParent, { recursive: true, force: true });

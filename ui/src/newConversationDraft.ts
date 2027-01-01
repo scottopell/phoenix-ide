@@ -2,7 +2,7 @@ const DRAFT_KEY = 'phoenix-new-conversation-draft';
 export const LAST_CWD_KEY = 'phoenix-last-cwd';
 const MANAGED_RECOVERY_KEY = 'phoenix-managed-recovery-draft';
 
-type ManagedRecoveryDraft = { requestId: string; successor?: string };
+type ManagedRecoveryDraft = { requestId: string; successor?: string; startOverObjective?: string };
 
 export function readManagedRecoveryDraft(): ManagedRecoveryDraft | null {
   try {
@@ -10,8 +10,9 @@ export function readManagedRecoveryDraft(): ManagedRecoveryDraft | null {
     if (value === null) return null;
     const data: unknown = JSON.parse(value);
     if (data && typeof data === 'object' && 'requestId' in data && typeof data.requestId === 'string'
-      && (!('successor' in data) || typeof data.successor === 'string')) {
-      const marker: ManagedRecoveryDraft = { requestId: data.requestId, ...('successor' in data && typeof data.successor === 'string' ? { successor: data.successor } : {}) };
+      && (!('successor' in data) || typeof data.successor === 'string')
+      && (!('startOverObjective' in data) || typeof data.startOverObjective === 'string')) {
+      const marker: ManagedRecoveryDraft = { requestId: data.requestId, ...('successor' in data && typeof data.successor === 'string' ? { successor: data.successor } : {}), ...('startOverObjective' in data && typeof data.startOverObjective === 'string' ? { startOverObjective: data.startOverObjective } : {}) };
       if (JSON.stringify(data) !== JSON.stringify(marker)) sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify(marker));
       return marker;
     }
@@ -19,9 +20,9 @@ export function readManagedRecoveryDraft(): ManagedRecoveryDraft | null {
   return { requestId: '' };
 }
 
-export function writeRecoveryDraft(text: string, requestId: string | null, successor?: string): void {
+export function writeRecoveryDraft(text: string, requestId: string | null, successor?: string, startOver = false): void {
   if (requestId === null) localStorage.setItem(DRAFT_KEY, text);
-  else sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify({ requestId, ...(successor ? { successor } : {}) }));
+  else sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify({ requestId, ...(successor ? { successor } : {}), ...(startOver ? { startOverObjective: text } : {}) }));
 }
 
 export function readNewConversationDraft(): string {

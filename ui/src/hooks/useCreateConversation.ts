@@ -333,7 +333,11 @@ export function useCreateConversation(navigate: (path: string) => void) {
         : recovery?.kind === 'recovery-ready' || recovery?.kind === 'paused' ? recovery.request
         : recovery?.kind === 'uncertain' ? recovery.recoveryOriginalRequest : undefined;
       if (!request) {
-        if (!marker.successor) { recoveryDraftRestoreReady.current = true; return; }
+        if (!marker.successor) {
+          if (marker.startOverObjective !== undefined && draftRevision.current === 0) setDraft(marker.startOverObjective);
+          recoveryDraftRestoreReady.current = true;
+          return;
+        }
         const observation = await api.getProductConversationCreation(marker.successor);
         const current = readManagedRecoveryDraft();
         if (!active || current?.requestId !== marker.requestId || current.successor !== marker.successor) return;
@@ -419,6 +423,9 @@ export function useCreateConversation(navigate: (path: string) => void) {
         }).catch((storageError: unknown) => {
           if (mountedRef.current) setError(`Unable to save the Project recovery edit. ${storageError instanceof Error ? storageError.message : ''}`);
         });
+      } else if (recoveryMarker.startOverObjective !== undefined) {
+        try { writeRecoveryDraft(draft, recoveryMarker.requestId, undefined, true); }
+        catch (storageError) { setError(`Unable to save the Project recovery edit. ${storageError instanceof Error ? storageError.message : ''}`); }
       }
       return;
     }
@@ -935,7 +942,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         const existing = readManagedRecoveryDraft();
         if (existing && existing.requestId !== rowRequestId) throw new Error('Another Project recovery draft is present. Resolve it before starting over.');
         const recoveryObjective = existing?.successor ? draft : creation.objective;
-        writeRecoveryDraft(recoveryObjective, destination === 'managed' ? rowRequestId : null);
+        writeRecoveryDraft(recoveryObjective, destination === 'managed' ? rowRequestId : null, undefined, destination === 'managed');
         await clearProductCreationRequest(rowRequestId);
         if (!mountedRef.current || activeRequestRef.current !== active) return;
         selectedRecoveryId.current = null;

@@ -43,6 +43,7 @@ const { apiMock, creationStoreMock, creationStoreState } = vi.hoisted(() => ({
     readProductCreationRequest: vi.fn(),
     storeProductCreationRequest: vi.fn(),
     clearProductCreationRequest: vi.fn(),
+    listFreshProjectRecoveries: vi.fn().mockResolvedValue([]),
   },
   creationStoreState: {
     activeRequestId: null as string | null,

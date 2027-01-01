@@ -850,6 +850,7 @@ describe('exact-request creation observation', () => {
       await apiMock.getEnv.mock.results.at(-1)?.value;
       await apiMock.listRecentManagementRootSuggestions.mock.results.at(-1)?.value;
       reloaded.result.current.setDirStatus('exists');
+      for (let i = 0; i < 6; i++) await Promise.resolve();
     });
     expect(reloaded.result.current.draft).toBe('Retry objective');
     expect(reloaded.result.current.recoverySelectionRequired).toBe(true);

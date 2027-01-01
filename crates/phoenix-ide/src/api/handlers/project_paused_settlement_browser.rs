@@ -3,6 +3,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::sync::Arc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
 async fn paused_project_settlement_real_browser() {
     if std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
@@ -189,6 +190,7 @@ async fn paused_project_settlement_real_browser() {
                     "explicit_reselection",
                     "objective_preserved",
                     "late_original_fenced",
+                    "successor_published",
                 ][..],
             ),
             (
