@@ -13289,9 +13289,9 @@ async fn supplied_project_browser_journey(two: bool) {
         .verify_published_direct_project_workspace(request)
         .await
         .unwrap();
-    assert_supplied_database_guards(&db, request, two, &destination).await;
+    assert_supplied_database_guards(&db, request, two, std::path::Path::new(&destination)).await;
     if two {
-        assert_supplied_composition(&destination, &first, &second, &shared);
+        assert_supplied_composition(std::path::Path::new(&destination), &first, &second, &shared);
     }
     let handle = state
         .runtime
@@ -13359,9 +13359,9 @@ async fn supplied_project_browser_journey(two: bool) {
             .unwrap(),
         destination
     );
-    assert_supplied_database_guards(&db, request, two, &destination).await;
+    assert_supplied_database_guards(&db, request, two, std::path::Path::new(&destination)).await;
     if two {
-        assert_supplied_composition(&destination, &first, &second, &shared);
+        assert_supplied_composition(std::path::Path::new(&destination), &first, &second, &shared);
     }
     let provider = std::sync::Arc::new(ManagedJourneyLlm {
         expected_read: if two {
