@@ -3,7 +3,9 @@ use std::fs::{File, Metadata};
 use std::io::{self, Read};
 #[cfg(target_os = "linux")]
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::Path;
 

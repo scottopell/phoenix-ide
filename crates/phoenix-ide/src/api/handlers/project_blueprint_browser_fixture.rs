@@ -13895,6 +13895,31 @@ mod checkout_inspection {
         result.stdout
     }
 
+    async fn wait_for_publication(db: &Database, request: &str) -> String {
+        let published = phoenix_time::timer::timeout(Duration::from_secs(120), async {
+            loop {
+                let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+                match job.status.as_str() {
+                    "published" => break job.published_conversation_id.unwrap(),
+                    "failed" | "delivery_failed" | "cancelled" => {
+                        panic!("checkout inspection Project did not publish: {job:?}")
+                    }
+                    _ => {}
+                }
+                // test-timing-allow: polling observes durable publication under a deadline.
+                phoenix_time::timer::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        match published {
+            Ok(id) => id,
+            Err(_) => {
+                let job = db.get_product_creation_job(request).await.unwrap();
+                panic!("checkout inspection Project publication timed out: {job:?}");
+            }
+        }
+    }
+
     async fn wait_for_reply(
         runtime: &crate::runtime::RuntimeManager,
         db: &Database,
@@ -14080,6 +14105,7 @@ mod checkout_inspection {
                 );
             state.runtime.start_direct_turn_worker().await.unwrap();
             if member.is_none() {
+                state.runtime.start_creation_worker().await.unwrap();
                 db.insert_project_blueprint(&project, "Checkout inspection", &roots)
                     .await
                     .unwrap();
@@ -14116,22 +14142,15 @@ mod checkout_inspection {
                 )
                 .await
                 .unwrap();
-                phoenix_time::timer::timeout(
-                    Duration::from_secs(120),
-                    crate::runtime::creation_worker::drain_pending_jobs(&state.runtime),
-                )
-                .await
-                .expect("Project creation worker timed out")
-                .unwrap();
+                let id = wait_for_publication(&db, &request).await;
                 let job = db
                     .get_product_creation_job(&request)
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(job.status, "published", "{job:?}");
                 assert_eq!(job.intent.workspace, workspace);
-                member = job.published_conversation_id;
-                wait_for_reply(&state.runtime, &db, member.as_deref().unwrap(), OPENED, 1).await;
+                wait_for_reply(&state.runtime, &db, &id, OPENED, 1).await;
+                member = Some(id);
             }
             let id = member.as_deref().unwrap();
             let layout = published_layout(&db, &request, workspace, &sources).await;
