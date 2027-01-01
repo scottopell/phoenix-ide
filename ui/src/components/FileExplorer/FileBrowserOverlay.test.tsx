@@ -29,7 +29,7 @@ afterEach(() => {
 
 describe('FileBrowserOverlay', () => {
   it('removes an open Project browser on readiness loss without fetching the ordinary tree', async () => {
-    const fetcher = vi.fn(async (_url: string) => Response.json({
+    const fetcher = vi.fn<(url: string) => Promise<Response>>(async () => Response.json({
       kind: 'roots', roots: [{ ordinal: 0, label: 'Member checkout' }],
     }));
     vi.stubGlobal('fetch', fetcher);

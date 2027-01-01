@@ -119,7 +119,7 @@ afterEach(() => {
 
 describe('FileExplorerPanel load capability forwarding', () => {
   it('unmounts live Project Grounding and does not fall back on lost readiness', async () => {
-    const fetcher = vi.fn(async (_url: string) => Response.json({
+    const fetcher = vi.fn<(url: string) => Promise<Response>>(async () => Response.json({
       kind: 'roots', roots: [{ ordinal: 0, label: 'Project checkout' }],
     }));
     vi.stubGlobal('fetch', fetcher);

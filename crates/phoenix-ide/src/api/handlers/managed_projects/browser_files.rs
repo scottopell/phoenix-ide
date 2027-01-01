@@ -280,13 +280,15 @@ fn constrained(root: &File, path: &CStr, directory: bool, within_root: bool) -> 
         resolve: u64,
     }
     let how = OpenHow {
-        flags: (libc::O_PATH | libc::O_CLOEXEC | if directory { libc::O_DIRECTORY } else { 0 })
-            as u64,
+        flags: u64::try_from(
+            libc::O_PATH | libc::O_CLOEXEC | if directory { libc::O_DIRECTORY } else { 0 },
+        )
+        .map_err(|_| denied())?,
         mode: 0,
-        resolve: 0x08 | 0x04 | if within_root { 0x01 } else { 0 }, // BENEATH | NO_SYMLINKS | NO_XDEV
+        resolve: 0x08 | 0x04 | u64::from(within_root), // BENEATH | NO_SYMLINKS | NO_XDEV
     };
     // SAFETY: the C string and Linux open_how struct live through the syscall.
-    opened(unsafe {
+    let result = unsafe {
         libc::syscall(
             libc::SYS_openat2,
             root.as_raw_fd(),
@@ -294,7 +296,8 @@ fn constrained(root: &File, path: &CStr, directory: bool, within_root: bool) -> 
             &raw const how,
             size_of::<OpenHow>(),
         )
-    } as libc::c_int)
+    };
+    opened(libc::c_int::try_from(result).map_err(|_| denied())?)
 }
 
 #[cfg(target_os = "macos")]
@@ -347,7 +350,7 @@ fn pin(root: &ProjectBrowserRoot) -> io::Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-fn readable(fd: File) -> io::Result<File> {
+fn readable(fd: &File) -> io::Result<File> {
     let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
     let read = File::open(path)?;
     if !same(&fd.metadata()?, &read.metadata()?) {
@@ -357,8 +360,8 @@ fn readable(fd: File) -> io::Result<File> {
 }
 
 #[cfg(target_os = "macos")]
-fn readable(fd: File) -> io::Result<File> {
-    Ok(fd)
+fn readable(fd: &File) -> io::Result<File> {
+    fd.try_clone()
 }
 
 enum ReadPoint {
@@ -405,7 +408,7 @@ fn contents(
         if !safe_file(&meta) || meta.len() > LIMIT {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
-        let read = readable(object.try_clone().map_err(|_| DENIED)?).map_err(|_| DENIED)?;
+        let read = readable(&object).map_err(|_| DENIED)?;
         let mut bytes = Vec::new();
         read.take(LIMIT + 1)
             .read_to_end(&mut bytes)
@@ -466,7 +469,7 @@ fn inspect_darwin_file(fd: &File, path: &CStr, parent: &Metadata) -> Result<u64,
         return Err(DENIED);
     }
     let stat = unsafe { stat.assume_init() };
-    if stat.st_dev as u64 != parent.dev() {
+    if u64::try_from(stat.st_dev).ok() != Some(parent.dev()) {
         return Err(DENIED);
     }
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1 {
@@ -489,7 +492,7 @@ impl Drop for Directory {
 
 fn entries(fd: &File, meta: &Metadata) -> Result<Vec<Entry>, StatusCode> {
     use std::os::fd::IntoRawFd;
-    let read = readable(fd.try_clone().map_err(|_| DENIED)?).map_err(|_| DENIED)?;
+    let read = readable(fd).map_err(|_| DENIED)?;
     let raw = read.into_raw_fd();
     // SAFETY: fdopendir takes ownership only on success.
     let dir = unsafe { libc::fdopendir(raw) };
@@ -541,7 +544,11 @@ fn entries(fd: &File, meta: &Metadata) -> Result<Vec<Entry>, StatusCode> {
             continue;
         }
         let stat = unsafe { stat.assume_init() };
-        if stat.st_dev as u64 != meta.dev() {
+        #[cfg(target_os = "linux")]
+        let device = Some(stat.st_dev);
+        #[cfg(target_os = "macos")]
+        let device = u64::try_from(stat.st_dev).ok();
+        if device != Some(meta.dev()) {
             continue;
         }
         let kind = stat.st_mode & libc::S_IFMT;
