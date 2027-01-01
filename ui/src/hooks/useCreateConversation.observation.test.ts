@@ -427,7 +427,7 @@ describe('exact-request creation observation', () => {
     const hook = mountCreation();
     await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
     expect(hook.result.current.freshProjectRecoveries).toContainEqual(ready);
-    act(() => hook.result.current.selectFreshProjectRecovery(hook.result.current.freshProjectRecoveries[0]));
+    act(() => hook.result.current.selectFreshProjectRecovery(hook.result.current.freshProjectRecoveries[0]!));
     act(() => hook.result.current.selectManagedProject({ id: 'project-1', name: 'Project', checkout_one: '/new', checkout_two: null, shared_folder: null }));
     act(() => hook.result.current.selectManagedProject(null));
     expect(hook.result.current.canSend).toBe(false);
@@ -438,7 +438,7 @@ describe('exact-request creation observation', () => {
     expect(readManagedRecoveryDraft()).toEqual({ requestId: 'other-request', text: 'Unrelated real edit' });
     await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
     expect(hook.result.current.freshProjectRecoveries).toContainEqual(ready);
-    act(() => hook.result.current.selectFreshProjectRecovery(hook.result.current.freshProjectRecoveries[0]));
+    act(() => hook.result.current.selectFreshProjectRecovery(hook.result.current.freshProjectRecoveries[0]!));
     act(() => hook.result.current.selectManagedProject({ id: 'project-1', name: 'Project', checkout_one: '/new', checkout_two: null, shared_folder: null }));
     apiMock.createProductConversation.mockResolvedValueOnce({ request_id: 'successor', product_conversation_id: 'product-1' });
     apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
@@ -1386,10 +1386,7 @@ describe('exact-request creation observation', () => {
 
   it('retains the uncertain request if persisting a rejection fails', async () => {
     apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Admission failed', 400));
-    creationStoreMock.storeProductCreationRequest.mockImplementationOnce(async stored => {
-      creationStoreState.activeRequestId = stored.request.request_id;
-      creationStoreState.records.set(stored.request.request_id, stored);
-    }).mockRejectedValueOnce(new Error('storage unavailable'));
+    creationStoreMock.storeProductCreationRequest.mockRejectedValueOnce(new Error('storage unavailable'));
     const hook = mountCreation();
     await prepareCreation(hook);
     act(() => hook.result.current.selectManagedProject({ id: 'project-1', name: 'Project', checkout_one: '/checkout', checkout_two: null, shared_folder: null }));

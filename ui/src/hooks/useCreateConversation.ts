@@ -404,7 +404,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setObservedRequest(uncertain);
       }
     }
-  }, [releaseCreation, setDraft, setSavedRequest]);
+  }, [releaseCreation, setSavedRequest]);
 
   useEffect(() => {
     if (!observedRequest) return;
