@@ -241,6 +241,11 @@
   flex-basis: 190px;
 }
 
+#state-bar-left:has(.statebar-monitored) {
+  flex-basis: 190px;
+  min-width: min(9rem, 35%);
+}
+
 .statebar-line1,
 .statebar-line2 {
   display: flex;
@@ -563,6 +568,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
   max-width: 160px;
   flex-shrink: 3;
   opacity: 1;
@@ -1149,6 +1155,12 @@
   font-size: 11px;
   white-space: nowrap;
   text-decoration: none;
+}
+
+.statebar-line2 > .statebar-monitored {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .statebar-monitored:hover,

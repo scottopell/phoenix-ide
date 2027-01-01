@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, fireEvent, within, act } from '@testing-library/react';
 import type { ComponentProps } from 'react';
@@ -686,9 +687,32 @@ describe('StateBar ordinary chrome', () => {
       }],
     });
     try {
-      renderStateBar({ conversation: makeConversation({ product_conversation_id: id, branch_name: null, base_branch: null }) });
+      const displayName = 'An unusually long conversation heading that competes for space in a narrow pane';
+      const { container } = renderStateBar({
+        conversation: makeConversation({ product_conversation_id: id, branch_name: null, base_branch: null }),
+        displayName,
+        contextWindowUsed: 48_000,
+        onOpenFiles: vi.fn(),
+      });
       if (compact) fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!);
-      expect(screen.getByRole('link', { name: 'Ember is handling this' })).toHaveAttribute('href', '/global');
+      const emberLink = screen.getByRole('link', { name: 'Ember is handling this' });
+      expect(emberLink).toHaveAttribute('href', '/global');
+
+      if (!compact) {
+        expect(container.querySelector('.statebar-line1 .statebar-desktop-heading')).toHaveTextContent(displayName);
+        expect(container.querySelector('.statebar-line2')?.firstElementChild).toBe(emberLink);
+        expect(container.querySelector('.statebar-pr-slot')).toBeNull();
+        const right = container.querySelector<HTMLElement>('#state-bar-right')!;
+        expect(within(right).getByText('48k / 200k')).toBeVisible();
+        expect(within(right).getByRole('button', { name: 'Browse project files' })).toBeVisible();
+        expect(screen.getByRole('button', { name: 'Details' })).toBeVisible();
+
+        // jsdom cannot lay out the pane: assert the stylesheet's independent
+        // width floor and the link's fallback when its label cannot fit.
+        const css = readFileSync(`${process.cwd()}/src/components/StateBar.css`, 'utf8');
+        expect(css).toMatch(/#state-bar-left:has\(\.statebar-monitored\)\s*\{[^}]*min-width:\s*min\(9rem, 35%\);/);
+        expect(css).toMatch(/\.statebar-line2\s*>\s*\.statebar-monitored\s*\{[^}]*text-overflow:\s*ellipsis;/);
+      }
     } finally {
       list.mockRestore();
     }

@@ -308,11 +308,13 @@ function StatusLabelText({ id, label, compact = false }: { id?: string; label: S
  *  second consumer materialises this should move to `config.ts`. */
 const HEARTBEAT_WATCHDOG_SECONDS = 35;
 
-function StateBarMonitoredBadge({ productConversationId }: { productConversationId: string | undefined }) {
+function useIsMonitored(productConversationId: string | undefined) {
   const { rows } = useProductConversationList();
-  const monitored = productConversationId !== undefined
+  return productConversationId !== undefined
     && rows.some((row) => row.product_conversation_id === productConversationId && row.monitored);
-  if (!monitored) return null;
+}
+
+function StateBarMonitoredBadge() {
   return (
     <Link
       to="/global"
@@ -321,6 +323,26 @@ function StateBarMonitoredBadge({ productConversationId }: { productConversation
     >
       Ember is handling this
     </Link>
+  );
+}
+
+function StateBarMobileMonitoredBadge({ productConversationId }: { productConversationId: string | undefined }) {
+  return useIsMonitored(productConversationId) ? <StateBarMonitoredBadge /> : null;
+}
+
+function StateBarDesktopSecondLine({ productConversationId, taskTitle, prSelector }: {
+  productConversationId: string | undefined;
+  taskTitle: string | null;
+  prSelector: ReactNode;
+}) {
+  const monitored = useIsMonitored(productConversationId);
+  if (!monitored && !taskTitle && !prSelector) return null;
+  return (
+    <div className="statebar-line2">
+      {monitored && <StateBarMonitoredBadge />}
+      {taskTitle && <span className="statebar-task-title" title={taskTitle}>{taskTitle}</span>}
+      {prSelector && <span className="statebar-pr-slot">{prSelector}</span>}
+    </div>
   );
 }
 
@@ -1458,7 +1480,7 @@ export function StateBar({
                     </span>
                   </div>
                 )}
-                <StateBarMonitoredBadge productConversationId={conversation.product_conversation_id} />
+                <StateBarMobileMonitoredBadge productConversationId={conversation.product_conversation_id} />
               </section>
 
               {prSelector && (
@@ -1570,19 +1592,13 @@ export function StateBar({
                   </span>
                 )}
                 <span className="statebar-desktop-mode-detail" title={modeHelp}>{modeDetail}</span>
-                <StateBarMonitoredBadge productConversationId={conversation.product_conversation_id} />
               </div>
 
-              {(secondaryTaskTitle || prSelector) && (
-                <div className="statebar-line2">
-                  {secondaryTaskTitle && (
-                    <span className="statebar-task-title" title={secondaryTaskTitle}>
-                      {secondaryTaskTitle}
-                    </span>
-                  )}
-                  {prSelector && <span className="statebar-pr-slot">{prSelector}</span>}
-                </div>
-              )}
+              <StateBarDesktopSecondLine
+                productConversationId={conversation.product_conversation_id}
+                taskTitle={secondaryTaskTitle}
+                prSelector={prSelector}
+              />
             </>
           ) : (
             <span className="statebar-slug">&mdash;</span>
