@@ -32,26 +32,16 @@ It does **not** own:
 
 ## Surface Attribution
 
-Two surfaces consume this spec's PR identity and must stay distinct:
-
-- The **StateBar** renders the **PR badge / PR identity link** (`StateBarPrBadge`) — the active
-  PR's human-facing identity and status: number, title, state. A StateBar concern.
-- The **work actions bar** renders the **Address-CI auto-fix affordance**
-  (`WorkActions.tsx` → `PrRemediationActions`), including the freshness advisory marker. The
-  StateBar has no auto-fix logic.
-
-Both target the same explicit active PR when one is selected; the freshness advisory
-(REQ-PRA-001) lives next to the Address-CI action, not on the StateBar badge, and remains an
-actionability signal rather than a second PR-status surface. A singular primary-PR view may exist
-as a compatibility projection for singular consumers, but the authoritative owner for PR-specific
-targeting is the explicit active PR.
+The Work Actions rail and StateBar fallback selector share active-PR selection. The StateBar
+has no separate PR status badge or auto-fix logic. `PrRemediationActions` renders the Address-CI
+control and advisory freshness marker next to it. A singular primary-PR view may exist for
+compatibility consumers, but the explicit active PR owns PR-specific targeting.
 
 ## User Need
 
 A developer needs Phoenix to remember which PRs belong to their work, preserve the branch and PR
 history that led there, keep status fresh without rate-limiting itself, point PR-specific actions
-at the correct explicit PR, show that PR's identity/status in one stable StateBar surface, and
-flag when review feedback has arrived since the last time it handed that feedback to the agent —
+at the correct explicit PR, and flag when review feedback has arrived since the last time it handed that feedback to the agent —
 without ever blocking ordinary work or treating feedback freshness as branch health.
 
 ## Current Reality
