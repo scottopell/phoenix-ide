@@ -13911,13 +13911,11 @@ mod checkout_inspection {
             }
         })
         .await;
-        match published {
-            Ok(id) => id,
-            Err(_) => {
-                let job = db.get_product_creation_job(request).await.unwrap();
-                panic!("checkout inspection Project publication timed out: {job:?}");
-            }
-        }
+        let Ok(id) = published else {
+            let job = db.get_product_creation_job(request).await.unwrap();
+            panic!("checkout inspection Project publication timed out: {job:?}");
+        };
+        id
     }
 
     async fn wait_for_reply(
