@@ -576,6 +576,187 @@ mod tests {
             .expect("HOME must match effective account home");
     }
 
+    fn supplied_authority(
+        root: &Path,
+        paths: &[PathBuf],
+    ) -> super::super::ExternalCompositionParent {
+        let home = Home::pin(root).unwrap();
+        let captured: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    fd_identity(&open_directory_nofollow(path).unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        home.prepare(&captured).unwrap();
+        super::super::ExternalCompositionParent {
+            path: root.join("Developer/Phoenix"),
+            identity: String::new(),
+            home: Some(home),
+            fixture: None,
+            qualification_anchor: None,
+        }
+    }
+
+    #[test]
+    fn supplied_single_checkout_custody_uses_pinned_home_authority() {
+        use super::super::{compose_workspace_links, open_authorized_parent, ParentKind};
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        for name in ["Developer", "checkout"] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(root.join(name))
+                .unwrap();
+        }
+        let checkout = root.join("checkout");
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        let identity = fd_identity(&open_directory_nofollow(&checkout).unwrap()).unwrap();
+        let authority = supplied_authority(&root, std::slice::from_ref(&checkout));
+        let open = || {
+            open_authorized_parent(
+                &authority.path,
+                checkout.to_str().unwrap(),
+                &identity,
+                &[],
+                ParentKind::External,
+                Some(&authority),
+            )
+        };
+        let parent_id = fd_identity(&open().unwrap()).unwrap();
+        let custody = authority.path.join("custody");
+        let (custody_id, _) = compose_workspace_links(
+            &custody,
+            &[],
+            &[],
+            &parent_id,
+            checkout.to_str().unwrap(),
+            &identity,
+            ParentKind::External,
+            Some(&authority),
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            fd_identity(&open_directory_nofollow(&custody).unwrap()).unwrap(),
+            custody_id
+        );
+        assert_eq!(fd_identity(&open().unwrap()).unwrap(), parent_id);
+        assert!(checkout.join(".git").is_dir());
+        assert!(open_authorized_parent(
+            &authority.path,
+            authority.path.to_str().unwrap(),
+            &parent_id,
+            &[],
+            ParentKind::External,
+            Some(&authority)
+        )
+        .is_err());
+        std::fs::rename(&authority.path, root.join("Developer/old")).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&authority.path)
+            .unwrap();
+        assert!(open().is_err());
+        assert!(checkout.join(".git").is_dir());
+    }
+
+    #[test]
+    fn supplied_composition_reopen_checks_home_roots_and_links() {
+        use super::super::{
+            compose_workspace_links, open_authorized_parent, verify_workspace_paths_named,
+            ParentKind,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        for name in ["Developer", "first", "second", "shared"] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(root.join(name))
+                .unwrap();
+        }
+        let targets = [root.join("first"), root.join("second"), root.join("shared")];
+        let ids: [String; 3] = std::array::from_fn(|i| {
+            fd_identity(&open_directory_nofollow(&targets[i]).unwrap()).unwrap()
+        });
+        let authority = supplied_authority(&root, &targets);
+        let source = targets[0].to_str().unwrap();
+        let parent_id = fd_identity(
+            &open_authorized_parent(
+                &authority.path,
+                source,
+                &ids[0],
+                &targets,
+                ParentKind::External,
+                Some(&authority),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let destination = authority.path.join("workspace");
+        let names = ["0-direct", "1-direct", "2-shared"];
+        let (directory, links) = compose_workspace_links(
+            &destination,
+            &targets,
+            &ids,
+            &parent_id,
+            source,
+            &ids[0],
+            ParentKind::External,
+            Some(&authority),
+            names,
+        )
+        .unwrap();
+        let verify = || {
+            verify_workspace_paths_named(
+                &destination,
+                &parent_id,
+                &ids[0],
+                source,
+                ParentKind::External,
+                Some(&authority),
+                &directory,
+                &targets,
+                &ids,
+                &links,
+                names,
+            )
+        };
+        verify().unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(targets[0].join("nested"))
+            .unwrap();
+        assert!(open_authorized_parent(
+            &authority.path,
+            source,
+            &ids[0],
+            &[targets[0].clone(), targets[0].join("nested")],
+            ParentKind::External,
+            Some(&authority)
+        )
+        .is_err());
+        std::fs::rename(&targets[1], root.join("old-second")).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&targets[1])
+            .unwrap();
+        assert!(verify().is_err());
+        std::fs::remove_dir(&targets[1]).unwrap();
+        std::fs::rename(root.join("old-second"), &targets[1]).unwrap();
+        verify().unwrap();
+        std::fs::remove_file(destination.join(names[2])).unwrap();
+        symlink(&targets[0], destination.join(names[2])).unwrap();
+        assert!(verify().is_err());
+    }
+
     #[test]
     fn planned_parent_is_checked_before_creation_and_rechecked_on_open() {
         let temp = tempfile::tempdir().unwrap();

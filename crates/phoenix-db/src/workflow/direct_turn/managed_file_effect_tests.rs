@@ -16,9 +16,12 @@ async fn fixture_with_pool(
         CREATE TABLE private_project_followup_turns (turn_id INTEGER);
         CREATE TABLE product_creation_jobs (request_id TEXT, published_conversation_id TEXT, status TEXT);
         CREATE TABLE managed_project_members (request_id TEXT);
+        CREATE TABLE product_creation_projects (request_id TEXT, git_policy TEXT);
+        CREATE TABLE project_supplied_preparations (request_id TEXT, destination TEXT, directory_identity TEXT, custody_destination TEXT, custody_identity TEXT);
+        CREATE TABLE valid_project_workspace_bindings (request_id TEXT);
         CREATE TABLE project_parent_first_preparations (request_id TEXT, destination TEXT, directory_identity TEXT);
         CREATE TABLE product_creation_project_root_starts (request_id TEXT, ordinal INTEGER, reservation_id TEXT);
-        CREATE TABLE product_creation_project_roots (request_id TEXT, ordinal INTEGER, kind TEXT);
+        CREATE TABLE product_creation_project_roots (request_id TEXT, ordinal INTEGER, kind TEXT, resolved_path TEXT, checkout_identity TEXT);
         CREATE TABLE product_creation_resource_reservations (id TEXT, request_id TEXT, status TEXT, resource_identity TEXT);
         CREATE TABLE product_creation_project_physical_evidence (reservation_id TEXT, checkout_identity TEXT);
         CREATE TABLE workflow_receipts (workflow_id INTEGER, effect_id INTEGER, attempt_id INTEGER, generation INTEGER, declared_workflow_version INTEGER, process_incarnation INTEGER);
@@ -32,9 +35,10 @@ async fn fixture_with_pool(
         INSERT INTO private_project_followup_turns VALUES (1);
         INSERT INTO product_creation_jobs VALUES ('request', 'conv', 'published');
         INSERT INTO managed_project_members VALUES ('request');
+        INSERT INTO product_creation_projects VALUES ('request', 'managed');
         INSERT INTO project_parent_first_preparations VALUES ('request', '/workspace', 'workspace-identity');
         INSERT INTO product_creation_project_root_starts VALUES ('request', 1, 'root');
-        INSERT INTO product_creation_project_roots VALUES ('request', 1, 'git_checkout');
+        INSERT INTO product_creation_project_roots (request_id, ordinal, kind) VALUES ('request', 1, 'git_checkout');
         INSERT INTO product_creation_resource_reservations VALUES ('root', 'request', 'present', '/checkout');
         INSERT INTO product_creation_project_physical_evidence VALUES ('root', 'identity');
         INSERT INTO workflow_receipts VALUES (2, 4, 5, 3, 6, 7);
@@ -85,7 +89,7 @@ fn admission(authority: &LocalAttemptAuthority) -> ManagedFileEffectAdmission<'_
 #[tokio::test]
 async fn selected_checkout_admission_rejects_mismatches_and_cross_selector_replay() {
     let (repo, pool, authority) = fixture().await;
-    sqlx::raw_sql("INSERT INTO product_creation_project_roots VALUES ('request', 0, 'git_checkout'), ('request', 2, 'directory'); INSERT INTO product_creation_project_root_starts VALUES ('request', 0, 'first'), ('request', 2, 'shared'); INSERT INTO product_creation_resource_reservations VALUES ('first', 'request', 'present', '/first'), ('shared', 'request', 'present', '/shared'); INSERT INTO product_creation_project_physical_evidence VALUES ('first', 'first-id'), ('shared', 'shared-id');").execute(&pool).await.unwrap();
+    sqlx::raw_sql("INSERT INTO product_creation_project_roots (request_id, ordinal, kind) VALUES ('request', 0, 'git_checkout'), ('request', 2, 'directory'); INSERT INTO product_creation_project_root_starts VALUES ('request', 0, 'first'), ('request', 2, 'shared'); INSERT INTO product_creation_resource_reservations VALUES ('first', 'request', 'present', '/first'), ('shared', 'request', 'present', '/shared'); INSERT INTO product_creation_project_physical_evidence VALUES ('first', 'first-id'), ('shared', 'shared-id');").execute(&pool).await.unwrap();
     let mut selected = admission(&authority);
     selected.checkout_ordinal = 0;
     assert!(!repo.admit_managed_file_effect(&selected).await.unwrap());
@@ -108,7 +112,7 @@ async fn selected_checkout_admission_rejects_mismatches_and_cross_selector_repla
 #[tokio::test]
 async fn selected_checkout_edit_rejects_mismatch_shared_and_cross_selector_replay() {
     let (repo, pool, authority) = fixture().await;
-    sqlx::raw_sql("INSERT INTO product_creation_project_roots VALUES ('request', 0, 'git_checkout'), ('request', 2, 'directory'); INSERT INTO product_creation_project_root_starts VALUES ('request', 0, 'first'), ('request', 2, 'shared'); INSERT INTO product_creation_resource_reservations VALUES ('first', 'request', 'present', '/first'), ('shared', 'request', 'present', '/shared'); INSERT INTO product_creation_project_physical_evidence VALUES ('first', 'first-id'), ('shared', 'shared-id');").execute(&pool).await.unwrap();
+    sqlx::raw_sql("INSERT INTO product_creation_project_roots (request_id, ordinal, kind) VALUES ('request', 0, 'git_checkout'), ('request', 2, 'directory'); INSERT INTO product_creation_project_root_starts VALUES ('request', 0, 'first'), ('request', 2, 'shared'); INSERT INTO product_creation_resource_reservations VALUES ('first', 'request', 'present', '/first'), ('shared', 'request', 'present', '/shared'); INSERT INTO product_creation_project_physical_evidence VALUES ('first', 'first-id'), ('shared', 'shared-id');").execute(&pool).await.unwrap();
     let mut effect = admission(&authority);
     effect.checkout_ordinal = 0;
     let mut edit = ManagedEditAdmission {

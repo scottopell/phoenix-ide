@@ -8380,9 +8380,20 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         .await
         .is_err());
     assert!(db
-        .prepare_private_project_followup(&uuid::Uuid::new_v4().to_string(), &request, "followup")
+        .prepare_private_project_followup(&id, &request, "followup")
         .await
         .is_err());
+    let wrong_binding = db
+        .prepare_fixture_managed_project_followup(
+            &uuid::Uuid::new_v4().to_string(),
+            &request,
+            "followup",
+        )
+        .await
+        .unwrap_err();
+    assert!(wrong_binding
+        .to_string()
+        .contains("private Project follow-up binding is invalid"));
     let handle = state
         .runtime
         .private_project_test_handle(&id)
@@ -8515,6 +8526,14 @@ async fn run_existing_worker_managed_shared(multi: bool) {
             ..
         }
     ));
+    let enrolled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
+    )
+    .bind(&request)
+    .fetch_one(reopened_db.pool())
+    .await
+    .unwrap();
+    assert!(!enrolled);
     let source_index_before = std::fs::read(source.join(".git/index")).unwrap();
     let sibling_git_index = phoenix_core::git::test_command(&[])
         .args(["rev-parse", "--git-path", "index"])
@@ -10087,6 +10106,7 @@ struct ManagedJourneyLlm {
     calls: std::sync::atomic::AtomicUsize,
     expected_read: &'static str,
     checkout: Option<String>,
+    supplied: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -10096,6 +10116,7 @@ impl Default for ManagedJourneyLlm {
             calls: std::sync::atomic::AtomicUsize::new(0),
             expected_read: "original content",
             checkout: None,
+            supplied: false,
         }
     }
 }
@@ -10341,7 +10362,11 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             13 => {
                 assert!(results[12].1);
                 assert!(
-                    results[12].2.contains("unknown checkout name"),
+                    results[12].2.contains(if self.supplied {
+                        "unknown supplied checkout"
+                    } else {
+                        "unknown checkout name"
+                    }),
                     "{}",
                     results[12].2
                 );
@@ -10354,9 +10379,11 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             14 => {
                 assert!(results[13].1);
                 assert!(
-                    results[13]
-                        .2
-                        .contains("shared folder is not a managed checkout"),
+                    results[13].2.contains(if self.supplied {
+                        "unknown supplied checkout"
+                    } else {
+                        "shared folder is not a managed checkout"
+                    }),
                     "{}",
                     results[13].2
                 );
@@ -10364,8 +10391,13 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             }
             15 => {
                 assert!(!results[14].1, "{}", results[14].2);
-                assert!(results[14].2.contains("0-managed"));
-                assert!(results[14].2.contains("1-managed"));
+                if self.supplied {
+                    assert!(results[14].2.contains("/first\""), "{}", results[14].2);
+                    assert!(results[14].2.contains("/second\""), "{}", results[14].2);
+                } else {
+                    assert!(results[14].2.contains("0-managed"));
+                    assert!(results[14].2.contains("1-managed"));
+                }
                 return Ok(phoenix_llm::LlmResponse::non_streaming(
                     vec![ContentBlock::Text {
                         text: "Managed follow-up complete; unsafe operations refused.".into(),
@@ -11702,6 +11734,8 @@ async fn managed_single_project_real_browser() {
     if std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
+    supplied_project_browser_journey(false).await;
+    supplied_project_browser_journey(true).await;
     let temp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let source = root.join("solo-source");
@@ -13078,4 +13112,405 @@ async fn managed_opening_recovers_across_process_restart() {
     state
         .runtime
         .signal_fatal_local_authority("restart test complete");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn assert_supplied_database_guards(
+    db: &phoenix_db::Database,
+    request: &str,
+    two: bool,
+    destination: &std::path::Path,
+) {
+    let binding: (i64, Option<String>) = sqlx::query_as("SELECT count(*), max(destination) FROM valid_project_workspace_bindings WHERE request_id=?1")
+        .bind(request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(binding, (1, Some(destination.to_str().unwrap().to_owned())));
+    let root_error = sqlx::query("UPDATE product_creation_project_roots SET location='/substituted' WHERE request_id=?1 AND ordinal=0")
+        .bind(request).execute(db.pool()).await.unwrap_err().to_string();
+    assert!(
+        root_error.contains("preserve supplied roots"),
+        "{root_error}"
+    );
+    if two {
+        let link_error = sqlx::query("UPDATE project_supplied_links SET link_identity='substituted' WHERE request_id=?1 AND ordinal=0")
+            .bind(request).execute(db.pool()).await.unwrap_err().to_string();
+        assert!(
+            link_error.contains("preserve supplied links"),
+            "{link_error}"
+        );
+    }
+    let owner_error = sqlx::query("INSERT INTO project_unowned_preparations(request_id,destination,parent_identity,generation,worker_id,claim_token) VALUES (?1,'/incompatible-owner','x',1,'other','other')")
+        .bind(request).execute(db.pool()).await.unwrap_err().to_string();
+    assert!(
+        owner_error.contains("conflicting supplied preparation"),
+        "{owner_error}"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_supplied_composition(
+    destination: &std::path::Path,
+    first: &std::path::Path,
+    second: &std::path::Path,
+    shared: &std::path::Path,
+) {
+    for (name, source) in [
+        ("0-direct", first),
+        ("1-direct", second),
+        ("2-shared", shared),
+    ] {
+        assert_eq!(
+            std::fs::canonicalize(destination.join(name)).unwrap(),
+            std::fs::canonicalize(source).unwrap()
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(destination.join("0-direct/original")).unwrap(),
+        "first sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("1-direct/original")).unwrap(),
+        "second sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("2-shared/live")).unwrap(),
+        "live shared content"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_lines)]
+async fn supplied_project_browser_journey(two: bool) {
+    use std::os::unix::fs::DirBuilderExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    let shared = root.join("shared");
+    let parent = if cfg!(target_os = "macos") {
+        root.join("Developer/Phoenix")
+    } else {
+        root.join("compositions")
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    for (path, dirty) in [
+        (
+            &first,
+            if two {
+                "first sentinel"
+            } else {
+                "original content"
+            },
+        ),
+        (&second, "second sentinel"),
+    ] {
+        std::fs::create_dir(path).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["add", "original"],
+            vec![
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ],
+        ] {
+            if args[0] == "add" {
+                std::fs::write(path.join("original"), "committed baseline").unwrap();
+            }
+            assert!(phoenix_core::git::test_command(&[])
+                .args(args)
+                .current_dir(path)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(path.join("original"), dirty).unwrap();
+        std::fs::write(path.join("existing-untracked"), "existing untracked data").unwrap();
+    }
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let db_path = root.join("supplied.db");
+    let db = phoenix_db::Database::open_migrated_for_test(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db.with_qualification_composition_parent(&parent).unwrap();
+    #[cfg(target_os = "macos")]
+    let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    let provider = std::sync::Arc::new(ManagedJourneyLlm {
+        expected_read: if two {
+            "second sentinel"
+        } else {
+            "original content"
+        },
+        checkout: (!two).then(|| "first".to_owned()),
+        supplied: true,
+        ..Default::default()
+    });
+    let mut state =
+        super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    state.runtime.start_creation_worker().await.unwrap();
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let mut command = tokio::process::Command::new("node");
+    command
+        .arg(workspace.join("ui/scripts/supplied-project-journey.mjs"))
+        .current_dir(workspace.join("ui"))
+        .env("PHOENIX_PROJECT_BASE_URL", format!("http://{address}"))
+        .env(
+            "PHOENIX_PROJECT_PASSWORD",
+            crate::api::federation::gate::TEST_OWNER_PASSWORD,
+        )
+        .env("PHOENIX_PROJECT_GIT_ROOT", &first)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true);
+    if two {
+        command
+            .env("PHOENIX_PROJECT_GIT_ROOT_TWO", &second)
+            .env("PHOENIX_PROJECT_SHARED_ROOT", &shared);
+    }
+    let mut child = command.spawn().unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        output.read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let marker: serde_json::Value =
+        serde_json::from_str(&line).expect("supplied first response marker");
+    assert_eq!(marker["phase"], "supplied-first-response");
+    println!("{marker}");
+    let request = marker["requestId"].as_str().unwrap();
+    let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+    let (members, policy, managed_reservations): (i64, String, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM managed_project_members WHERE request_id=?1), (SELECT git_policy FROM product_creation_projects WHERE request_id=?1), (SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1)")
+        .bind(request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        (members, policy.as_str(), managed_reservations),
+        (1, "direct", 0)
+    );
+    let runtime_id = job.published_conversation_id.unwrap();
+    let destination = db
+        .verify_published_direct_project_workspace(request)
+        .await
+        .unwrap();
+    assert_supplied_database_guards(&db, request, two, std::path::Path::new(&destination)).await;
+    if two {
+        assert_supplied_composition(std::path::Path::new(&destination), &first, &second, &shared);
+    }
+    let handle = state
+        .runtime
+        .private_project_test_handle(&runtime_id)
+        .await
+        .unwrap();
+    let mut phases = handle.state_rx.clone();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if phases.borrow_and_update().phase == crate::state_machine::ConvState::Idle {
+                break;
+            }
+            phases.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let displaced = first.with_extension("displaced");
+    std::fs::rename(&first, &displaced).unwrap();
+    std::fs::create_dir(&first).unwrap();
+    assert!(
+        db.verify_published_direct_project_workspace(request)
+            .await
+            .is_err(),
+        "replaced original must not rebind"
+    );
+    std::fs::remove_dir(&first).unwrap();
+    std::fs::rename(&displaced, &first).unwrap();
+    assert_eq!(
+        db.verify_published_direct_project_workspace(request)
+            .await
+            .unwrap(),
+        destination
+    );
+    state
+        .runtime
+        .evict_runtime(
+            &runtime_id,
+            crate::runtime::EvictionReason::SteeringReconciliation,
+        )
+        .await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+        .await
+        .unwrap();
+    drop(handle);
+    state.runtime.external_effect_shutdown().cancel();
+    state
+        .runtime
+        .signal_fatal_local_authority("supplied_journey_cold_reopen");
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    db.pool().close().await;
+    drop(db);
+    let db = phoenix_db::Database::open_migrated_for_test(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db.with_qualification_composition_parent(&parent).unwrap();
+    #[cfg(target_os = "macos")]
+    let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    assert_eq!(
+        db.verify_published_direct_project_workspace(request)
+            .await
+            .unwrap(),
+        destination
+    );
+    assert_supplied_database_guards(&db, request, two, std::path::Path::new(&destination)).await;
+    if two {
+        assert_supplied_composition(std::path::Path::new(&destination), &first, &second, &shared);
+    }
+    let provider = std::sync::Arc::new(ManagedJourneyLlm {
+        expected_read: if two {
+            "second sentinel"
+        } else {
+            "original content"
+        },
+        checkout: (!two).then(|| "first".to_owned()),
+        supplied: true,
+        ..Default::default()
+    });
+    let mut state =
+        super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    state.runtime.start_creation_worker().await.unwrap();
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent);
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"continue\n")
+        .await
+        .unwrap();
+    let mut remaining = String::new();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        output.read_to_string(&mut remaining),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let status = child.wait().await.unwrap();
+    assert!(
+        status.success(),
+        "supplied browser failed: {status}; {remaining}"
+    );
+    assert!(
+        remaining.contains("supplied-restarted-tools"),
+        "{remaining}"
+    );
+    state.runtime.external_effect_shutdown().cancel();
+    let recovery_roots = vec![phoenix_db::ProjectBlueprintRoot {
+        kind: phoenix_db::ProjectRootKind::GitCheckout,
+        location: first.to_string_lossy().into_owned(),
+    }];
+    db.insert_project_blueprint("recovery-control", "Recovery control", &recovery_roots)
+        .await
+        .unwrap();
+    let blueprint = db
+        .get_project_blueprint("recovery-control")
+        .await
+        .unwrap()
+        .unwrap();
+    let capture =
+        phoenix_db::project_root_observation::validate_project_capture(&blueprint).unwrap();
+    let expected = vec![(
+        "git_checkout".to_owned(),
+        first.to_string_lossy().into_owned(),
+    )];
+    let intent = phoenix_db::ProductCreationIntent {
+        cwd: first.to_string_lossy().into_owned(),
+        objective: "preserve this objective".into(),
+        origin: phoenix_db::ProductCreationOrigin::UserApi,
+        model: None,
+        effort: None,
+        access_plan: None,
+        workspace: phoenix_db::ProductCreationWorkspace::UseThisCheckout,
+        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+        images: Vec::new(),
+    };
+    db.accept_managed_project_member_classified(
+        "cancelled-direct-control",
+        "recovery-control",
+        &expected,
+        Some(&capture),
+        |_| Ok(intent),
+    )
+    .await
+    .established()
+    .unwrap()
+    .unwrap();
+    assert!(db
+        .cancel_product_creation("cancelled-direct-control", phoenix_time::utc_now())
+        .await
+        .unwrap());
+    let recovery_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ManagedJourneyLlm::default()),
+    );
+    let association = super::get_creation_managed_association(
+        axum::extract::State(recovery_state),
+        axum::extract::Path("cancelled-direct-control".to_owned()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(association.0["destination"], "managed");
+    assert_eq!(
+        db.get_product_creation_job("cancelled-direct-control")
+            .await
+            .unwrap()
+            .unwrap()
+            .intent
+            .objective,
+        "preserve this objective"
+    );
+    println!("{remaining}");
+    state.runtime.external_effect_shutdown().cancel();
+    server.abort();
 }

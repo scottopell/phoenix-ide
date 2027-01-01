@@ -55,10 +55,19 @@ pub(crate) async fn stage_direct_project_member(
     if job.intent.workspace != ProductCreationWorkspace::UseThisCheckout {
         return Err("Project workspace is not a direct checkout".into());
     }
-    let destination = db
-        .prepare_or_read_direct_project_workspace(claimed)
-        .await
-        .map_err(|error| error.to_string())?;
+    let saved: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id=?1)",
+    )
+    .bind(&job.request_id)
+    .fetch_one(db.pool())
+    .await
+    .map_err(|error| error.to_string())?;
+    let destination = if saved {
+        db.prepare_or_read_supplied_project_workspace(claimed).await
+    } else {
+        db.prepare_or_read_direct_project_workspace(claimed).await
+    }
+    .map_err(|error| error.to_string())?;
     let now = phoenix_time::utc_now();
     let conversation = crate::db::Conversation {
         id: uuid::Uuid::new_v4().to_string(),
@@ -240,8 +249,15 @@ async fn process_claimed_product_creation(
             .db()
             .is_private_worker_project(&claimed.job.request_id)
     {
-        let hooks = project_stage_hooks(&claimed.job.request_id);
-        let result = Box::pin(stage_parent_first_project(manager, claimed, hooks)).await;
+        let result = if project_kind == ProjectJobKind::Managed
+            && claimed.job.intent.workspace
+                == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout
+        {
+            stage_direct_project_member(manager.db(), claimed).await
+        } else {
+            let hooks = project_stage_hooks(&claimed.job.request_id);
+            Box::pin(stage_parent_first_project(manager, claimed, hooks)).await
+        };
         if let Err(error) = &result {
             eprintln!("private worker qualification failed: {error}");
         }
@@ -1084,6 +1100,9 @@ pub(crate) async fn create_direct_project_member(
                     .ok_or("Project creation is not claimable")?;
                 run_product_creation_until_closed(manager, &claimed, async {
                     if let Err(error) = stage_direct_project_member(manager.db(), &claimed).await {
+                        if fence_incomplete_supplied_preparation(manager, request_id, &claimed.claim).await? {
+                            return Err("Supplied Project preparation requires manual recovery; existing resources were preserved".into());
+                        }
                         let retry = manager.db().schedule_product_creation_retry(
                             request_id, &claimed.claim, &error, product_creation_now(manager),
                         ).await.map_err(|e| e.to_string())?;
@@ -1728,6 +1747,34 @@ async fn cleanup_source_identity_is_valid(
     Ok(true)
 }
 
+async fn fence_incomplete_supplied_preparation(
+    manager: &Arc<RuntimeManager>,
+    request_id: &str,
+    claim: &crate::db::ProductCreationClaim,
+) -> Result<bool, String> {
+    let incomplete: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM project_supplied_preparations WHERE request_id = ?1 AND ((parent_identity IS NULL AND custody_identity IS NULL) OR (parent_identity IS NOT NULL AND directory_identity IS NULL)))",
+    ).bind(request_id).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
+    if !incomplete {
+        return Ok(false);
+    }
+    let diagnostic = "Supplied Project preparation was interrupted before its workspace identity was recorded. Phoenix cannot safely retry or remove the uncertain resources. Inspect the recorded preparation and its destination, resolve it manually, and start a new request; the supplied checkouts were not reset.";
+    if !manager
+        .db()
+        .mark_product_creation_cleanup_ambiguous(
+            request_id,
+            claim,
+            diagnostic,
+            phoenix_time::utc_now(),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Err("could not fence interrupted supplied preparation".into());
+    }
+    Ok(true)
+}
+
 async fn cleanup_and_retry_unpublished_product_creation(
     manager: &Arc<RuntimeManager>,
     request_id: &str,
@@ -1763,6 +1810,9 @@ async fn cleanup_and_retry_unpublished_product_creation(
         .await
         .map_err(|error| error.to_string())?
     {
+        return Ok(());
+    }
+    if fence_incomplete_supplied_preparation(manager, request_id, claim).await? {
         return Ok(());
     }
     if !cleanup_source_identity_is_valid(manager, request_id, claim, provisioning_error).await? {
@@ -6874,22 +6924,11 @@ mod product_creation_delivery_replay_tests {
         let db = Database::open_creation_pre_source_identity_for_test(db_path.to_str().unwrap())
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE project_parent_first_preparations (request_id TEXT NOT NULL, destination TEXT NOT NULL)")
-            .execute(db.pool()).await.unwrap();
-        sqlx::query("CREATE TABLE product_creation_custody_epoch (singleton INTEGER PRIMARY KEY, reservation_events INTEGER NOT NULL)")
-            .execute(db.pool()).await.unwrap();
-        sqlx::query("INSERT INTO product_creation_custody_epoch VALUES (1, 0)")
-            .execute(db.pool())
-            .await
-            .unwrap();
         let home = tempfile::tempdir().unwrap();
-        let mut claimed = accept_and_claim_product_at(&db, "legacy-pin", &repo).await;
         let (oid, base) = strict_product_creation_pin(&repo).unwrap();
-        let published = accept_and_claim_product_at(&db, "legacy-published-worker", &repo).await;
-        let published_path = deterministic_worktree_path(
-            repo.to_str().unwrap(),
-            published.job.product_conversation_id.as_str(),
-        );
+        let published_product = "legacy-published-product";
+        let interrupted_product = "legacy-interrupted-product";
+        let published_path = deterministic_worktree_path(repo.to_str().unwrap(), published_product);
         std::fs::create_dir_all(published_path.parent().unwrap()).unwrap();
         crate::git_ops::run_git(
             &repo,
@@ -6908,91 +6947,17 @@ mod product_creation_delivery_replay_tests {
         )
         .unwrap();
         let published_path_str = published_path.to_str().unwrap().to_string();
-        let mut conversation = stale_delivery_conversation(
-            "legacy-published-conversation",
-            &published.job.product_conversation_id,
-            &published_path_str,
-        );
-        conversation.archived = false;
-        conversation.model = Some("gpt-6.2-sol".to_string());
-        conversation.conv_mode = ConvMode::DetachedProductCreation {
-            worktree_path: NonEmptyString::new(published_path_str.clone()).unwrap(),
-            base_branch: NonEmptyString::new(base.clone()).unwrap(),
-        };
-        advance_product_metadata_for_test(&db, &published).await;
-        assert!(db
-            .publish_product_creation_atomically(&ProductCreationPublishInput {
-                request_id: "legacy-published-worker".to_string(),
-                claim: published.claim.clone(),
-                conversation,
-                authority_kind: AuthorityKind::RestrictedExplore,
-                environment: EnvironmentContext::AllocatedWorktree {
-                    cwd: published_path_str.clone(),
-                    worktree_path: published_path_str.clone(),
-                    branch_name: None,
-                    base_branch: Some(base.clone()),
-                },
-                git_publication: Some(ProductCreationGitPublicationFacts {
-                    repository_root: repo.to_str().unwrap().to_string(),
-                    exact_checkout_oid: oid.clone(),
-                }),
-            })
-            .await
-            .unwrap());
-        let delivery = crate::db::ClaimedProductCreationJob {
-            claim: published.claim,
-            job: db
-                .get_product_creation_job("legacy-published-worker")
-                .await
-                .unwrap()
-                .unwrap(),
-        };
-        sqlx::query("CREATE TABLE managed_project_members (request_id TEXT PRIMARY KEY, delivery_claim_state TEXT NOT NULL)")
-            .execute(db.pool()).await.unwrap();
-        let fingerprint = "product-create:legacy-published-worker".to_string();
-        db.append_product_creation_steering_entry(
-            &delivery,
-            &phoenix_core::domain::sm_event::SteerEntry {
-                text: delivery.job.intent.objective.clone(),
-                origin: delivery.job.intent.origin.input_origin(),
-                message_id: delivery.job.request_id.clone(),
-                llm_text: None,
-                images: Vec::new(),
-                files: Vec::new(),
-                user_agent: None,
-                skill_invocation: None,
-            },
-            &fingerprint,
-        )
-        .await
-        .unwrap();
-        assert!(db
-            .complete_product_creation_delivery(
-                &delivery.job.request_id,
-                &delivery.claim,
-                &crate::db::SteeringAcceptanceFingerprint::Exact(fingerprint),
-                &delivery.job.intent.live_intent().unwrap(),
-            )
-            .await
-            .unwrap());
-        assert!(db
-            .resolve_ordinary_product_conversation(delivery.job.product_conversation_id.as_str())
-            .await
-            .is_ok());
-        sqlx::query("DROP TABLE managed_project_members")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        assert!(db
-            .remove_steering_entry("legacy-published-conversation", "legacy-published-worker")
-            .await
-            .unwrap());
-        sqlx::query("UPDATE product_creation_jobs SET pin_exact_checkout_oid = ?2, pin_logical_base = ?3, pin_freshness = 'fresh' WHERE request_id = ?1")
-            .bind("legacy-pin").bind(&oid).bind(&base).execute(db.pool()).await.unwrap();
-        let path = deterministic_worktree_path(
-            repo.to_str().unwrap(),
-            claimed.job.product_conversation_id.as_str(),
-        );
+        sqlx::query("INSERT INTO work_scopes (id, authority_kind, environment_kind, cwd, worktree_path, base_branch, created_at, updated_at) VALUES ('legacy-scope', 'restricted_explore', 'allocated_worktree', ?1, ?1, ?2, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')")
+            .bind(&published_path_str).bind(&base).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_conversations (id, kind, ordinary_lifecycle) VALUES (?1, 'ordinary', 'open')")
+            .bind(published_product).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO conversations (id, product_conversation_id, work_scope_id, runtime_role, user_initiated, cm_kind, model, state_updated_at, created_at, updated_at) VALUES ('legacy-published-conversation', ?1, 'legacy-scope', 'user', 1, 'detached_product_creation', 'gpt-6.2-sol', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')")
+            .bind(published_product).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, published_product_id, published_conversation_id, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, provisioning_stage) VALUES ('legacy-published-worker', ?1, ?2, 'inspect', 'phoenix-native', 'published', ?1, 'legacy-published-conversation', 0, 0, 1, 'finalize_publication')")
+            .bind(published_product).bind(repo.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros, pin_exact_checkout_oid, pin_logical_base, pin_freshness) VALUES ('legacy-pin', ?1, ?2, 'inspect', 'phoenix-native', 'claimed', 0, 0, 1, 'worker', 'token', 1, ?3, ?4, 'fresh')")
+            .bind(interrupted_product).bind(repo.to_str().unwrap()).bind(&oid).bind(&base).execute(db.pool()).await.unwrap();
+        let path = deterministic_worktree_path(repo.to_str().unwrap(), interrupted_product);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         crate::git_ops::run_git(
             &repo,
@@ -7001,36 +6966,8 @@ mod product_creation_delivery_replay_tests {
         .unwrap();
         write_product_creation_owner_marker(&path, "legacy-owner").unwrap();
         std::fs::write(path.join("user-data"), "preserve").unwrap();
-        assert!(db
-            .reserve_product_creation_resource(
-                "legacy-pin:worktree",
-                "legacy-pin",
-                &claimed.claim,
-                repo.to_str().unwrap(),
-                path.to_str().unwrap(),
-                phoenix_time::utc_now()
-            )
-            .await
-            .unwrap());
-        assert!(db
-            .record_product_creation_resource_ownership(
-                "legacy-pin",
-                &claimed.claim,
-                path.to_str().unwrap(),
-                "legacy-owner",
-                phoenix_time::utc_now()
-            )
-            .await
-            .unwrap());
-        sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = 'legacy-pin'").execute(db.pool()).await.unwrap();
-        sqlx::query("DROP TABLE project_parent_first_preparations")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        sqlx::query("DROP TABLE product_creation_custody_epoch")
-            .execute(db.pool())
-            .await
-            .unwrap();
+        sqlx::query("INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, ownership_token, created_at_unix_micros, updated_at_unix_micros) VALUES ('legacy-pin:worktree', 'legacy-pin', 1, ?1, ?2, 'reserved', 'legacy-owner', 0, 0)")
+            .bind(repo.to_str().unwrap()).bind(path.to_str().unwrap()).execute(db.pool()).await.unwrap();
         db.pool().close().await;
         drop(db);
         let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
@@ -7075,7 +7012,7 @@ mod product_creation_delivery_replay_tests {
             std::fs::read_to_string(published_path.join("published-user-data")).unwrap(),
             "preserve published work"
         );
-        claimed = db
+        let claimed = db
             .claim_product_creation(
                 "legacy-pin",
                 "replay-worker",
@@ -8058,6 +7995,305 @@ mod product_creation_delivery_replay_tests {
         .await;
         stop_test_creation_worker(manager).await;
         outcome.expect("deferred publication must wake and finish after serving unrelated work");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn interrupted_supplied_preparation_fails_closed_after_reclaim() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        #[cfg(target_os = "macos")]
+        if std::env::var("PHOENIX_SUPPLIED_PROJECT_MAC_QUALIFICATION")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
+            eprintln!("SKIP: set PHOENIX_SUPPLIED_PROJECT_MAC_QUALIFICATION=1 for hosted macOS qualification");
+            return;
+        }
+        if std::env::var_os("PHOENIX_INTERRUPTED_SUPPLIED_CHILD").is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let marker = temp.path().join("completed");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::creation_worker::product_creation_delivery_replay_tests::interrupted_supplied_preparation_fails_closed_after_reclaim",
+                    "--nocapture",
+                ])
+                .env("PHOENIX_INTERRUPTED_SUPPLIED_CHILD", &marker)
+                .env("PHOENIX_MANAGED_PROJECTS", "1")
+                .spawn()
+                .unwrap();
+            let deadline = phoenix_time::Instant::now() + Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if phoenix_time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("interrupted supplied preparation subprocess timed out");
+                }
+                // test-timing-allow: polling observes subprocess exit under a deadline.
+                phoenix_time::timer::sleep(Duration::from_millis(50)).await;
+            };
+            assert!(status.success());
+            assert!(
+                marker.is_file(),
+                "interrupted preparation test did not complete"
+            );
+            return;
+        }
+        assert!(super::super::managed_projects_enabled());
+        for (root_count, uncertain_exists) in [(1, false), (1, true), (3, false), (3, true)] {
+            let db = Database::open_in_memory().await.unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().canonicalize().unwrap();
+            let parent = root.join("composition-parent");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&parent)
+                .unwrap();
+            let db = {
+                #[cfg(target_os = "macos")]
+                {
+                    db.with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+                        .unwrap()
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    db.with_qualification_composition_parent(&parent).unwrap()
+                }
+            };
+            let manager = test_runtime_manager(db.clone(), &root);
+            let repositories = root.join("repositories");
+            std::fs::create_dir(&repositories).unwrap();
+            let initialize_repository = |path: &Path| {
+                std::fs::create_dir(path).unwrap();
+                crate::git_ops::run_git(path, &["init", "-q"]).unwrap();
+                crate::git_ops::run_git(
+                    path,
+                    &[
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "-c",
+                        "commit.gpgSign=false",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "initial",
+                    ],
+                )
+                .unwrap();
+                path.to_path_buf()
+            };
+            let repo_one = initialize_repository(&repositories.join("one"));
+            let mut roots = vec![phoenix_db::ProjectBlueprintRoot {
+                kind: phoenix_db::ProjectRootKind::GitCheckout,
+                location: repo_one.to_string_lossy().into_owned(),
+            }];
+            let mut source_roots = vec![repo_one];
+            if root_count == 3 {
+                let repo_two = initialize_repository(&repositories.join("two"));
+                roots.push(phoenix_db::ProjectBlueprintRoot {
+                    kind: phoenix_db::ProjectRootKind::GitCheckout,
+                    location: repo_two.to_string_lossy().into_owned(),
+                });
+                source_roots.push(repo_two);
+                let shared = root.join("shared");
+                std::fs::create_dir(&shared).unwrap();
+                std::fs::write(shared.join("sentinel"), "keep shared").unwrap();
+                roots.push(phoenix_db::ProjectBlueprintRoot {
+                    kind: phoenix_db::ProjectRootKind::Directory,
+                    location: shared.to_string_lossy().into_owned(),
+                });
+            }
+            for root in &source_roots {
+                std::fs::write(root.join("original-sentinel"), "keep checkout").unwrap();
+            }
+            db.insert_project_blueprint("p", "Project", &roots)
+                .await
+                .unwrap();
+            let blueprint = db.get_project_blueprint("p").await.unwrap().unwrap();
+            let capture =
+                phoenix_db::project_root_observation::validate_project_capture(&blueprint).unwrap();
+            let expected_roots: Vec<_> = roots
+                .iter()
+                .map(|root| {
+                    (
+                        match root.kind {
+                            phoenix_db::ProjectRootKind::GitCheckout => "git_checkout",
+                            phoenix_db::ProjectRootKind::Directory => "directory",
+                        }
+                        .to_owned(),
+                        root.location.clone(),
+                    )
+                })
+                .collect();
+            let request_id = format!("interrupted-{root_count}-{uncertain_exists}");
+            let intent = ProductCreationIntent {
+                access_plan: None,
+                origin: phoenix_db::ProductCreationOrigin::UserApi,
+                cwd: source_roots[0].to_string_lossy().into_owned(),
+                objective: "inspect".into(),
+                model: None,
+                effort: None,
+                llm_language: LlmLanguage::Caveman,
+                images: Vec::new(),
+                workspace: crate::db::ProductCreationWorkspace::UseThisCheckout,
+            };
+            let control_id = format!("preparation-control-{root_count}-{uncertain_exists}");
+            db.accept_managed_project_member_classified(
+                &control_id,
+                "p",
+                &expected_roots,
+                Some(&capture),
+                |_| Ok(intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+            assert!(db
+                .cancel_product_creation(&control_id, phoenix_time::utc_now())
+                .await
+                .unwrap());
+            assert!(db
+                .request_product_creation_deletion(&control_id, phoenix_time::utc_now())
+                .await
+                .unwrap());
+            db.accept_managed_project_member_classified(
+                &request_id,
+                "p",
+                &expected_roots,
+                Some(&capture),
+                |_| Ok(intent),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+            let first = db
+                .claim_project_product_creation(
+                    &request_id,
+                    "first",
+                    "first-token",
+                    phoenix_time::utc_now(),
+                    chrono::Duration::minutes(10),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let product_id =
+                uuid::Uuid::parse_str(first.job.product_conversation_id.as_str()).unwrap();
+            let destination = if root_count == 1 {
+                source_roots[0].clone()
+            } else {
+                parent.join(product_id.to_string())
+            };
+            let custody = parent.join(format!("{product_id}-custody"));
+            let uncertain = if root_count == 1 {
+                &custody
+            } else {
+                &destination
+            };
+            if uncertain_exists {
+                std::fs::create_dir(uncertain).unwrap();
+                std::fs::write(uncertain.join("sentinel"), "keep original").unwrap();
+            }
+            let parent_identity = if root_count == 1 {
+                None
+            } else {
+                let metadata = std::fs::metadata(&parent).unwrap();
+                Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+            };
+            // Persist the exact admission shape, then interrupt before identity recording.
+            sqlx::query("INSERT INTO project_supplied_preparations (request_id, destination, parent_identity, custody_destination, generation, worker_id, claim_token) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+                .bind(&request_id)
+                .bind(destination.to_str().unwrap())
+                .bind(parent_identity)
+                .bind((root_count == 1).then(|| custody.to_string_lossy().into_owned()))
+                .bind(first.claim.generation)
+                .bind(&first.claim.worker_id)
+                .bind(&first.claim.token)
+                .execute(db.pool()).await.unwrap();
+            sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 0 WHERE request_id = ?1")
+                .bind(&request_id).execute(db.pool()).await.unwrap();
+            drain_pending_jobs(&manager).await.unwrap();
+            let result = db
+                .get_product_creation_job(&request_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.status, "cleanup_ambiguous");
+            assert!(result
+                .last_error
+                .as_ref()
+                .unwrap()
+                .contains("cannot safely retry"));
+            let before = sqlx::query_as::<_, (String, i64, Option<String>, Option<i64>)>("SELECT status,claim_generation,last_error,deletion_requested_at_unix_micros FROM product_creation_jobs WHERE request_id=?1")
+                .bind(&request_id).fetch_one(db.pool()).await.unwrap();
+            assert!(!db
+                .request_product_creation_deletion(&request_id, phoenix_time::utc_now())
+                .await
+                .unwrap());
+            let after = sqlx::query_as::<_, (String, i64, Option<String>, Option<i64>)>("SELECT status,claim_generation,last_error,deletion_requested_at_unix_micros FROM product_creation_jobs WHERE request_id=?1")
+                .bind(&request_id).fetch_one(db.pool()).await.unwrap();
+            assert_eq!(before, after);
+            let public_status = db
+                .read_public_product_creation_status(&request_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(public_status.has_supplied_preparation);
+            assert_eq!(uncertain.exists(), uncertain_exists);
+            for root in &source_roots {
+                assert_eq!(
+                    std::fs::read(root.join("original-sentinel")).unwrap(),
+                    b"keep checkout"
+                );
+            }
+            if uncertain_exists {
+                assert_eq!(
+                    std::fs::read(uncertain.join("sentinel")).unwrap(),
+                    b"keep original"
+                );
+            }
+            if root_count == 3 {
+                assert_eq!(
+                    std::fs::read(root.join("shared/sentinel")).unwrap(),
+                    b"keep shared"
+                );
+            }
+            assert!(db
+                .claim_project_product_creation(
+                    &request_id,
+                    "third",
+                    "third-token",
+                    phoenix_time::utc_now(),
+                    chrono::Duration::minutes(10),
+                )
+                .await
+                .unwrap()
+                .is_none());
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM project_supplied_preparations WHERE request_id = ?1",
+            )
+            .bind(&request_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(count, 1);
+            stop_test_creation_worker(manager).await;
+        }
+        std::fs::write(
+            std::env::var_os("PHOENIX_INTERRUPTED_SUPPLIED_CHILD").unwrap(),
+            "completed",
+        )
+        .unwrap();
     }
 
     #[cfg(unix)]

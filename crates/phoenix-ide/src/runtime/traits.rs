@@ -555,6 +555,13 @@ pub struct PersistedStateSnapshot {
 /// Storage for conversation state
 #[async_trait]
 pub trait StateStore: Send + Sync {
+    async fn uses_supplied_project_checkouts(
+        &self,
+        _conversation_id: &str,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     async fn record_execution_cancel(&self, _conversation_id: &str) -> Result<(), String> {
         Ok(())
     }
@@ -3072,6 +3079,11 @@ fn direct_turn_local_authority(
 
 #[async_trait]
 impl StateStore for DatabaseStorage {
+    async fn uses_supplied_project_checkouts(&self, conversation_id: &str) -> Result<bool, String> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations c JOIN work_scopes s ON s.id=c.work_scope_id JOIN product_creation_projects p ON p.request_id=s.project_mapping_request_id JOIN managed_project_members m ON m.request_id=p.request_id WHERE c.id=?1 AND p.git_policy='direct')")
+            .bind(conversation_id).fetch_one(self.db.pool()).await.map_err(|error| error.to_string())
+    }
+
     async fn establish_unactivated_sub_agent_membership(
         &self,
         membership: &phoenix_db::UnactivatedSubAgentMembership,
@@ -4451,15 +4463,31 @@ impl PrivateProjectToolExecutor {
                 if rows.len() == 100 { use std::fmt::Write as _; write!(result, "Continue with after={}", rows.last().unwrap().0).map_err(|error| error.to_string())?; }
                 return Ok(ToolOutput::success(result));
             }
-            let workspace = manager.db().verify_published_managed_project_workspace(&request).await.map_err(|error| error.to_string())?;
-            let plan = manager.db().managed_project_plan(&request).await.map_err(|error| error.to_string())?;
+            let policy: String = sqlx::query_scalar("SELECT p.git_policy FROM product_creation_projects p JOIN managed_project_members m ON m.request_id=p.request_id WHERE p.request_id=?1")
+                .bind(&request).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
             let checkout = input.get("checkout").and_then(serde_json::Value::as_str).ok_or("explicit checkout name required")?.to_owned();
-            let root = resolve_managed_checkout(plan.roots(), &checkout)?;
-            let ordinal = root.ordinal();
-            let expected = std::path::Path::new(&workspace).join(root.exposure());
-            let (path, identity): (String, String) = sqlx::query_as("SELECT r.resource_identity, e.checkout_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE s.request_id=?1 AND s.ordinal=?2")
-                .bind(&request).bind(ordinal).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
-            if std::path::Path::new(&path) != expected { return Err("managed checkout mapping changed".into()); }
+            let (ordinal, path, identity, expected, supplied) = match policy.as_str() {
+                "managed" => {
+                    let workspace = manager.db().verify_published_managed_project_workspace(&request).await.map_err(|error| error.to_string())?;
+                    let plan = manager.db().managed_project_plan(&request).await.map_err(|error| error.to_string())?;
+                    let root = resolve_managed_checkout(plan.roots(), &checkout)?;
+                    let ordinal = root.ordinal();
+                    let expected = std::path::Path::new(&workspace).join(root.exposure());
+                    let (path, identity): (String, String) = sqlx::query_as("SELECT r.resource_identity, e.checkout_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE s.request_id=?1 AND s.ordinal=?2")
+                        .bind(&request).bind(ordinal).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
+                    if std::path::Path::new(&path) != expected { return Err("managed checkout mapping changed".into()); }
+                    (ordinal, path, identity, expected, false)
+                },
+                "direct" => {
+                    let roots = manager.db().supplied_project_tool_roots(&request).await.map_err(|error| error.to_string())?;
+                    let mut matching = roots.into_iter().filter(|(_, path, _)| std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str) == Some(checkout.as_str()));
+                    let (ordinal, path, identity) = matching.next().ok_or("unknown supplied checkout")?;
+                    if matching.next().is_some() { return Err("ambiguous supplied checkout name".into()); }
+                    let expected = std::path::PathBuf::from(&path);
+                    (ordinal, path, identity, expected, true)
+                },
+                _ => return Err("unknown Project workspace policy".into()),
+            };
             match name.as_str() {
                 "managed_create" => {
                     use sha2::{Digest, Sha256};
@@ -4553,8 +4581,11 @@ impl PrivateProjectToolExecutor {
                         return Err("edit refused: content exceeds managed file size limit".to_owned());
                     }
                     let repository = manager.db().workflow_repository();
-                    let (workspace, workspace_identity) = repository.managed_edit_workspace(&request).await
-                        .map_err(|error| format!("edit refused: workspace unavailable: {error}"))?.ok_or("edit refused: workspace custody unavailable")?;
+                    let (workspace, workspace_identity) = if supplied {
+                        manager.db().supplied_project_effect_custody(&request).await.map_err(|error| format!("edit refused: supplied custody: {error}"))?
+                    } else {
+                        repository.managed_edit_workspace(&request).await.map_err(|error| format!("edit refused: workspace unavailable: {error}"))?.ok_or("edit refused: workspace custody unavailable")?
+                    };
                     let digest = |bytes: &[u8]| -> String {
                         let mut output = String::with_capacity(64);
                         for byte in Sha256::digest(bytes) { write!(output, "{byte:02x}").expect("writing to a string cannot fail"); }
@@ -5147,21 +5178,56 @@ impl ToolExecutor for ToolRegistryExecutor {
                     executor.current(None, None).await,
                     executor.manager.upgrade(),
                 ) {
-                    if let Ok(plan) = manager.db().managed_project_plan(&request).await {
-                        let names: Vec<String> = plan
-                            .roots()
-                            .iter()
-                            .filter_map(|root| {
-                                let phoenix_db::ManagedProjectRoot::Checkout { source, .. } = root
-                                else {
-                                    return None;
-                                };
-                                let name = source.file_name()?.to_str()?;
-                                resolve_managed_checkout(plan.roots(), name)
-                                    .ok()
-                                    .map(|_| name.to_owned())
-                            })
-                            .collect();
+                    let policy: Result<String, _> = sqlx::query_scalar("SELECT p.git_policy FROM product_creation_projects p JOIN managed_project_members m ON m.request_id=p.request_id WHERE p.request_id=?1").bind(&request).fetch_one(manager.db().pool()).await;
+                    let names = match policy.as_deref() {
+                        Ok("managed") => manager
+                            .db()
+                            .managed_project_plan(&request)
+                            .await
+                            .ok()
+                            .map(|plan| {
+                                plan.roots()
+                                    .iter()
+                                    .filter_map(|root| {
+                                        let phoenix_db::ManagedProjectRoot::Checkout {
+                                            source, ..
+                                        } = root
+                                        else {
+                                            return None;
+                                        };
+                                        let name = source.file_name()?.to_str()?;
+                                        resolve_managed_checkout(plan.roots(), name)
+                                            .ok()
+                                            .map(|_| name.to_owned())
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        Ok("direct") => manager
+                            .db()
+                            .supplied_project_tool_roots(&request)
+                            .await
+                            .ok()
+                            .map(|roots| {
+                                let names: Vec<_> = roots
+                                    .iter()
+                                    .filter_map(|(_, path, _)| {
+                                        std::path::Path::new(path)
+                                            .file_name()?
+                                            .to_str()
+                                            .map(str::to_owned)
+                                    })
+                                    .collect();
+                                names
+                                    .iter()
+                                    .filter(|name| {
+                                        names.iter().filter(|other| *other == *name).count() == 1
+                                    })
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            }),
+                        _ => None,
+                    };
+                    if let Some(names) = names {
                         let mut definitions = managed_definitions();
                         for definition in &mut definitions {
                             if definition.name != "managed_recovery" {

@@ -7065,6 +7065,18 @@ impl RuntimeManager {
         {
             return Err("private Project follow-up requires an empty steering queue".into());
         }
+        #[cfg(test)]
+        let binding = if fixture_authority.is_some() {
+            self.db
+                .prepare_fixture_managed_project_followup(conversation_id, request_id, message_id)
+                .await
+        } else {
+            self.db
+                .prepare_private_project_followup(conversation_id, request_id, message_id)
+                .await
+        }
+        .map_err(|e| e.to_string())?;
+        #[cfg(not(test))]
         let binding = self
             .db
             .prepare_private_project_followup(conversation_id, request_id, message_id)
@@ -7336,6 +7348,27 @@ impl RuntimeManager {
             else {
                 return Err("private Project follow-up requires an authoritative turn".into());
             };
+            #[cfg(test)]
+            if registration.fixture_authority.is_some() {
+                self.db
+                    .prepare_fixture_managed_project_followup(
+                        conversation_id,
+                        &registration.request_id,
+                        payload.message_id(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                self.db
+                    .prepare_private_project_followup(
+                        conversation_id,
+                        &registration.request_id,
+                        payload.message_id(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            #[cfg(not(test))]
             self.db
                 .prepare_private_project_followup(
                     conversation_id,
@@ -7348,12 +7381,12 @@ impl RuntimeManager {
                 .await?;
             #[cfg(test)]
             {
-                let verified_workspace = self
-                    .db
-                    .verify_published_managed_project_workspace(&registration.request_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
                 if let Some(fixture_authority) = &registration.fixture_authority {
+                    let verified_workspace = self
+                        .db
+                        .verify_published_managed_project_workspace(&registration.request_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
                     fixture_authority
                         .resolve(&self.db, &registration.request_id, &verified_workspace)
                         .await?;

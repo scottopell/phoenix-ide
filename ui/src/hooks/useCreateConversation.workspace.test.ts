@@ -77,6 +77,21 @@ describe('useCreateConversation workspace choice', () => {
     expect(apiMock.createProductConversation).toHaveBeenCalledTimes(1);
   });
 
+  it('does not carry shared checkout consent to another Project, changed roots, or ordinary creation', async () => {
+    const hook = await prepare();
+    const project = { id: 'p', name: 'P', checkout_one: '/first', checkout_two: '/second', shared_folder: '/shared' };
+    act(() => hook.result.current.selectManagedProject(project));
+    act(() => hook.result.current.setWorkspace('use_this_checkout'));
+    act(() => hook.result.current.selectManagedProject({ ...project, checkout_two: '/changed' }));
+    expect(hook.result.current.workspace).toBe('managed_worktree');
+    act(() => hook.result.current.setWorkspace('use_this_checkout'));
+    act(() => hook.result.current.selectManagedProject({ ...project, id: 'other' }));
+    expect(hook.result.current.workspace).toBe('managed_worktree');
+    act(() => hook.result.current.setWorkspace('use_this_checkout'));
+    act(() => { hook.result.current.selectManagedProject(null); hook.result.current.setIsGitDir(true); });
+    expect(hook.result.current.workspace).toBe('managed_worktree');
+  });
+
   it('omits workspace by default, even for a Git directory', async () => {
     const hook = await prepare();
     act(() => { hook.result.current.setIsGitDir(true); });
@@ -117,12 +132,12 @@ describe('useCreateConversation workspace choice', () => {
     expect(third.workspace).toBe('use_this_checkout');
   });
 
-  it('Start over restores the recorded choice and defaults old rows to managed', async () => {
+  it('Start over requires fresh consent even when the recorded choice was shared', async () => {
     const hook = await prepare();
     act(() => { hook.result.current.setIsGitDir(true); });
     const row = { cwd: '/repo', objective: 'again', model: 'gpt-6.2-sol', effort: null, images: [], llm_language: null };
     await act(async () => { hook.result.current.startOverFromCreation('old', { ...row, workspace: 'use_this_checkout' }); });
-    await vi.waitFor(() => expect(hook.result.current.workspace).toBe('use_this_checkout'));
+    await vi.waitFor(() => expect(hook.result.current.workspace).toBe('managed_worktree'));
     await act(async () => { hook.result.current.startOverFromCreation('old2', row); });
     await vi.waitFor(() => expect(hook.result.current.workspace).toBe('managed_worktree'));
   });
