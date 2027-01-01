@@ -14863,7 +14863,7 @@ mod product_creation_tests {
             "INSERT INTO work_scopes (id, authority_kind, environment_kind, cwd, created_at, updated_at)
                  VALUES ('legacy-scope', 'work', 'unowned_cwd', '/repo/a', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
              INSERT INTO product_conversations (id, kind, ordinary_lifecycle)
-                 VALUES ('legacy-published-product', 'ordinary', 'history');
+                 VALUES ('legacy-published-product', 'ordinary', 'open');
              INSERT INTO conversations (id, product_conversation_id, work_scope_id, runtime_role, user_initiated, state_updated_at, created_at, updated_at)
                  VALUES ('legacy-published-conversation', 'legacy-published-product', 'legacy-scope', 'user', 1, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
              INSERT INTO product_creation_jobs (

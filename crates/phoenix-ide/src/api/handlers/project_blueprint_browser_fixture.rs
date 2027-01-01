@@ -8157,11 +8157,6 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     .await
     .unwrap();
     assert_eq!(status, StatusCode::ACCEPTED);
-    sqlx::query("INSERT INTO managed_project_members (request_id) VALUES (?1)")
-        .bind(&request)
-        .execute(db.pool())
-        .await
-        .unwrap();
     db.qualification_enable_worker_project(&request);
     let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel();
     let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
@@ -8520,6 +8515,11 @@ async fn run_existing_worker_managed_shared(multi: bool) {
             ..
         }
     ));
+    sqlx::query("INSERT INTO managed_project_members (request_id, delivery_claim_state) VALUES (?1, 'delivery')")
+        .bind(&request)
+        .execute(reopened_db.pool())
+        .await
+        .unwrap();
     let source_index_before = std::fs::read(source.join(".git/index")).unwrap();
     let sibling_git_index = phoenix_core::git::test_command(&[])
         .args(["rev-parse", "--git-path", "index"])
