@@ -5,6 +5,11 @@ use axum::{
     Json,
 };
 use phoenix_db::ProjectBrowserRoot;
+#[cfg(target_os = "linux")]
+use phoenix_tools::managed_project_files::inspect::readable;
+#[cfg(target_os = "macos")]
+use phoenix_tools::managed_project_files::inspect::stat_beneath;
+use phoenix_tools::managed_project_files::inspect::{constrained, pin_root, safe_file, same};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CStr, CString},
@@ -13,7 +18,7 @@ use std::{
     net::SocketAddr,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::MetadataExt},
+        unix::fs::MetadataExt,
     },
     path::Path as FsPath,
 };
@@ -179,7 +184,7 @@ pub(super) async fn browse(
         }
         let roots = tokio::task::spawn_blocking(move || {
             for root in &roots {
-                pin(root).map_err(|_| DENIED)?;
+                pin_root(&root.path, &root.identity).map_err(|_| DENIED)?;
             }
             Ok::<_, StatusCode>(roots)
         })
@@ -260,104 +265,12 @@ fn valid_relative(path: &str) -> bool {
     path.len() <= 2048 && path.split('/').all(valid_name)
 }
 
-fn denied() -> io::Error {
-    io::Error::from(io::ErrorKind::PermissionDenied)
-}
-
 fn opened(fd: libc::c_int) -> io::Result<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: successful open returns a new owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-#[cfg(target_os = "linux")]
-fn constrained(root: &File, path: &CStr, directory: bool, within_root: bool) -> io::Result<File> {
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    let how = OpenHow {
-        flags: u64::try_from(
-            libc::O_PATH | libc::O_CLOEXEC | if directory { libc::O_DIRECTORY } else { 0 },
-        )
-        .map_err(|_| denied())?,
-        mode: 0,
-        resolve: 0x08 | 0x04 | u64::from(within_root), // BENEATH | NO_SYMLINKS | NO_XDEV
-    };
-    // SAFETY: the C string and Linux open_how struct live through the syscall.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.as_raw_fd(),
-            path.as_ptr(),
-            &raw const how,
-            size_of::<OpenHow>(),
-        )
-    };
-    opened(libc::c_int::try_from(result).map_err(|_| denied())?)
-}
-
-#[cfg(target_os = "macos")]
-fn constrained(root: &File, path: &CStr, directory: bool, _within_root: bool) -> io::Result<File> {
-    // Darwin O_RESOLVE_BENEATH | O_NOFOLLOW_ANY. Old kernels must fail the pin probe.
-    const O_RESOLVE_BENEATH: libc::c_int = 0x1000;
-    let flags = libc::O_NOFOLLOW_ANY
-        | O_RESOLVE_BENEATH
-        | libc::O_RDONLY
-        | libc::O_NONBLOCK
-        | libc::O_CLOEXEC
-        | libc::O_NOCTTY
-        | if directory { libc::O_DIRECTORY } else { 0 };
-    // SAFETY: the C string and borrowed descriptor live through openat.
-    opened(unsafe { libc::openat(root.as_raw_fd(), path.as_ptr(), flags) })
-}
-
-fn same(a: &Metadata, b: &Metadata) -> bool {
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-fn pin(root: &ProjectBrowserRoot) -> io::Result<File> {
-    let slash = File::open("/")?;
-    let path = root
-        .path
-        .strip_prefix(FsPath::new("/"))
-        .map_err(|_| denied())?;
-    if path.as_os_str().is_empty() {
-        return Err(denied());
-    }
-    let path = CString::new(path.as_os_str().as_bytes())?;
-    let fd = constrained(&slash, &path, true, false)?;
-    let m = fd.metadata()?;
-    if !m.is_dir() || format!("{}:{}", m.dev(), m.ino()) != root.identity {
-        return Err(denied());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Successful lookup of dot is necessary but not sufficient; prove that the
-        // kernel also rejects a parent escape instead of ignoring the constraint.
-        const ENOTCAPABLE: libc::c_int = 107;
-        let dot = constrained(&fd, c".", true, true)?;
-        if !same(&m, &dot.metadata()?)
-            || !matches!(constrained(&fd, c"..", true, true), Err(e) if e.raw_os_error() == Some(ENOTCAPABLE))
-        {
-            return Err(denied());
-        }
-    }
-    Ok(fd)
-}
-
-#[cfg(target_os = "linux")]
-fn readable(fd: &File) -> io::Result<File> {
-    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    let read = File::open(path)?;
-    if !same(&fd.metadata()?, &read.metadata()?) {
-        return Err(denied());
-    }
-    Ok(read)
 }
 
 #[cfg(target_os = "macos")]
@@ -381,7 +294,7 @@ fn contents(
     if (!relative.is_empty() && !valid_relative(relative)) || (text && relative.is_empty()) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let fd = pin(root).map_err(|_| DENIED)?;
+    let fd = pin_root(&root.path, &root.identity).map_err(|_| DENIED)?;
     let path =
         CString::new(if relative.is_empty() { "." } else { relative }).map_err(|_| DENIED)?;
     let parent = fd.metadata().map_err(|_| DENIED)?;
@@ -439,7 +352,7 @@ fn contents(
         {
             return Err(DENIED);
         }
-        pin(root).map_err(|_| DENIED)?;
+        pin_root(&root.path, &root.identity).map_err(|_| DENIED)?;
         return Ok(result);
     }
     let again = constrained(&fd, &path, !text, true).map_err(|_| DENIED)?;
@@ -447,29 +360,13 @@ fn contents(
     if !same(&meta, &again) || text && !safe_file(&again) {
         return Err(DENIED);
     }
-    pin(root).map_err(|_| DENIED)?;
+    pin_root(&root.path, &root.identity).map_err(|_| DENIED)?;
     Ok(result)
 }
 
 #[cfg(target_os = "macos")]
 fn inspect_darwin_file(fd: &File, path: &CStr, parent: &Metadata) -> Result<u64, StatusCode> {
-    const AT_RESOLVE_BENEATH: libc::c_int = 0x2000;
-    const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fstatat initializes the result on success. Darwin AT_RESOLVE_BENEATH |
-    // AT_SYMLINK_NOFOLLOW_ANY; the subsequent open independently confines lookup.
-    if unsafe {
-        libc::fstatat(
-            fd.as_raw_fd(),
-            path.as_ptr(),
-            stat.as_mut_ptr(),
-            AT_RESOLVE_BENEATH | AT_SYMLINK_NOFOLLOW_ANY,
-        )
-    } != 0
-    {
-        return Err(DENIED);
-    }
-    let stat = unsafe { stat.assume_init() };
+    let stat = stat_beneath(fd, path).map_err(|_| DENIED)?;
     if u64::try_from(stat.st_dev).ok() != Some(parent.dev()) {
         return Err(DENIED);
     }
@@ -477,10 +374,6 @@ fn inspect_darwin_file(fd: &File, path: &CStr, parent: &Metadata) -> Result<u64,
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     Ok(stat.st_ino)
-}
-
-fn safe_file(meta: &Metadata) -> bool {
-    meta.is_file() && meta.nlink() == 1
 }
 
 struct Directory(*mut libc::DIR);
@@ -572,7 +465,10 @@ fn entries(fd: &File, meta: &Metadata) -> Result<Vec<Entry>, StatusCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use std::{
+        fs,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+    };
 
     fn fixture() -> (tempfile::TempDir, ProjectBrowserRoot, std::path::PathBuf) {
         let disk = tempfile::tempdir().unwrap();
