@@ -48,7 +48,9 @@ describe('FileBrowserOverlay', () => {
     const { rerender } = render(<Surface live />);
     const close = screen.getByRole('button', { name: 'Close' });
     expect(close).toHaveFocus();
-    fireEvent.keyDown(close, { key: 'Escape' });
+    const dialog = screen.getByRole('dialog', { name: 'Browse Project files' });
+    expect(dialog).toHaveAttribute('open');
+    fireEvent(dialog, new Event('cancel', { cancelable: true }));
     expect(onClose).toHaveBeenCalledOnce();
     const summary = await screen.findByText('Member checkout');
     const details = summary.closest('details')!;
@@ -60,6 +62,7 @@ describe('FileBrowserOverlay', () => {
     expect(screen.getByRole('button', { name: 'Back to Project files' })).toBeVisible();
 
     rerender(<Surface live={false} />);
+    expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByText('Member checkout')).toBeNull();
     expect(screen.queryByText('Live preview')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Back to Project files', hidden: true })).toBeNull();

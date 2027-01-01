@@ -52,6 +52,53 @@ export async function verifyRestartedProjectFiles(page, contents) {
   }
 }
 
+async function verifyMobileComposerIsolation(tab, launch) {
+  const composer = tab.locator('#message-input');
+  const focused = tab.locator(':focus');
+  const dialog = tab.locator('dialog.project-file-browser-modal:modal');
+  const close = dialog.getByRole('button', { name: 'Close', exact: true });
+  const draft = 'unsent Project browser focus witness';
+  const chat = url => /^\/api\/conversations\/[^/]+\/chat$/.test(url.pathname);
+  let attemptedSends = 0;
+  const guard = async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    attemptedSends++;
+    await route.abort();
+  };
+  await tab.route(chat, guard);
+  try {
+    await composer.fill(draft);
+    await tab.getByRole('button', { name: 'Send message', exact: true }).and(tab.locator(':enabled')).waitFor();
+    await launch.press('Enter');
+    await close.and(focused).waitFor();
+    await tab.keyboard.press('Shift+Tab');
+    assert.ok(await dialog.evaluate(el => document.activeElement === document.body || el.contains(document.activeElement)),
+      'reverse Tab must not focus background controls');
+    // Start the shortcut from a neutral target so Enter cannot activate Close.
+    await dialog.getByRole('region', { name: 'Project files', exact: true }).focus();
+    await tab.keyboard.press('/');
+    const focusStayedInDialog = await dialog.evaluate(el => el.contains(document.activeElement));
+    await tab.keyboard.type(' must not reach composer');
+    await tab.keyboard.press('Enter');
+    assert.ok(focusStayedInDialog, 'slash must not focus the background composer');
+    assert.equal(await composer.inputValue(), draft);
+    assert.equal(attemptedSends, 0);
+    await tab.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+    await launch.and(focused).waitFor();
+    await tab.keyboard.press('/');
+    await composer.and(focused).waitFor();
+    await tab.keyboard.press('End');
+    await tab.keyboard.type(' restored');
+    assert.equal(await composer.inputValue(), `${draft} restored`);
+    await composer.fill('');
+    assert.equal(attemptedSends, 0);
+    console.error('Project browser witness: live composer isolated from reverse Tab, slash, typing and Enter; Escape restores launcher and slash restores composer');
+  } finally {
+    await tab.unroute(chat, guard);
+  }
+}
+
 // Open the canonical member URL with the production desktop and mobile layouts.
 export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath }) {
   const url = page.url();
@@ -128,6 +175,7 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
         await launch.waitFor();
         assert.equal(await overlay.count(), 0);
         assert.equal(await tab.evaluate(() => document.documentElement.dataset.projectFilesResize), 'same-document');
+        await verifyMobileComposerIsolation(tab, launch);
         await launch.press('Enter');
         await overlay.getByRole('button', { name: 'Close', exact: true }).and(tab.locator(':focus')).waitFor();
         await summaryFor(region, roots[0].label).waitFor();
