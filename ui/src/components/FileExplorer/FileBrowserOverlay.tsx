@@ -4,6 +4,7 @@
  */
 
 import { X } from 'lucide-react';
+import { useLayoutEffect, useRef } from 'react';
 import { FileTree } from './FileTree';
 import { ProjectFiles } from './ProjectFiles';
 import './FileBrowserOverlay.css';
@@ -19,16 +20,24 @@ interface Props {
 }
 
 export function FileBrowserOverlay({ isOpen, rootPath, conversationId, onClose, onFileSelect, grounding = ORDINARY_GROUNDING }: Props) {
-  if (!isOpen || grounding.kind === 'project_unavailable') return null;
-
   const projectMember = grounding.kind === 'project_member' ? grounding.memberId : null;
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (isOpen && projectMember) closeRef.current?.focus({ preventScroll: true });
+  }, [isOpen, projectMember]);
+  if (!isOpen || grounding.kind === 'project_unavailable') return null;
   const displayPath = rootPath.length > 40
     ? '.../' + rootPath.split('/').slice(-2).join('/')
     : rootPath;
 
   return (
     <div className="file-browser-overlay" onClick={onClose}>
-      <div className="file-browser-container" onClick={e => e.stopPropagation()}>
+      <div className="file-browser-container" onClick={e => e.stopPropagation()} onKeyDown={projectMember ? event => {
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          onClose();
+        }
+      } : undefined}>
         <div className="file-browser-header">
           <div className="file-browser-heading">
             <div className="file-browser-path" title={projectMember ? undefined : rootPath}>{projectMember ? 'Project files · read-only' : displayPath}</div>
@@ -36,7 +45,7 @@ export function FileBrowserOverlay({ isOpen, rootPath, conversationId, onClose, 
               <div>Coordinator home · Scope: {grounding.workScopeId ?? 'unavailable'}</div>
             )}
           </div>
-          <button className="file-browser-btn" onClick={onClose} aria-label="Close">
+          <button ref={closeRef} className="file-browser-btn" onClick={onClose} aria-label="Close">
             <X size={20} />
           </button>
         </div>

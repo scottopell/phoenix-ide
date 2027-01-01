@@ -515,6 +515,7 @@ function ConversationPageContent({
   // a file just rewrites `?file=...&root=...` on the current URL, which
   // means an iOS PWA cold reload restores the exact view.
   const [showFileBrowser, setShowFileBrowser] = useState(false);
+  const projectFilesLauncherRef = useRef<HTMLButtonElement | null>(null);
   const [showMobileTerminal, setShowMobileTerminal] = useState(false);
   const [terminalStatus, setTerminalStatus] = useState<TerminalPanelStatus>({
     activity: 'disconnected',
@@ -1943,9 +1944,21 @@ function ConversationPageContent({
     ? null
     : (isCoordinatorHome ? conversation.cwd : (conversation.worktree_path ?? conversation.cwd));
   const canBrowseFiles = projectFileBrowser ? !isDesktop : !!fileRootPath;
-  const handleOpenFiles = useCallback(() => {
-    if (canBrowseFiles) setShowFileBrowser(true);
-  }, [canBrowseFiles]);
+  const handleOpenFiles = useCallback((trigger: HTMLButtonElement) => {
+    if (!canBrowseFiles) return;
+    projectFilesLauncherRef.current = projectFileBrowser ? trigger : null;
+    setShowFileBrowser(true);
+  }, [canBrowseFiles, projectFileBrowser]);
+  const handleCloseFiles = useCallback(() => {
+    setShowFileBrowser(false);
+    const trigger = projectFilesLauncherRef.current;
+    projectFilesLauncherRef.current = null;
+    if (trigger) requestAnimationFrame(() => {
+      if (document.activeElement === document.body && trigger.getClientRects().length) {
+        trigger.focus({ preventScroll: true });
+      }
+    });
+  }, []);
   const handleOpenMobileTerminal = useCallback(() => {
     setShowMobileTerminal(true);
   }, []);
@@ -1954,7 +1967,10 @@ function ConversationPageContent({
     requestAnimationFrame(() => terminalLauncherRef.current?.focus({ preventScroll: true }));
   }, []);
   useEffect(() => {
-    if (!canBrowseFiles) setShowFileBrowser(false);
+    if (!canBrowseFiles) {
+      projectFilesLauncherRef.current = null;
+      setShowFileBrowser(false);
+    }
   }, [canBrowseFiles]);
   const openFileState = fileRootPath ? fileExplorer.openFileState : null;
   const browserViewerOpen = !isArchived && browserOpen;
@@ -2798,7 +2814,7 @@ function ConversationPageContent({
           isOpen={showFileBrowser}
           rootPath={fileRootPath ?? ''}
           conversationId={conversation.id}
-          onClose={() => setShowFileBrowser(false)}
+          onClose={handleCloseFiles}
           onFileSelect={handleFileSelect}
         />
       )}

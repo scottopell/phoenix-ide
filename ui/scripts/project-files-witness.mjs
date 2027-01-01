@@ -128,7 +128,8 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
         await launch.waitFor();
         assert.equal(await overlay.count(), 0);
         assert.equal(await tab.evaluate(() => document.documentElement.dataset.projectFilesResize), 'same-document');
-        await launch.click();
+        await launch.press('Enter');
+        await overlay.getByRole('button', { name: 'Close', exact: true }).and(tab.locator(':focus')).waitFor();
         await summaryFor(region, roots[0].label).waitFor();
         assert.equal(await region.count(), 1);
         assert.equal(await preview.count(), 0);
@@ -164,9 +165,10 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
         void observedDenial.catch(() => {});
         await summaryFor(region, 'pending').click();
         await observedRequest;
-        await note.click();
+        await note.focus();
+        await note.press('Enter');
         await preview.waitFor({ state: 'visible' });
-        await back.waitFor({ state: 'visible' });
+        await back.and(tab.locator(':focus')).waitFor();
         assert.equal(await note.count(), 0); // Hidden tree is out of the accessibility tree.
         assert.equal(await summaryFor(region, nestedName).count(), 1);
         releaseDenial();
@@ -174,6 +176,12 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
         await region.getByText(/Project files unavailable/).waitFor();
         assert.equal(await region.locator('summary, button, pre').count(), 0);
         assert.deepEqual(genericReads, []);
+        await region.and(tab.locator(':focus')).waitFor();
+        if (viewport.width < 1025) {
+          await region.press('Escape');
+          await tab.locator('.file-browser-overlay').waitFor({ state: 'detached' });
+          await tab.getByRole('button', { name: 'Browse project files', exact: true }).and(tab.locator(':focus')).waitFor();
+        }
       } finally {
         releaseDenial();
         await tab.unroute(deniedRead, forwardedRead);

@@ -31,6 +31,33 @@ afterEach(() => {
 });
 
 describe('Project files session', () => {
+  it('transfers focus to Back and returns it to the originating file', async () => {
+    mockFiles();
+    render(<ProjectFiles memberId="member" />);
+    await screen.findByText('Verified checkout');
+    openDirectory('Verified checkout');
+    const file = await screen.findByRole('button', { name: 'note.txt' });
+    file.focus();
+    fireEvent.click(file);
+    const back = screen.getByRole('button', { name: 'Back to Project files' });
+    expect(back).toHaveFocus();
+    fireEvent.click(back);
+    expect(file).toHaveFocus();
+  });
+
+  it('does not steal external focus when a preview read is denied', async () => {
+    const { deny } = mockFiles();
+    deny(404);
+    render(<><button type="button">Outside</button><ProjectFiles memberId="member" /></>);
+    await screen.findByText('Verified checkout');
+    openDirectory('Verified checkout');
+    fireEvent.click(await screen.findByRole('button', { name: 'note.txt' }));
+    const outside = screen.getByRole('button', { name: 'Outside' });
+    outside.focus();
+    await screen.findByText(/Project files unavailable/);
+    expect(outside).toHaveFocus();
+  });
+
   it.each([401, 403, 404])('clears a visible preview when an outstanding directory read returns %s', async status => {
     const { fetcher, finishDirectory } = mockFiles();
     render(<ProjectFiles memberId="member" />);
@@ -46,6 +73,7 @@ describe('Project files session', () => {
 
     finishDirectory(new Response(null, { status }));
     await screen.findByText(/Project files unavailable/);
+    expect(screen.getByRole('region', { name: 'Project files' })).toHaveFocus();
     expect(screen.queryByText('authorized text')).toBeNull();
     expect(screen.queryByText('Verified checkout')).toBeNull();
     expect(screen.queryByText('note.txt')).toBeNull();

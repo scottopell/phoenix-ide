@@ -20,6 +20,7 @@ use std::{
 
 const LIMIT: u64 = 128 * 1024;
 const MAX_ENTRIES: usize = 500;
+const MAX_SCANNED_ENTRIES: usize = 2_048;
 const MAX_ROOTS: usize = 3;
 const DENIED: StatusCode = StatusCode::NOT_FOUND;
 
@@ -502,7 +503,7 @@ fn entries(fd: &File, meta: &Metadata) -> Result<Vec<Entry>, StatusCode> {
     }
     let dir = Directory(dir);
     let mut result = Vec::new();
-    for _ in 0..MAX_ENTRIES {
+    for scanned in 0..=MAX_SCANNED_ENTRIES {
         #[cfg(target_os = "linux")]
         let errno = unsafe { libc::__errno_location() };
         #[cfg(target_os = "macos")]
@@ -522,6 +523,9 @@ fn entries(fd: &File, meta: &Metadata) -> Result<Vec<Entry>, StatusCode> {
                     .then_with(|| a.name.cmp(&b.name))
             });
             return Ok(result);
+        }
+        if scanned == MAX_SCANNED_ENTRIES {
+            break;
         }
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
         let Ok(label) = name.to_str() else {
@@ -553,6 +557,9 @@ fn entries(fd: &File, meta: &Metadata) -> Result<Vec<Entry>, StatusCode> {
         }
         let kind = stat.st_mode & libc::S_IFMT;
         if kind == libc::S_IFDIR || kind == libc::S_IFREG && stat.st_nlink == 1 {
+            if result.len() == MAX_ENTRIES {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
             result.push(Entry {
                 name: label.to_owned(),
                 directory: kind == libc::S_IFDIR,
@@ -701,6 +708,41 @@ mod tests {
                 Err(StatusCode::BAD_REQUEST)
             ));
         }
+    }
+
+    #[test]
+    fn project_browser_counts_visible_entries_and_bounds_filtered_scan() {
+        let (_disk, root, _) = fixture();
+        let folder = root.path.join("limit");
+        fs::create_dir(&folder).unwrap();
+        for i in 0..MAX_ENTRIES {
+            fs::write(folder.join(format!("file-{i}")), "").unwrap();
+        }
+        symlink("file-0", folder.join("filtered")).unwrap();
+        assert!(matches!(
+            contents(&root, "limit", false, |_| {}),
+            Ok(Contents::Directory { entries }) if entries.len() == MAX_ENTRIES
+        ));
+        fs::write(folder.join("overflow"), "").unwrap();
+        assert!(matches!(
+            contents(&root, "limit", false, |_| {}),
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        ));
+
+        let filtered = root.path.join("scan-limit");
+        fs::create_dir(&filtered).unwrap();
+        for i in 0..MAX_SCANNED_ENTRIES - 2 {
+            symlink("missing", filtered.join(format!("filtered-{i}"))).unwrap();
+        }
+        assert!(matches!(
+            contents(&root, "scan-limit", false, |_| {}),
+            Ok(Contents::Directory { entries }) if entries.is_empty()
+        ));
+        symlink("missing", filtered.join("overflow")).unwrap();
+        assert!(matches!(
+            contents(&root, "scan-limit", false, |_| {}),
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        ));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { createContext, useContext, useCallback, useEffect, useState } from 'react';
+import { createContext, useContext, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import './ProjectFiles.css';
 
 type Root = { ordinal: number; label: string };
@@ -50,7 +50,7 @@ function selection(root: number, path: string) {
 
 function Directory({ memberId, root, path, label, onFile }: {
   memberId: string; root: number; path: string; label: string;
-  onFile: (root: number, path: string) => void;
+  onFile: (root: number, path: string, trigger: HTMLButtonElement) => void;
 }) {
   const [open, setOpen] = useState(false);
   return <details onToggle={event => setOpen(event.currentTarget.open)}>
@@ -60,7 +60,7 @@ function Directory({ memberId, root, path, label, onFile }: {
 }
 
 function Entries({ memberId, root, path, onFile }: {
-  memberId: string; root: number; path: string; onFile: (root: number, path: string) => void;
+  memberId: string; root: number; path: string; onFile: (root: number, path: string, trigger: HTMLButtonElement) => void;
 }) {
   const result = useProjectContents(memberId, `?${selection(root, path)}`);
   if (result.kind !== 'directory') return <Status result={result} />;
@@ -69,7 +69,7 @@ function Entries({ memberId, root, path, onFile }: {
     const child = path ? `${path}/${entry.name}` : entry.name;
     return <li key={entry.name}>{entry.directory
       ? <Directory memberId={memberId} root={root} path={child} label={entry.name} onFile={onFile} />
-      : <button type="button" onClick={() => onFile(root, child)}>{entry.name}</button>}
+      : <button type="button" onClick={event => onFile(root, child, event.currentTarget)}>{entry.name}</button>}
     </li>;
   })}</ul>;
 }
@@ -82,11 +82,13 @@ function Status({ result }: { result: RequestState }) {
 function TextFile({ memberId, root, path, onBack }: {
   memberId: string; root: number; path: string; onBack: () => void;
 }) {
+  const backRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => { backRef.current?.focus(); }, []);
   const query = selection(root, path);
   query.set('text', 'true');
   const result = useProjectContents(memberId, `?${query}`);
   return <div>
-    <button type="button" onClick={onBack}>Back to Project files</button>
+    <button type="button" ref={backRef} onClick={onBack}>Back to Project files</button>
     <p>{path}</p>
     {result.kind === 'text' ? <pre>{result.text}</pre> : <Status result={result} />}
   </div>;
@@ -98,8 +100,18 @@ export function ProjectFiles({ memberId }: { memberId: string }) {
 
 function ProjectFileSession({ memberId }: { memberId: string }) {
   const [denied, deny] = useState(false);
-  const invalidate = useCallback(() => deny(true), []);
-  return <section className="project-files" aria-label="Project files">
+  const sectionRef = useRef<HTMLElement>(null);
+  const restoreOnDenial = useRef(false);
+  const invalidate = useCallback(() => {
+    restoreOnDenial.current = sectionRef.current?.contains(document.activeElement) ?? false;
+    deny(true);
+  }, []);
+  useLayoutEffect(() => {
+    if (denied && restoreOnDenial.current && document.activeElement === document.body) {
+      sectionRef.current?.focus();
+    }
+  }, [denied]);
+  return <section ref={sectionRef} tabIndex={-1} className="project-files" aria-label="Project files">
     {denied ? <p role="status">{unavailable}</p> :
       <ProjectFileDenial.Provider value={invalidate}>
         <ProjectFileTree memberId={memberId} />
@@ -110,11 +122,24 @@ function ProjectFileSession({ memberId }: { memberId: string }) {
 function ProjectFileTree({ memberId }: { memberId: string }) {
   const result = useProjectContents(memberId, '');
   const [file, setFile] = useState<{ root: number; path: string } | null>(null);
+  const origin = useRef<HTMLButtonElement | null>(null);
+  const tree = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (file || !origin.current) return;
+    const trigger = origin.current;
+    origin.current = null;
+    if (document.activeElement === document.body) {
+      (trigger.isConnected ? trigger : tree.current?.querySelector('summary'))?.focus();
+    }
+  }, [file]);
   return <>
     {file && <TextFile key={`${file.root}:${file.path}`} memberId={memberId} {...file} onBack={() => setFile(null)} />}
-    <div hidden={file !== null}>
+    <div ref={tree} hidden={file !== null}>
       {result.kind === 'roots' ? result.roots.map(root => <Directory key={root.ordinal} memberId={memberId}
-        root={root.ordinal} label={root.label} path="" onFile={(ordinal, path) => setFile({ root: ordinal, path })} />)
+        root={root.ordinal} label={root.label} path="" onFile={(ordinal, path, trigger) => {
+          origin.current = trigger;
+          setFile({ root: ordinal, path });
+        }} />)
         : <Status result={result} />}
     </div>
   </>;

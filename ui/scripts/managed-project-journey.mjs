@@ -276,7 +276,7 @@ try {
   const archived = page.waitForResponse(r => r.url().endsWith(`/api/managed-projects/${project.id}/archive`) && r.request().method() === 'POST');
   await panel.getByRole('button', { name: 'Confirm archive' }).click();
   assert.equal((await archived).status(), 204);
-  assert.equal((await context.request.get(filesEndpoint)).status(), 404);
+  assert.equal((await context.request.get(filesEndpoint, { headers: { origin: baseURL } })).status(), 404);
   const replayArchived = await context.request.post(memberPath, { data: originalRequest, headers: { origin: baseURL } });
   assert.equal(replayArchived.status(), 202, await replayArchived.text());
   assert.deepEqual(await replayArchived.json(), body);
