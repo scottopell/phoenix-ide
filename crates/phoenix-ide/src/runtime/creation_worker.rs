@@ -1781,6 +1781,30 @@ async fn cleanup_and_retry_unpublished_product_creation(
     {
         return Ok(());
     }
+    let incomplete_supplied: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM project_supplied_preparations WHERE request_id = ?1 AND ((parent_identity IS NULL AND custody_identity IS NULL) OR (parent_identity IS NOT NULL AND directory_identity IS NULL)))",
+    )
+    .bind(request_id)
+    .fetch_one(manager.db().pool())
+    .await
+    .map_err(|error| error.to_string())?;
+    if incomplete_supplied {
+        let diagnostic = "Supplied Project preparation was interrupted before its workspace identity was recorded. Phoenix cannot safely retry or remove the uncertain resources. Inspect the recorded preparation and its destination, resolve it manually, and start a new request; the supplied checkouts were not reset.";
+        if !manager
+            .db()
+            .mark_product_creation_cleanup_ambiguous(
+                request_id,
+                claim,
+                diagnostic,
+                phoenix_time::utc_now(),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Err("could not fence interrupted supplied preparation".into());
+        }
+        return Ok(());
+    }
     if !cleanup_source_identity_is_valid(manager, request_id, claim, provisioning_error).await? {
         return Ok(());
     }
@@ -8074,6 +8098,105 @@ mod product_creation_delivery_replay_tests {
         .await;
         stop_test_creation_worker(manager).await;
         outcome.expect("deferred publication must wake and finish after serving unrelated work");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn interrupted_supplied_preparation_fails_closed_after_reclaim() {
+        for composed in [false, true] {
+            let db = Database::open_in_memory().await.unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let manager = test_runtime_manager(db.clone(), home.path());
+            let destination = home.path().join("workspace");
+            let custody = home.path().join("custody");
+            let intent = ProductCreationIntent {
+                access_plan: None,
+                origin: phoenix_db::ProductCreationOrigin::UserApi,
+                cwd: home.path().to_string_lossy().into_owned(),
+                objective: "inspect".into(),
+                model: None,
+                effort: None,
+                llm_language: LlmLanguage::Caveman,
+                images: Vec::new(),
+                workspace: crate::db::ProductCreationWorkspace::default(),
+            };
+            db.accept_product_creation("interrupted", &intent)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO named_projects (id, name, created_at_us) VALUES ('p', 'Project', 0)",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('interrupted', 'p', 'direct')").execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO managed_project_members (request_id) VALUES ('interrupted')")
+                .execute(db.pool())
+                .await
+                .unwrap();
+            let first = db
+                .claim_project_product_creation(
+                    "interrupted",
+                    "first",
+                    "first-token",
+                    phoenix_time::utc_now(),
+                    chrono::Duration::minutes(10),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            sqlx::query("INSERT INTO project_supplied_preparations (request_id, destination, parent_identity, custody_destination, generation, worker_id, claim_token) VALUES ('interrupted', ?1, ?2, ?3, ?4, ?5, ?6)")
+                .bind(destination.to_str().unwrap())
+                .bind(composed.then_some("parent-identity"))
+                .bind((!composed).then(|| custody.to_string_lossy().into_owned()))
+                .bind(first.claim.generation).bind(&first.claim.worker_id).bind(&first.claim.token)
+                .execute(db.pool()).await.unwrap();
+            sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 0 WHERE request_id = 'interrupted'").execute(db.pool()).await.unwrap();
+            let reclaimed = db
+                .claim_project_product_creation(
+                    "interrupted",
+                    "second",
+                    "second-token",
+                    phoenix_time::utc_now(),
+                    chrono::Duration::minutes(10),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            cleanup_and_retry_unpublished_product_creation(
+                &manager,
+                "interrupted",
+                &reclaimed.claim,
+                &reclaimed.job,
+                "interrupted",
+            )
+            .await
+            .unwrap();
+            let result = db
+                .get_product_creation_job("interrupted")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.status, "cleanup_ambiguous");
+            assert!(result.last_error.unwrap().contains("cannot safely retry"));
+            assert!(!destination.exists());
+            assert!(!custody.exists());
+            assert!(db
+                .claim_project_product_creation(
+                    "interrupted",
+                    "third",
+                    "third-token",
+                    phoenix_time::utc_now(),
+                    chrono::Duration::minutes(10)
+                )
+                .await
+                .unwrap()
+                .is_none());
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM project_supplied_preparations WHERE request_id = 'interrupted'").fetch_one(db.pool()).await.unwrap();
+            assert_eq!(count, 1);
+            stop_test_creation_worker(manager).await;
+        }
     }
 
     #[cfg(unix)]
