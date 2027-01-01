@@ -1564,6 +1564,48 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
   });
 
+  it.each(['back', 'delayed winner'] as const)('keeps an ambiguous managed request actionable after repeated 404 pause failures: %s', async (action) => {
+    const winner = deferred<ProductConversationCreationObservation>();
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Response lost', 503));
+    apiMock.getProductConversationCreation
+      .mockRejectedValueOnce(new ApiResponseError('Not found', 404))
+      .mockRejectedValueOnce(new ApiResponseError('Not found', 404))
+      .mockReturnValue(winner.promise);
+    creationStoreMock.storeProductCreationRequest
+      .mockImplementationOnce(async (stored: { request: { request_id: string } }) => {
+        creationStoreState.records.set(stored.request.request_id, stored);
+      })
+      .mockRejectedValue(new Error('storage unavailable'));
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    act(() => hook.result.current.selectManagedProject({ id: 'project-1', name: 'Project', checkout_one: '/checkout', checkout_two: null, shared_folder: null }));
+    await act(async () => { await hook.result.current.handleSend(); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(2);
+    expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+    expect(storedCreation()).toMatchObject({ kind: 'paused' });
+    expect(hook.result.current.creating).toBe(false);
+    expect(hook.result.current.savedSubmissionReadOnly).toBe(true);
+    expect(hook.result.current.error).not.toContain('rejected');
+    expect(hook.result.current.error).toContain('Creation acceptance is uncertain');
+    if (action === 'back') {
+      act(() => hook.result.current.backFromSavedSubmission());
+      expect(hook.result.current.activeCreationRequestId).toBeNull();
+      expect(creationStoreState.records.get('request-1')).toMatchObject({ kind: 'paused' });
+      await act(async () => { winner.resolve(pending); await winner.promise; });
+      expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+    } else {
+      creationStoreMock.storeProductCreationRequest.mockImplementation(async (stored: { request: { request_id: string } }) => {
+        creationStoreState.records.set(stored.request.request_id, stored);
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      await act(async () => { winner.resolve(pending); await winner.promise; });
+      expect(hook.result.current.creationObservation).toEqual(pending);
+      expect(creationStoreState.records.get('request-1')).toMatchObject({ kind: 'managed-accepted' });
+      expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+    }
+  });
+
   it('keeps the ordinary directory and draft across managed Start over, rejection, Back and reload', async () => {
     localStorage.setItem('phoenix-last-cwd', '/ordinary');
     localStorage.setItem('phoenix-new-conversation-draft', 'Unrelated draft');
@@ -1582,6 +1624,8 @@ describe('exact-request creation observation', () => {
     apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
     await act(async () => { await hook.result.current.handleSend(); });
     act(() => hook.result.current.backFromSavedSubmission());
+    expect(hook.result.current.draft).toBe('Unrelated draft');
+    expect(hook.result.current.cwd).toBe('/ordinary');
     hook.unmount();
     const reloaded = mountCreation();
     await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });

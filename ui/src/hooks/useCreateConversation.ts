@@ -538,7 +538,11 @@ export function useCreateConversation(navigate: (path: string) => void) {
                 setCreating(false);
                 setError(paused.guidance);
               } catch (storageError) {
-                if (isCurrent()) setError(previous => previous ?? `Unable to save the original request for recovery. ${storageError instanceof Error ? storageError.message : ''}`);
+                if (isCurrent()) {
+                  setSavedRequest(active.request);
+                  setCreating(false);
+                  setError(previous => previous ?? `Unable to save the original request for recovery. ${storageError instanceof Error ? storageError.message : ''}`);
+                }
               }
             } else {
               await submitCreationRequest(active);
@@ -782,8 +786,9 @@ export function useCreateConversation(navigate: (path: string) => void) {
           setRecoverySelectionRequired(false);
         }
         if (textRevision.current === submittedTextRevision && !readManagedRecoveryDraft()) {
-          suppressEmptyDraftWrite.current = true;
-          writeDraft('');
+          const ordinaryDraft = recovery ? readNewConversationDraft() : '';
+          if (!ordinaryDraft) suppressEmptyDraftWrite.current = true;
+          writeDraft(ordinaryDraft);
         }
         setImages(current => current.filter(image => !submittedImages.includes(image)));
       }

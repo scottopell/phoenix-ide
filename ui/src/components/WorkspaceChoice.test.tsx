@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ConversationSettings } from './ConversationSettings';
 import { SHARED_CHECKOUT_WARNING, WorkspaceChoice } from './WorkspaceChoice';
 
-vi.mock('./SettingsFields', () => ({ SettingsFields: () => <div data-testid="settings-fields" /> }));
+vi.mock('./SettingsFields', () => ({ SettingsFields: ({ projectDirectory }: { projectDirectory?: boolean }) => <div data-testid="settings-fields" data-project-directory={String(!!projectDirectory)} /> }));
 vi.mock('./LlmStatusBanner', () => ({ LlmStatusBanner: () => null }));
 
 afterEach(() => { cleanup(); });
@@ -58,6 +58,11 @@ describe('ConversationSettings workspace choice', () => {
     selectedModel: null, setSelectedModel: vi.fn(), selectedEffort: null, setSelectedEffort: vi.fn(),
     models: null, showAllModels: false, setShowAllModels: vi.fn(), setWorkspace: vi.fn(),
   };
+
+  it.each([true, false])('passes the Project directory state to shared settings (project=%s)', projectWorkspace => {
+    render(<ConversationSettings {...props} projectWorkspace={projectWorkspace} />);
+    expect(screen.getByTestId('settings-fields')).toHaveAttribute('data-project-directory', String(projectWorkspace));
+  });
 
   it.each([[true, 1], [false, 0], [null, 0]])('offers the choice only for a known Git directory (isGitDir=%s)', (isGitDir, count) => {
     render(<ConversationSettings {...props} isGitDir={isGitDir} />);

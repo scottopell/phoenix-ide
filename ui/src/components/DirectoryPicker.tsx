@@ -12,6 +12,7 @@ interface DirectoryEntry {
 
 interface DirectoryPickerProps {
   inputId?: string;
+  readOnly?: boolean;
   value: string;
   onChange: (path: string) => void;
   onStatusChange?: (status: DirStatus) => void;
@@ -54,7 +55,7 @@ function parsePath(value: string): { parentPath: string; partial: string } {
   return { parentPath: parent, partial };
 }
 
-export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGitStatusChange, onDismiss, placeholder = '/path/to/project', className = '', recentPaths = [] }: DirectoryPickerProps) {
+export function DirectoryPicker({ inputId, readOnly = false, value, onChange, onStatusChange, onGitStatusChange, onDismiss, placeholder = '/path/to/project', className = '', recentPaths = [] }: DirectoryPickerProps) {
   const [showRecent, setShowRecent] = useState(false);
   const [recentQuery, setRecentQuery] = useState('');
   const recentListId = useId();
@@ -284,7 +285,7 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
   const pathStatus = pathValidation.status;
   const statusClass = STATUS_CLASS_MAP[pathStatus];
   const { icon: statusIcon, title: statusTitle } = STATUS_ICON_MAP[pathStatus];
-  const dropdownVisible = showDropdown && value.startsWith('/');
+  const dropdownVisible = !readOnly && showDropdown && value.startsWith('/');
 
   return (
     <div className="directory-picker">
@@ -298,9 +299,10 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
           type="text"
           className={`${className} ${statusClass}`}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onKeyDown={handleKeyDown}
-          onFocus={handleFocus}
+          readOnly={readOnly}
+          onChange={(e) => { if (!readOnly) onChange(e.target.value); }}
+          onKeyDown={readOnly ? undefined : handleKeyDown}
+          onFocus={readOnly ? undefined : handleFocus}
           onBlur={handleBlur}
           placeholder={placeholder}
           autoComplete="off"
@@ -373,7 +375,7 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
       <p id={validationMessageId} className="directory-picker-error" aria-live="polite">
         {pathValidation.status === 'invalid' && pathValidation.message}
       </p>
-      {recentPaths.length > 0 && (
+      {!readOnly && recentPaths.length > 0 && (
         <div className="directory-picker-recent">
           <button
             ref={recentButtonRef}

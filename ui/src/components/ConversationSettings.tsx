@@ -76,6 +76,7 @@ export function ConversationSettings({
         <div className="new-conversation-status">Using cached default branch while the remote is unavailable.</div>
       )}
       <SettingsFields
+        projectDirectory={projectWorkspace}
         cwd={cwd}
         setCwd={setCwd}
         onDirStatusChange={onDirStatusChange}

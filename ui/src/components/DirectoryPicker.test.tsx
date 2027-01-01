@@ -21,6 +21,22 @@ describe('DirectoryPicker validation', () => {
     vi.useRealTimers();
   });
 
+  it('validates a read-only Project checkout without offering directory changes', async () => {
+    vi.mocked(api.validateCwd).mockResolvedValue({ valid: true, is_git: true });
+    const onChange = vi.fn();
+    const onStatusChange = vi.fn();
+    render(<DirectoryPicker value="/project" onChange={onChange} onStatusChange={onStatusChange} recentPaths={['/ordinary']} readOnly />);
+    const input = screen.getByDisplayValue('/project');
+    expect(input).toHaveAttribute('readonly');
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '/other' } });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Choose recent location/)).not.toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(api.validateCwd).toHaveBeenCalledWith('/project');
+    expect(onStatusChange).toHaveBeenCalledWith('exists');
+  });
+
   it('ignores stale validation responses after cwd changes', async () => {
     let resolveOld: (value: { valid: boolean; is_git: boolean }) => void = () => undefined;
     let resolveNew: (value: { valid: boolean; is_git: boolean }) => void = () => undefined;
