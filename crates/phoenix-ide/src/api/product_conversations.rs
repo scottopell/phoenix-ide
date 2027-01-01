@@ -674,7 +674,11 @@ pub async fn list_product_conversation_creations(
             images: job.intent.images,
             updated_at: job.updated_at.to_rfc3339(),
             last_error: job.last_error,
-            allowed_actions: creation_allowed_actions(&job.status, job.delivery_retryable),
+            allowed_actions: creation_allowed_actions_for_job(
+                &job.status,
+                job.delivery_retryable,
+                job.has_supplied_preparation,
+            ),
         })
         .collect();
     Ok(Json(ProductConversationCreationRecoveryResponse {
@@ -1111,6 +1115,20 @@ fn decode_recovery_cursor(cursor: &str) -> Result<(i64, String), AppError> {
     Ok((updated_at, request_id.to_string()))
 }
 
+fn creation_allowed_actions_for_job(
+    status: &str,
+    delivery_retryable: bool,
+    has_supplied_preparation: bool,
+) -> Vec<ProductConversationCreationAllowedActionView> {
+    let mut actions = creation_allowed_actions(status, delivery_retryable);
+    if has_supplied_preparation {
+        actions.retain(|action| {
+            !matches!(action, ProductConversationCreationAllowedActionView::Delete)
+        });
+    }
+    actions
+}
+
 pub(super) fn creation_allowed_actions(
     status: &str,
     delivery_retryable: bool,
@@ -1143,7 +1161,33 @@ pub(super) fn creation_allowed_actions(
 
 #[cfg(test)]
 mod creation_allowed_actions_tests {
-    use super::{creation_allowed_actions, ProductConversationCreationAllowedActionView};
+    use super::{
+        creation_allowed_actions, creation_allowed_actions_for_job,
+        ProductConversationCreationAllowedActionView,
+    };
+
+    #[test]
+    fn retained_supplied_preparation_never_offers_delete() {
+        for status in [
+            "accepted",
+            "claimed",
+            "retry_scheduled",
+            "failed",
+            "cancelled",
+            "cancelling",
+            "cleanup_ambiguous",
+        ] {
+            assert!(!creation_allowed_actions_for_job(status, false, true)
+                .iter()
+                .any(|action| matches!(
+                    action,
+                    ProductConversationCreationAllowedActionView::Delete
+                )));
+        }
+        assert!(creation_allowed_actions_for_job("cancelled", false, false)
+            .iter()
+            .any(|action| matches!(action, ProductConversationCreationAllowedActionView::Delete)));
+    }
 
     #[test]
     fn permanent_delivery_failure_has_no_backend_recovery_actions() {

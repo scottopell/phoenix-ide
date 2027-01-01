@@ -619,6 +619,7 @@ pub struct ProductCreationRecoveryJobRecord {
     pub request_id: String,
     pub status: String,
     pub delivery_retryable: bool,
+    pub has_supplied_preparation: bool,
     pub intent: ProductCreationIntent,
     pub published_product_conversation_id: Option<String>,
     pub updated_at: DateTime<Utc>,
@@ -4057,6 +4058,7 @@ impl Database {
         sqlx::query(
             "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, workspace, llm_language, status,
                     published_product_id, updated_at_unix_micros, last_error,
+                    EXISTS(SELECT 1 FROM project_supplied_preparations s WHERE s.request_id=j.request_id) AS has_supplied_preparation,
                     CASE WHEN j.status = 'delivery_failed' AND j.objective_origin <> 'federated_conversation'
                     AND NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id AND m.delivery_claim_state = 'ambiguous')
                AND (?3 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id))
@@ -4106,6 +4108,7 @@ impl Database {
                 request_id: row.try_get("request_id")?,
                 status: row.try_get("status")?,
                 delivery_retryable: row.try_get("delivery_retryable")?,
+                has_supplied_preparation: row.try_get("has_supplied_preparation")?,
                 published_product_conversation_id: row.try_get("published_product_id")?,
                 intent: ProductCreationIntent {
                     cwd: row.try_get("cwd")?,
@@ -4705,6 +4708,12 @@ impl Database {
         .bind(request_id)
         .execute(&mut *tx)
         .await?;
+        crate::list_write::query(
+            "UPDATE product_creation_jobs SET status = 'cleanup_ambiguous', last_error = 'supplied Project preparation retained; manual custody review required' WHERE request_id = ?1 AND status = 'cancelling' AND EXISTS (SELECT 1 FROM project_supplied_preparations s WHERE s.request_id = product_creation_jobs.request_id)",
+        )
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -4721,6 +4730,7 @@ impl Database {
              WHERE request_id = ?1
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_supplied_preparations s WHERE s.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
@@ -4745,6 +4755,7 @@ impl Database {
              WHERE request_id = ?1 AND claim_generation = ?3
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_supplied_preparations s WHERE s.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
@@ -4807,6 +4818,7 @@ impl Database {
                AND status IN ('cancelling', 'deletion_pending')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id)
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_supplied_preparations s WHERE s.request_id = j.request_id)
                AND (EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = j.request_id)
                     OR NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = j.request_id))
              ORDER BY updated_at_unix_micros, request_id
@@ -5245,6 +5257,7 @@ impl Database {
                AND cleanup_lease_until_unix_micros > ?6
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_supplied_preparations s WHERE s.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )

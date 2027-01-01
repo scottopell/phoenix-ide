@@ -13445,6 +13445,71 @@ async fn supplied_project_browser_journey(two: bool) {
         remaining.contains("supplied-restarted-tools"),
         "{remaining}"
     );
+    state.runtime.external_effect_shutdown().cancel();
+    let recovery_roots = vec![phoenix_db::ProjectBlueprintRoot {
+        kind: phoenix_db::ProjectRootKind::GitCheckout,
+        location: first.to_string_lossy().into_owned(),
+    }];
+    db.insert_project_blueprint("recovery-control", "Recovery control", &recovery_roots)
+        .await
+        .unwrap();
+    let blueprint = db
+        .get_project_blueprint("recovery-control")
+        .await
+        .unwrap()
+        .unwrap();
+    let capture =
+        phoenix_db::project_root_observation::validate_project_capture(&blueprint).unwrap();
+    let expected = vec![(
+        "git_checkout".to_owned(),
+        first.to_string_lossy().into_owned(),
+    )];
+    let intent = phoenix_db::ProductCreationIntent {
+        cwd: first.to_string_lossy().into_owned(),
+        objective: "preserve this objective".into(),
+        origin: phoenix_db::ProductCreationOrigin::UserApi,
+        model: None,
+        effort: None,
+        access_plan: None,
+        workspace: phoenix_db::ProductCreationWorkspace::UseThisCheckout,
+        llm_language: phoenix_core::domain::llm_types::LlmLanguage::Caveman,
+        images: Vec::new(),
+    };
+    db.accept_managed_project_member_classified(
+        "cancelled-direct-control",
+        "recovery-control",
+        &expected,
+        Some(&capture),
+        |_| Ok(intent),
+    )
+    .await
+    .established()
+    .unwrap()
+    .unwrap();
+    assert!(db
+        .cancel_product_creation("cancelled-direct-control", phoenix_time::utc_now())
+        .await
+        .unwrap());
+    let recovery_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ManagedJourneyLlm::default()),
+    );
+    let association = super::get_creation_managed_association(
+        axum::extract::State(recovery_state),
+        axum::extract::Path("cancelled-direct-control".to_owned()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(association.0["destination"], "managed");
+    assert_eq!(
+        db.get_product_creation_job("cancelled-direct-control")
+            .await
+            .unwrap()
+            .unwrap()
+            .intent
+            .objective,
+        "preserve this objective"
+    );
     println!("{remaining}");
     state.runtime.external_effect_shutdown().cancel();
     server.abort();

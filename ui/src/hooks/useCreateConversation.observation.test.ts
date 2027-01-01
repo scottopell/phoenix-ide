@@ -769,8 +769,8 @@ describe('exact-request creation observation', () => {
     expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Another tab draft');
   });
 
-  it('observes a paused request without automatically posting after a 404 and retains it after a retry rejection', async () => {
-    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+  it('retries the exact supplied Project request and captured roots after a 404', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1', workspace: 'use_this_checkout' as const };
     const expectedRoots: [string, string][] = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
     seedStoredCreation('request-1', { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots, guidance: 'Restore first' });
     apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
@@ -784,6 +784,7 @@ describe('exact-request creation observation', () => {
     expect(hook.result.current.canSend).toBe(false);
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+    expect(apiMock.createProductConversation).toHaveBeenCalledWith(request, 'project-1', expectedRoots);
   });
 
   it('retains the durable original request if saving missing-root guidance fails', async () => {

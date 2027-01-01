@@ -8145,6 +8145,26 @@ mod product_creation_delivery_replay_tests {
                 images: Vec::new(),
                 workspace: crate::db::ProductCreationWorkspace::UseThisCheckout,
             };
+            let control_id = format!("preparation-control-{root_count}-{uncertain_exists}");
+            db.accept_managed_project_member_classified(
+                &control_id,
+                "p",
+                &expected_roots,
+                Some(&capture),
+                |_| Ok(intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+            assert!(db
+                .cancel_product_creation(&control_id, phoenix_time::utc_now())
+                .await
+                .unwrap());
+            assert!(db
+                .request_product_creation_deletion(&control_id, phoenix_time::utc_now())
+                .await
+                .unwrap());
             db.accept_managed_project_member_classified(
                 &request_id,
                 "p",
@@ -8209,7 +8229,20 @@ mod product_creation_delivery_replay_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(result.status, "cleanup_ambiguous");
-            assert!(result.last_error.unwrap().contains("cannot safely retry"));
+            assert!(result
+                .last_error
+                .as_ref()
+                .unwrap()
+                .contains("cannot safely retry"));
+            let before = sqlx::query_as::<_, (String, i64, Option<String>, Option<i64>)>("SELECT status,claim_generation,last_error,deletion_requested_at_unix_micros FROM product_creation_jobs WHERE request_id=?1")
+                .bind(&request_id).fetch_one(db.pool()).await.unwrap();
+            assert!(!db
+                .request_product_creation_deletion(&request_id, phoenix_time::utc_now())
+                .await
+                .unwrap());
+            let after = sqlx::query_as::<_, (String, i64, Option<String>, Option<i64>)>("SELECT status,claim_generation,last_error,deletion_requested_at_unix_micros FROM product_creation_jobs WHERE request_id=?1")
+                .bind(&request_id).fetch_one(db.pool()).await.unwrap();
+            assert_eq!(before, after);
             assert_eq!(uncertain.exists(), uncertain_exists);
             for root in &source_roots {
                 assert_eq!(
