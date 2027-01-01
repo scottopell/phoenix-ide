@@ -21,7 +21,7 @@ Anchors for that current reality include `ui/src/components/WorkActions.tsx`, `u
 | REQ-WAB-005 | RESOLVE zone suppressed in stuck phases (`error`, `recoverable_continuation_failure`) |
 | REQ-WAB-006 | View Browser is not in this bar; the browser session affordance belongs to the work scope, surfaced via the viewer slot |
 | REQ-WAB-007 | Clean up and Abandon: info-icon tooltips explain intent and the diff-snapshot/confirm difference, mode-sensitive |
-| REQ-WAB-008 | No disabled-as-status buttons; StateBar owns stable PR identity/status; no two-step toggle affordances |
+| REQ-WAB-008 | No disabled-as-status buttons; StateBar owns stable conversation phase; no two-step toggle affordances |
 | REQ-WAB-009 | Continuation mute: when continued_in_conv_id is set, RESOLVE and FINISH are suppressed and there is no primary |
 | REQ-WAB-010 | PR link verbs (Merge / Open PR) are GitHub links; Phoenix has no merge API |
 | REQ-WAB-011 | Mobile rail shows actionable PR status/freshness and expands one active PR without parallel selection state |

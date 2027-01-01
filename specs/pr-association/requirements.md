@@ -47,28 +47,12 @@ This spec does **not** own:
   disposition derivation. The `work-actions-bar` spec consumes this spec's auto-fix affordance
   result and renders it.
 
-### Surface attribution: StateBar PR identity vs. work-actions-bar auto-fix
+### Surface attribution: PR selection vs. remediation
 
-Two distinct surfaces consume this spec's PR identity, and they must not be conflated:
-
-This targeting contract uses an explicit active PR rather than a hidden singular "primary PR":
-
-- The **StateBar** and **work actions bar** must target the same explicit active PR when one is
-  selected.
-- The active PR may be **inferred** from durable branch and association facts, or **pinned** by
-  the user.
-- A compatibility primary-PR projection may exist for singular compatibility consumers, but it is
-  not the hidden authority for active multi-PR actions.
-
-- The **StateBar** renders the **PR badge / PR identity link** (`StateBarPrBadge`) — a compact
-  active-PR number and state/check summary. The link exposes the PR title in its accessible name
-  and tooltip so the full identity remains available without crowding the persistent chrome.
-- The **work actions bar** renders the **Address-CI auto-fix affordance**
-  (`WorkActions.tsx` → `PrRemediationActions`). The StateBar has no auto-fix logic.
-
-Both must target the **same** explicit active PR. The advisory freshness marker (REQ-PRA-001)
-lives next to the Address-CI action on the work actions bar, not on the StateBar PR badge, and it
-must remain an actionability cue rather than a second branch-health or status surface.
+The StateBar fallback selector and the Work Actions rail share the explicit active-PR selection
+(see REQ-WAB-012). The StateBar does not render a separate PR status badge.
+The `Address CI & comments` action and its advisory freshness marker (REQ-PRA-001) use the same
+explicit target. Freshness describes the action's review context, not branch health or PR status.
 
 ---
 
@@ -144,13 +128,13 @@ actionable PRs remain plausible, silence is safer than a wrong silent retarget.
 WHEN Phoenix renders or executes a PR-specific surface for a conversation
 THE SYSTEM SHALL require both Git-backed environment intent and an actually attached Git-backed `WorkScope` capability before exposing PR-specific status, freshness, coverage, auto-fix, or link-out behavior
 AND SHALL target the same explicit active PR across those PR-specific surfaces only when that attached `WorkScope` capability exists:
-- the StateBar PR identity and status
+- the StateBar fallback active-PR selector
 - PR-specific status and check-state reads
 - PR feedback freshness and coverage reads
 - the `Address CI & comments` / `Address feedback` action
 - any PR-specific link-out or diff surface added by sibling specs
 
-THE SYSTEM SHALL keep StateBar PR identity/status and work-actions freshness/coverage as distinct
+THE SYSTEM SHALL keep active-PR selection and Work Actions freshness/coverage as distinct
 surface roles even when they target the same PR
 
 THE SYSTEM SHALL carry complete repository-plus-PR-number identity for that target
@@ -188,16 +172,14 @@ THE SYSTEM SHALL show a compact advisory marker near the `Address CI & comments`
   carrying a count, SUCH AS `{N} new` (net-new feedback items) or `{N} edited` (baseline items
   whose content changed with no net-new items)
 
-THE SYSTEM SHALL NOT use PR feedback freshness as the StateBar branch-health signal
+THE SYSTEM SHALL NOT present PR feedback freshness as branch health
 
 THE SYSTEM SHALL NOT block Close, retirement inspection, retirement, or ordinary conversation use based on PR feedback
   freshness
 
 **Design:** Fresh review activity is useful exactly where the user asks the agent to address
 feedback — beside the Address-CI action on the work actions bar. It is not branch health, not PR
-identity, and not PR status. PR merge/state signals stay on the StateBar and sibling cleanup
-surfaces, while freshness stays an actionability cue for whether Phoenix may need fresh review
-context. It carries no lifecycle authority: it never gates Close, retirement inspection, retirement, or ordinary use.
+identity, and not PR status. Freshness is an actionability cue for whether Phoenix may need fresh review context. It carries no lifecycle authority: it never gates Close, retirement inspection, retirement, or ordinary use.
 
 ---
 
@@ -276,7 +258,7 @@ auth problem, while neither signal carries lifecycle authority.
 |----|------------------|
 | REQ-PRA-000 | Record durable settled-branch observations as candidate PR heads, retain plural PR association history by WorkScope, and model one explicit active PR distinct from compatibility singular projections. |
 | REQ-PRA-000a | Infer the active PR by latest observed actionable branch match, then only-actionable fallback, then still-valid prior inference; otherwise leave selection unset rather than silently choosing by recency. |
-| REQ-PRA-000b | Target the same explicit active PR across StateBar identity, PR status, freshness, Address-CI / Address feedback, and sibling PR-specific surfaces. |
+| REQ-PRA-000b | Target the same explicit active PR across active-PR selection, PR status, freshness, Address-CI / Address feedback, and sibling PR-specific surfaces. |
 | REQ-PRA-000c | Retain any singular primary-PR view only as a compatibility projection, never as hidden authority over an explicit active-PR selection. |
 | REQ-PRA-001 | Show a compact freshness advisory (a `{N} new` or `{N} edited` count) near Address-CI when an open active PR's feedback changed since the last agent-facing capture; never use it as branch health or as a lifecycle gate. |
 | REQ-PRA-002 | Record each successful remediation-context capture as the freshness baseline (timestamp, PR `updated_at`, stable feedback identities) for the targeted PR; classify feedback new when identities are absent from the latest baseline; show no count when no baseline exists. |

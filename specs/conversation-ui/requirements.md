@@ -392,6 +392,10 @@ AND support full keyboard navigation
 
 **REQ-CONV-010i:** A compact StateBar selection dialog SHALL remain within safe-area and viewport bounds, SHALL scroll its choices internally, SHALL provide controls at least 44 by 44 CSS pixels, SHALL prevent interaction with obscured background controls, and SHALL restore focus to its invoking control when dismissed or completed.
 
+**REQ-CONV-010j:** The ordinary desktop StateBar and expanded mobile StateBar drawer SHALL preserve conversation mode, task identity and path while omitting standalone branch names, base names, PR status badges and GitHub setup hints. The fallback active-PR selector SHALL remain available as specified by REQ-WAB-012.
+
+**REQ-CONV-010k:** WHILE Ember monitors an ordinary conversation, the desktop StateBar and expanded mobile StateBar drawer SHALL link to Ember independently of Git and PR status.
+
 **Rationale:** Phoenix serves both mobile (on-the-go monitoring) and desktop (primary development) use cases. Each viewport size gets optimized layout rather than one-size-fits-all responsive scaling.
 
 ---
