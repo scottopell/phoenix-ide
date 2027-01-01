@@ -1539,21 +1539,78 @@ describe('exact-request creation observation', () => {
     expect(reloaded.result.current.canSend).toBe(false);
   });
 
-  it('retains the durable request if persisting a rejection fails', async () => {
-    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
+  it('keeps a rejected managed request actionable through 404 and repeated pause write failures', async () => {
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
     apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Admission failed', 400));
     creationStoreMock.storeProductCreationRequest
       .mockImplementationOnce(async (stored: { request: { request_id: string } }) => {
         creationStoreState.records.set(stored.request.request_id, stored);
       })
-      .mockRejectedValueOnce(new Error('storage unavailable'));
+      .mockRejectedValue(new Error('storage unavailable'));
     const hook = mountCreation();
     await prepareCreation(hook);
     act(() => hook.result.current.selectManagedProject({ id: 'project-1', name: 'Project', checkout_one: '/checkout', checkout_two: null, shared_folder: null }));
-    await act(async () => { await hook.result.current.handleSend(); });
+    await act(async () => { await hook.result.current.handleSend(); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(apiMock.getProductConversationCreation).toHaveBeenCalled();
     expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
     expect(storedCreation()).toMatchObject({ kind: 'paused', request: { objective: 'Create the original objective' } });
     expect(hook.result.current.error).toContain('Unable to preserve the rejected Project request');
+    expect(hook.result.current.creating).toBe(false);
+    expect(hook.result.current.savedSubmissionReadOnly).toBe(true);
+    act(() => hook.result.current.backFromSavedSubmission());
+    expect(hook.result.current.activeCreationRequestId).toBeNull();
+    expect(creationStoreState.records.get('request-1')).toMatchObject({ kind: 'paused' });
+    expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the ordinary directory and draft across managed Start over, rejection, Back and reload', async () => {
+    localStorage.setItem('phoenix-last-cwd', '/ordinary');
+    localStorage.setItem('phoenix-new-conversation-draft', 'Unrelated draft');
+    vi.mocked(generateUUID).mockReturnValue('request-2');
+    seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    apiMock.creationRecoveryDestination.mockResolvedValue('managed');
+    apiMock.getProductConversationCreation.mockResolvedValue(failed);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    act(() => hook.result.current.startOverFromCreation('request-1', {
+      cwd: '/old-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
+    }));
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    act(() => hook.result.current.selectManagedProject({ id: 'new', name: 'New', checkout_one: '/new', checkout_two: null, shared_folder: null }));
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Rejected', 400));
+    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
+    await act(async () => { await hook.result.current.handleSend(); });
+    act(() => hook.result.current.backFromSavedSubmission());
+    hook.unmount();
+    const reloaded = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(reloaded.result.current.cwd).toBe('/ordinary');
+    expect(reloaded.result.current.draft).toBe('Unrelated draft');
+    expect(reloaded.result.current.workspace).toBe('managed_worktree');
+    await act(async () => { reloaded.result.current.setDirStatus('exists'); await reloaded.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: '/ordinary', objective: 'Unrelated draft' }));
+    expect(apiMock.createProductConversation.mock.calls.at(-1)?.[0]).not.toHaveProperty('workspace');
+  });
+
+  it('clears an invalidated recovery Project on Back so the ordinary draft can send', async () => {
+    localStorage.setItem('phoenix-last-cwd', '/ordinary');
+    localStorage.setItem('phoenix-new-conversation-draft', 'Unrelated draft');
+    const ready = { version: 3, kind: 'recovery-ready', request: { request_id: 'original', cwd: '/old', objective: 'Saved', model: 'model-1' }, managedProjectId: 'old', expectedRoots: [['git_checkout', '/old']], guidance: 'Missing', successorRequestId: 'successor' };
+    seedStoredCreation('successor', ready);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    act(() => {
+      hook.result.current.selectManagedProject({ id: 'new', name: 'New', checkout_one: '/new', checkout_two: null, shared_folder: null });
+      hook.result.current.setWorkspace('use_this_checkout');
+      hook.result.current.invalidateManagedProject();
+      hook.result.current.setDirStatus('exists');
+    });
+    act(() => hook.result.current.backFromSavedSubmission());
+    expect(hook.result.current.canSend).toBe(true);
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/ordinary', objective: 'Unrelated draft' }));
+    expect(apiMock.createProductConversation.mock.calls.at(-1)?.[0]).not.toHaveProperty('workspace');
   });
 
   it.each(['failed', 'cancelled'] as const)('permits another managed Start over after retry %s and reload', async (kind) => {

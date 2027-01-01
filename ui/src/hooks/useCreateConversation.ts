@@ -322,6 +322,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     activeRequestRef.current = null;
     setSavedRequest(null);
     setManagedProject(null);
+    setManagedSelectionStale(false);
     setSelectedWorkspace('managed_worktree');
     setRecoverySelectionVersion(version => version + 1);
     selectedRecoveryId.current = null;
@@ -396,7 +397,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
           } catch (storageError) {
             if (!isCurrent()) return;
             setObservedRequest(uncertain);
-            setCreating(true);
+            setSavedRequest(uncertain.request);
+            setCreating(false);
             setError(`Unable to preserve the rejected Project request for reload; this exact request remains active. ${storageError instanceof Error ? storageError.message : ''}`);
           }
           return;
@@ -536,7 +538,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
                 setCreating(false);
                 setError(paused.guidance);
               } catch (storageError) {
-                if (isCurrent()) setError(`Unable to save the original request for recovery. ${storageError instanceof Error ? storageError.message : ''}`);
+                if (isCurrent()) setError(previous => previous ?? `Unable to save the original request for recovery. ${storageError instanceof Error ? storageError.message : ''}`);
               }
             } else {
               await submitCreationRequest(active);
@@ -612,6 +614,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     setCreationObservation(null);
     setCreating(false);
     setManagedProject(null);
+    setManagedSelectionStale(false);
     setSelectedWorkspace('managed_worktree');
     selectedRecoveryId.current = null;
     setRecoverySelectionRequired(readManagedRecoveryDraft() !== null);
@@ -878,7 +881,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setManagedSelectionStale(false);
         setRecoverySelectionRequired(destination === 'managed');
         setRecoverySelectionVersion((version) => version + 1);
-        setCwd(creation.cwd);
+        if (destination === 'ordinary') setCwd(creation.cwd);
         setSelectedWorkspace('managed_worktree');
         setDraft(recoveryObjective);
         setImages(creation.images ?? []);
