@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod browser_files;
+
 use super::{get, AppState, Json, RecordedRouter, State, StatusCode};
 use crate::api::auth::OwnerAuthenticated;
 use phoenix_db::{ProjectBlueprint, ProjectBlueprintRoot, ProjectRootKind};
@@ -56,7 +59,13 @@ fn enabled() -> Result<(), StatusCode> {
 }
 
 pub(super) fn routes() -> RecordedRouter<AppState> {
-    RecordedRouter::new()
+    let router = RecordedRouter::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let router = router.route(
+        "/api/managed-projects/members/{id}/files",
+        get(browser_files::browse),
+    );
+    router
         .route("/api/managed-projects", get(list).post(save))
         .route("/api/managed-projects/member-groups", get(member_groups))
         .route(

@@ -17,6 +17,7 @@ import { workScopeLiveCount } from '../workScopeHelpers';
 import { useFileExplorer } from '../../hooks/useFileExplorer';
 import type { SkillEntry, TaskEntry, WorkScopeInventory } from '../../api';
 import './FileExplorerPanel.css';
+import { ProjectFiles } from './ProjectFiles';
 import { ORDINARY_GROUNDING, type GroundingContext } from './groundingContext';
 
 interface Props {
@@ -82,7 +83,9 @@ export function FileExplorerPanel({ collapsed, onToggle, rootPath, conversationI
   const currentTaskId = extractTaskId(branchName);
   const workScopeCount = useSeededLiveCount(grounding.kind === 'ordinary' ? workScopeKey : undefined, grounding.kind === 'ordinary' ? conversationId : undefined, grounding.kind === 'ordinary' ? liveWorkScope : undefined);
   const liveAttentionCount = liveWorkScope ? workScopeLiveCount(liveWorkScope) : workScopeCount;
-  const hasFileRoot = !!rootPath;
+  const projectMember = grounding.kind === 'project_member' ? grounding.memberId : null;
+  const projectScoped = projectMember !== null || grounding.kind === 'project_unavailable';
+  const hasFileRoot = (!projectScoped && !!rootPath) || projectMember !== null;
   const projectName = rootPath ? (rootPath.split('/').filter(Boolean).slice(-1)[0] || rootPath) : 'Read-only';
 
   const handleFileSelect = useCallback((filePath: string, rootDir: string) => {
@@ -155,8 +158,8 @@ export function FileExplorerPanel({ collapsed, onToggle, rootPath, conversationI
         <button className="fe-toggle" onClick={onToggle} title="Collapse grounding panel" aria-label="Collapse grounding panel">&#9666;</button>
         <div className="fe-title-stack">
           <span className="fe-title">Grounding</span>
-          <span className="fe-subtitle" title={rootPath ?? undefined}>
-            {rootPath ? projectName : 'Read-only history'}
+          <span className="fe-subtitle" title={projectScoped ? undefined : rootPath ?? undefined}>
+            {projectScoped ? 'Project files · read-only' : rootPath ? projectName : 'Read-only history'}
           </span>
         </div>
         {hasFileRoot && (
@@ -165,7 +168,13 @@ export function FileExplorerPanel({ collapsed, onToggle, rootPath, conversationI
       </div>
       {detailViewer || (
         <>
-          {rootPath && (
+          {projectMember ? (
+            <div className="fe-tree-scroll">
+              <ProjectFiles key={`${projectMember}:${refreshKey}`} memberId={projectMember} />
+            </div>
+          ) : grounding.kind === 'project_unavailable' ? (
+            <p role="status">Project files unavailable.</p>
+          ) : rootPath && (
             <div className="fe-tree-scroll">
               <FileTree
                 key={`${conversationId ?? ''}\0${rootPath}`}

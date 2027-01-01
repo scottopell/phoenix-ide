@@ -2,7 +2,7 @@ import { useCoordinatorQuestionFeed } from '../coordinator/coordinatorQuestions'
 import { useReminderDueNotifications } from '../reminders/useReminderDueNotifications';
 import { useDesktopRouteOwner } from './useDesktopRouteOwner';
 import { extractProductRouteReference, isCoordinatorRoute } from '../desktopRouteReference';
-import { conversationGroundingContext } from './FileExplorer/groundingContext';
+import { conversationGroundingContext, gateProjectGrounding } from './FileExplorer/groundingContext';
 import { useLocation } from 'react-router-dom';
 import { lazy, Suspense, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useState } from 'react';
 import {
@@ -234,7 +234,6 @@ export function DesktopLayout({ children }: DesktopLayoutProps) {
   const sidebarActiveIdentity = productConversationId ?? activeSlug;
   const activeConversation = useConversationSnapshot(activeSlug);
   const activeConversationId = activeConversation?.id;
-  const grounding = conversationGroundingContext(activeConversation, globalMatch !== null);
 
   useEffect(() => {
     setActiveNotificationConversationSlug(activeSlug);
@@ -255,6 +254,11 @@ export function DesktopLayout({ children }: DesktopLayoutProps) {
 
   const activeConversationReadOnly = activeConversation !== null
     && (readinessConversationId !== activeConversation.id || !confirmedLive);
+  const grounding = gateProjectGrounding(conversationGroundingContext(activeConversation, globalMatch !== null), {
+    conversationId: readinessConversationId ?? null,
+    confirmedLive: confirmedLive && activeConversation?.archived !== true
+      && !new URLSearchParams(location.search).has('source_transcript'),
+  });
   const effectiveCwd = activeConversationReadOnly
     ? null
     : (activeConversation?.worktree_path ?? activeConversation?.cwd ?? null);
@@ -319,7 +323,7 @@ export function DesktopLayout({ children }: DesktopLayoutProps) {
           <FileExplorerPanel
             collapsed={fileExplorerPane.collapsed}
             onToggle={() => fileExplorerPane.setCollapsed(!fileExplorerPane.collapsed)}
-            rootPath={effectiveCwd}
+            rootPath={grounding.kind === 'project_member' || grounding.kind === 'project_unavailable' ? null : effectiveCwd}
             grounding={grounding}
             conversationId={activeConversation?.id}
             showToast={showSuccess}

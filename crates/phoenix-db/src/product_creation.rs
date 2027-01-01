@@ -71,6 +71,62 @@ fn unix_micros_to_datetime(value: i64) -> Result<DateTime<Utc>, sqlx::Error> {
 }
 
 #[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProjectBrowserRoot {
+    pub ordinal: i64,
+    pub label: String,
+    pub path: std::path::PathBuf,
+    pub identity: String,
+    pub git_checkout: bool,
+}
+
+#[cfg(unix)]
+impl ProjectBrowserRoot {
+    fn new(
+        ordinal: i64,
+        name_from: &std::path::Path,
+        path: std::path::PathBuf,
+        identity: String,
+        shared: bool,
+    ) -> Self {
+        let name = name_from
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.contains(['/', '\\']) && !name.chars().any(char::is_control))
+            .unwrap_or("Directory");
+        let kind = if shared { "Shared" } else { "Checkout" };
+        Self {
+            ordinal,
+            label: format!("{kind} {} · {name}", ordinal + 1),
+            path,
+            identity,
+            git_checkout: !shared,
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn project_browser_labels_disambiguate_equal_basenames() {
+    use std::path::Path;
+    let root = |ordinal, path: &str, shared| {
+        ProjectBrowserRoot::new(ordinal, Path::new(path), path.into(), "1:2".into(), shared)
+    };
+    assert_eq!(
+        root(0, "/one/checkout", false).label,
+        "Checkout 1 · checkout"
+    );
+    assert_eq!(
+        root(1, "/two/checkout", false).label,
+        "Checkout 2 · checkout"
+    );
+    assert_eq!(
+        root(2, "/three/checkout", true).label,
+        "Shared 3 · checkout"
+    );
+}
+
+#[cfg(unix)]
 #[derive(Debug)]
 pub enum ManagedProjectRoot {
     Checkout {

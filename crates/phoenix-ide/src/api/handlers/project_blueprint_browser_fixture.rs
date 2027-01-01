@@ -11019,6 +11019,11 @@ async fn managed_project_real_browser_first_response() {
         db.clone(),
         provider.clone(),
     );
+    state.runtime_env = std::sync::Arc::new(
+        phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
+            &root.join("explorer-private-runtime"),
+        ),
+    );
     crate::api::federation::gate::enable_test_federation(&mut state);
     eprintln!("managed journey: start creation worker");
     phoenix_time::timer::timeout(
@@ -11796,6 +11801,11 @@ async fn managed_single_project_real_browser() {
     let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
     let mut state =
         super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
+    state.runtime_env = std::sync::Arc::new(
+        phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
+            &root.join("explorer-private-runtime"),
+        ),
+    );
     crate::api::federation::gate::enable_test_federation(&mut state);
     state.runtime.start_creation_worker().await.unwrap();
     state.runtime.start_direct_turn_worker().await.unwrap();
@@ -13262,6 +13272,11 @@ async fn supplied_project_browser_journey(two: bool) {
     });
     let mut state =
         super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
+    state.runtime_env = std::sync::Arc::new(
+        phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
+            &root.join("explorer-private-runtime"),
+        ),
+    );
     crate::api::federation::gate::enable_test_federation(&mut state);
     state.runtime.start_creation_worker().await.unwrap();
     state.runtime.start_direct_turn_worker().await.unwrap();
@@ -13408,6 +13423,11 @@ async fn supplied_project_browser_journey(two: bool) {
     });
     let mut state =
         super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
+    state.runtime_env = std::sync::Arc::new(
+        phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
+            &root.join("explorer-private-runtime"),
+        ),
+    );
     crate::api::federation::gate::enable_test_federation(&mut state);
     state.runtime.start_creation_worker().await.unwrap();
     state.runtime.start_direct_turn_worker().await.unwrap();
@@ -13441,6 +13461,13 @@ async fn supplied_project_browser_journey(two: bool) {
         status.success(),
         "supplied browser failed: {status}; {remaining}"
     );
+    let restarted_browser = remaining
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|marker| marker["phase"] == "supplied-restarted-browser-files")
+        .expect("supplied post-restart browser files marker");
+    assert_eq!(restarted_browser["shape"], if two { 2 } else { 1 });
+    assert_eq!(restarted_browser["liveShared"], two);
     assert!(
         remaining.contains("supplied-restarted-tools"),
         "{remaining}"
@@ -13511,6 +13538,37 @@ async fn supplied_project_browser_journey(two: bool) {
         "preserve this objective"
     );
     println!("{remaining}");
+    let files_url = format!("http://{address}/api/managed-projects/members/{runtime_id}/files");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let roots = || {
+        client
+            .get(&files_url)
+            .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+            .send()
+    };
+    assert_eq!(roots().await.unwrap().status(), reqwest::StatusCode::OK);
+    if two {
+        // This database belongs only to the disposable fixture. Do not invoke operational Close.
+        let updated = sqlx::query(
+            "UPDATE work_scopes SET lifecycle='retired', retired_at=?1, updated_at=?1, retired_reason='browser fixture'
+             WHERE id=(SELECT work_scope_id FROM conversations WHERE id=?2) AND lifecycle='active'",
+        )
+        .bind(phoenix_time::utc_now().to_rfc3339())
+        .bind(&runtime_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+    } else {
+        state
+            .runtime
+            .signal_fatal_local_authority("project_browser_fixture");
+        assert!(state.runtime.local_authority_is_closed());
+    }
+    assert_eq!(
+        roots().await.unwrap().status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
     state.runtime.external_effect_shutdown().cancel();
     server.abort();
 }
