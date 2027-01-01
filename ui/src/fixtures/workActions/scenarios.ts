@@ -89,7 +89,7 @@ const byId: Record<WorkActionsScenarioId, Omit<WorkActionsScenario, 'id' | 'titl
     prState: ready(openPr({ display_state: 'merged', state: 'MERGED', check_state: 'passing' })),
   },
   'no-pr-dirty-review': {
-    description: 'No PR and local dirty work routes to View Diff before cleanup.',
+    description: 'No PR and local dirty work keeps cleanup unavailable.',
     convModeLabel: 'Work',
     phaseType: 'idle',
     continuedInConvId: null,

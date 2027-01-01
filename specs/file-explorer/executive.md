@@ -2,11 +2,11 @@
 
 ## Requirements Summary
 
-The desktop File Explorer Panel and mobile file browser show the conversation's working directory with expandable folders and clickable files. File selection opens the prose reader inline on desktop and as an overlay on mobile. Both surfaces offer a standalone Workspace Diff action when supported, without requesting or displaying Git status.
+The desktop File Explorer Panel and mobile file browser show the conversation's working directory with expandable folders and clickable files. File selection opens the prose reader inline on desktop and as an overlay on mobile. Neither surface requests or displays Git status.
 
 ## Technical Summary
 
-`FileExplorerPanel` and `FileBrowserOverlay` share `FileTree`, which owns visible-page file refresh. Both use the existing viewer-slot command to open Workspace Diff. The file root remains conversation/WorkScope-scoped; hidden `GitRepository` is not a file-browser grouping.
+`FileExplorerPanel` and `FileBrowserOverlay` share `FileTree`, which owns visible-page file refresh. The file root remains conversation/WorkScope-scoped; hidden `GitRepository` is not a file-browser grouping.
 
 ## Status Summary
 
@@ -23,7 +23,7 @@ The desktop File Explorer Panel and mobile file browser show the conversation's 
 | **REQ-FE-009:** Visual Feedback | ✅ Complete | Active file highlight + loading spinners |
 | **REQ-FE-010:** Mobile File Browser Overlay | ✅ Complete | FileBrowserOverlay hosts FileTree |
 | **REQ-FE-011:** Context Menu, Drag-and-Drop, Keyboard Nav | ✅ Complete | FileTreeContextMenu + custom drag type + focus scope |
-| **REQ-FE-013:** File Browsing Independent of Git Status | ✅ Implemented | File lists refresh without a Git status request; Workspace Diff remains capability-gated on desktop and mobile |
+| **REQ-FE-013:** File Browsing Independent of Git Status | ✅ Implemented | File lists refresh without a Git status request |
 | **REQ-PROJ-038:** Show the Live Worktree Checkout in Diff Review | ✅ Complete | Rehomed immutable ID; diff review reads the live checkout instead of legacy persisted branch assumptions |
 
 **Progress:** 13 of 13 complete

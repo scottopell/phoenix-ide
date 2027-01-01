@@ -405,7 +405,7 @@ describe('idle terminal dispositions', () => {
     expect(d.note?.kind).toBe('no_pr_dirty');
   });
 
-  it('no PR, dirty uncommitted work → View Diff primary, cleanup hidden', () => {
+  it('no PR, dirty uncommitted work → review guidance, cleanup hidden', () => {
     const d = deriveWorkDisposition(input({
       prStatus: notFound('fresh'),
       workChange: { kind: 'dirty_needs_review', reason: 'uncommitted_changes' },
@@ -417,14 +417,14 @@ describe('idle terminal dispositions', () => {
     expect(d.note?.text).toContain('Uncommitted changes');
   });
 
-  it('no PR, branch not pushed → View Diff primary and push/PR note', () => {
+  it('no PR, branch not pushed → local review and push/PR guidance', () => {
     const d = deriveWorkDisposition(input({
       prStatus: notFound('fresh'),
       workChange: { kind: 'dirty_needs_review', reason: 'branch_not_pushed' },
     }));
     expect(d.primary).toBe('review');
     expect(d.showCleanUp).toBe(false);
-    expect(d.note?.text).toContain('push and open a PR');
+    expect(d.note?.text).toContain('Review the changes locally, then push and open a PR.');
   });
 
   it('no PR, work-change loading or unavailable → no cleanup hero', () => {
@@ -436,7 +436,7 @@ describe('idle terminal dispositions', () => {
     }
   });
 
-  it('no prStatus at all (not loading) → View Diff primary until work-change state is known', () => {
+  it('no prStatus at all (not loading) → review guidance until work-change state is known', () => {
     const d = deriveWorkDisposition(input({ prStatus: null, workChange: null }));
     expect(d.primary).toBe('review');
     expect(d.showCleanUp).toBe(false);

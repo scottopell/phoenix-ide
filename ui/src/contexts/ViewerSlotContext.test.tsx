@@ -201,18 +201,13 @@ describe('ViewerSlot — reader navigation identity', () => {
 });
 
 describe('ViewerSlot — open/close transitions', () => {
-  it('opens prose, diff, and browser, and closes back to none', () => {
+  it('opens prose and browser, and closes back to none', () => {
     const h = renderSlot();
     expect(h.get().slot.kind).toBe('none');
 
     act(() => { h.get().openProse('/repo/a.ts', '/repo'); });
     expect(h.get().slot.kind).toBe('prose');
     expect(h.search()).toContain('viewer=prose');
-
-    act(() => { h.get().openDiff('pane'); });
-    expect(h.get().slot).toEqual({ kind: 'diff', presentation: 'pane', target: 'workspace' });
-    expect(h.search()).toContain('viewer=diff');
-    expect(h.search()).toContain('presentation=pane');
 
     act(() => { h.get().openBrowser(); });
     expect(h.get().slot.kind).toBe('browser');
@@ -290,22 +285,22 @@ describe('ViewerSlot — inspect kind (REQ-PINSP-007)', () => {
 });
 
 describe('ViewerSlot — structural single-slot mutex', () => {
-  it('opening diff while prose is open removes the file/root params', () => {
+  it('opening browser while prose is open removes the file/root params', () => {
     const h = renderSlot();
     act(() => { h.get().openProse('/repo/a.ts', '/repo'); });
     expect(h.search()).toContain('file=');
 
-    act(() => { h.get().openDiffFullscreen(); });
-    expect(h.get().slot).toEqual({ kind: 'diff', presentation: 'fullscreen', target: 'workspace' });
-    expect(h.search()).toContain('viewer=diff');
-    expect(h.search()).toContain('presentation=fullscreen');
+    act(() => { h.get().openBrowser(); });
+    expect(h.get().slot).toEqual({ kind: 'browser' });
+    expect(h.search()).toContain('viewer=browser');
+    expect(h.search()).not.toContain('presentation=');
     expect(h.search()).not.toContain('file=');
     expect(h.search()).not.toContain('root=');
   });
 
-  it('opening prose while diff is open sets the file/root params', () => {
+  it('opening prose while browser is open sets the file/root params', () => {
     const h = renderSlot();
-    act(() => { h.get().openDiff('pane'); });
+    act(() => { h.get().openBrowser(); });
     act(() => { h.get().openProse('/repo/b.ts', '/repo'); });
     expect(h.get().slot.kind).toBe('prose');
     expect(h.search()).toContain('viewer=prose');
@@ -344,37 +339,21 @@ describe('ViewerSlot — malformed URL normalization (REQ-VS-012)', () => {
     expect(h.search()).not.toContain('viewer=');
   });
 
-  it('parses fullscreen diff URLs and normalizes missing diff presentation to none', async () => {
-    const fullscreen = renderSlot('/c/conv-A?viewer=diff&presentation=fullscreen');
-    expect(fullscreen.get().slot).toEqual({ kind: 'diff', presentation: 'fullscreen', target: 'workspace' });
-
-    const malformed = renderSlot('/c/conv-A?viewer=diff');
-    expect(malformed.get().slot.kind).toBe('none');
-    await waitFor(() => {
-      expect(malformed.search()).not.toContain('viewer=');
-      expect(malformed.search()).not.toContain('presentation=');
-    });
-  });
-
-  it('parses active PR diff URLs and writes diff target explicitly', () => {
-    const activePr = renderSlot('/c/conv-A?viewer=diff&presentation=fullscreen&target=active_pr');
-    expect(activePr.get().slot).toEqual({ kind: 'diff', presentation: 'fullscreen', target: 'active_pr' });
-
-    const h = renderSlot();
-    act(() => { h.get().openDiffFullscreen('active_pr'); });
-    expect(h.search()).toContain('target=active_pr');
+  it.each(['workspace', 'active_pr'])('retires %s diff URLs without losing unrelated query params', async (target) => {
+    const h = renderSlot(`/c/conv-A?viewer=diff&presentation=fullscreen&target=${target}&keep=yes`);
+    expect(h.get().slot.kind).toBe('none');
+    await waitFor(() => expect(h.search()).toBe('?keep=yes'));
+    act(() => { h.get().openProse('/repo/a.ts', '/repo'); });
+    expect(h.get().slot.kind).toBe('prose');
+    expect(h.search()).toContain('keep=yes');
   });
 
   it('writes canonical pane presentation for prose and clears it for browser', () => {
     const h = renderSlot();
-    act(() => { h.get().openDiffFullscreen(); });
-    expect(h.search()).toContain('presentation=fullscreen');
-
     act(() => { h.get().openProse('/repo/a.ts', '/repo'); });
     expect(h.search()).toContain('viewer=prose');
     expect(h.search()).toContain('presentation=pane');
 
-    act(() => { h.get().openDiffFullscreen(); });
     act(() => { h.get().openBrowser(); });
     expect(h.search()).toContain('viewer=browser');
     expect(h.search()).not.toContain('presentation=');
@@ -584,6 +563,151 @@ describe('ViewerSlot — browser-session edges (REQ-VS-008/009)', () => {
     act(() => { setActive!(true); });
     expect(latest!.slot.kind).toBe('browser');
     expect(restorationSettled).toBe(true);
+  });
+
+  it.each([
+    ['active_pr', 'inactive'],
+    ['workspace', 'inactive'],
+    ['active_pr', 'active with readiness'],
+    ['workspace', 'active before readiness'],
+  ])('discards a stored %s diff without replay during %s hydration', (target, hydration) => {
+    const stored = `viewer=diff&presentation=fullscreen&target=${target}&filter=stale`;
+    setLastViewer('conv-A', stored);
+    let latest: ViewerSlotValue | null = null;
+    let restorationSettled = false;
+    const locations: Location[] = [];
+    function Harness() {
+      const location = useLocation();
+      const navigate = useNavigate();
+      const [loaded, setLoaded] = useState(false);
+      const [active, setActive] = useState<boolean | undefined>(hydration === 'inactive' ? false : undefined);
+      const scopeKey = location.pathname === '/c/conv-A' ? 'conv-A' : undefined;
+      return (
+        <ViewerSlotProvider scopeKey={scopeKey} browserSessionActive={scopeKey ? active : undefined} browserSessionStateLoaded={loaded}>
+          <button onClick={() => navigate('/c/conv-A?filter=current#message-1', { state: { source: 'reader' } })}>enter</button>
+          <button onClick={() => setActive(true)}>active</button>
+          <button onClick={() => setActive(false)}>inactive</button>
+          <button onClick={() => {
+            if (hydration === 'active with readiness') setActive(true);
+            setLoaded(true);
+          }}>load</button>
+          <Capture onCtx={(ctx) => { latest = ctx; }} />
+          <RestorationCapture onSettled={(settled) => { restorationSettled = settled; }} />
+          <ReaderLocationCapture onLocation={(location) => { locations.push(location); }} />
+        </ViewerSlotProvider>
+      );
+    }
+    const { getByText } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Harness />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(getByText('enter'));
+    expect(latest!.slot.kind).toBe('none');
+    expect(restorationSettled).toBe(false);
+    expect(getLastViewer('conv-A')).toBe(stored);
+    const entry = locations.at(-1);
+    expect(entry).toMatchObject({ search: '?filter=current', hash: '#message-1', state: { source: 'reader' } });
+    locations.length = 0;
+
+    if (hydration === 'active before readiness') {
+      fireEvent.click(getByText('active'));
+      expect(latest!.slot.kind).toBe('none');
+      expect(restorationSettled).toBe(false);
+      expect(getLastViewer('conv-A')).toBe(stored);
+      expect(locations.at(-1)).toBe(entry);
+    }
+    fireEvent.click(getByText('load'));
+    expect(latest!.slot.kind).toBe('none');
+    expect(restorationSettled).toBe(true);
+    expect(getLastViewer('conv-A')).toBeNull();
+    expect(locations.at(-1)).toBe(entry);
+    expect(locations.every((location) => location === entry)).toBe(true);
+
+    fireEvent.click(getByText('inactive'));
+    fireEvent.click(getByText('active'));
+    expect(latest!.slot.kind).toBe('browser');
+    expect(restorationSettled).toBe(true);
+  });
+
+  it.each([
+    ['cold', 'active_pr', 'already active'],
+    ['cold', 'workspace', 'already active'],
+    ['in-app', 'active_pr', 'already active'],
+    ['in-app', 'workspace', 'already active'],
+    ['cold', 'active_pr', 'active with readiness'],
+    ['cold', 'workspace', 'active before readiness'],
+    ['in-app', 'active_pr', 'active before readiness'],
+    ['in-app', 'workspace', 'active with readiness'],
+  ])('keeps a %s explicit %s diff entry empty during %s hydration', (entry, target, hydration) => {
+    const stored = 'viewer=prose&file=%2Frepo%2FREADME.md&root=%2Frepo&keep=stale';
+    setLastViewer('conv-A', stored);
+    const explicit = {
+      pathname: '/c/conv-A',
+      search: `?viewer=diff&presentation=fullscreen&target=${target}&keep=current`,
+      hash: '#message-1',
+    };
+    const state = { source: 'reader' };
+    let latest: ViewerSlotValue | null = null;
+    let restorationSettled = false;
+    const visits: { location: Location; readerKey: string }[] = [];
+    function Harness() {
+      const location = useLocation();
+      const navigate = useNavigate();
+      const [loaded, setLoaded] = useState(false);
+      const [active, setActive] = useState<boolean | undefined>(hydration === 'already active' ? true : undefined);
+      const scopeKey = location.pathname === explicit.pathname ? 'conv-A' : undefined;
+      return (
+        <ViewerSlotProvider scopeKey={scopeKey} browserSessionActive={scopeKey ? active : undefined} browserSessionStateLoaded={loaded}>
+          <button onClick={() => navigate(explicit, { state })}>enter diff</button>
+          <button onClick={() => setActive(true)}>active</button>
+          <button onClick={() => {
+            if (hydration === 'active with readiness') setActive(true);
+            setLoaded(true);
+          }}>load</button>
+          <button onClick={() => navigate('/')}>leave</button>
+          <button onClick={() => navigate('/c/conv-A?keep=next')}>enter bare</button>
+          <Capture onCtx={(ctx) => { latest = ctx; }} />
+          <RestorationCapture onSettled={(settled) => { restorationSettled = settled; }} />
+          <ReaderLocationCapture onLocation={(location, readerKey) => { visits.push({ location, readerKey }); }} />
+        </ViewerSlotProvider>
+      );
+    }
+    const { getByText } = render(
+      <MemoryRouter initialEntries={[entry === 'cold' ? { ...explicit, state } : '/']}>
+        <Harness />
+      </MemoryRouter>,
+    );
+
+    if (entry === 'in-app') fireEvent.click(getByText('enter diff'));
+    const requested = visits.find((visit) => visit.location.search === explicit.search)!;
+    const normalized = visits.at(-1)!;
+    expect(normalized.location).toMatchObject({ ...explicit, search: '?keep=current', state });
+    expect(normalized.location.key).not.toBe(requested.location.key);
+    expect(normalized.readerKey).toBe(requested.location.key);
+    expect(restorationSettled).toBe(false);
+
+    if (hydration === 'active before readiness') {
+      fireEvent.click(getByText('active'));
+      expect(latest!.slot.kind).toBe('none');
+      expect(restorationSettled).toBe(false);
+      expect(visits.at(-1)?.location).toBe(normalized.location);
+      expect(getLastViewer('conv-A')).toBe(stored);
+    }
+    fireEvent.click(getByText('load'));
+    expect(latest!.slot.kind).toBe('none');
+    expect(restorationSettled).toBe(true);
+    expect(visits.at(-1)?.location).toBe(normalized.location);
+    expect(getLastViewer('conv-A')).toBe(stored);
+
+    fireEvent.click(getByText('leave'));
+    fireEvent.click(getByText('enter bare'));
+    expect(latest!.slot).toMatchObject({ kind: 'prose', file: { path: '/repo/README.md' } });
+    expect(restorationSettled).toBe(true);
+    const restored = new URLSearchParams(visits.at(-1)?.location.search);
+    expect(restored.get('keep')).toBe('next');
+    expect(restored.get('viewer')).toBe('prose');
   });
 
   it('settles and discards a malformed stored viewer snapshot', async () => {

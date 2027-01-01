@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import type { ContentBlock, ConversationState, Message } from '../../api';
 import type { QueuedMessage } from '../../hooks/useMessageQueue';
 import type { RenderUnit } from '../../conversation/renderUnits';
-import { buildDiffSearchProjection } from './diffSearchProjection';
 import {
   buildAgentTextFragments,
   buildKeywordSearchOutputProjection,
@@ -137,118 +136,6 @@ describe('buildFileSearchProjection', () => {
       { kind: 'file-line', lineNumber: 1, startColumn: 0, endColumn: 5, matchOrdinal: 0 },
       { kind: 'file-line', lineNumber: 2, startColumn: 5, endColumn: 10, matchOrdinal: 1 },
     ]);
-  });
-});
-
-const COMMITTED = [
-  'diff --git a/src/foo.ts b/src/foo.ts',
-  '--- a/src/foo.ts',
-  '+++ b/src/foo.ts',
-  '@@ -1,3 +1,4 @@',
-  ' shared',
-  '-before',
-  '+after',
-  ' tail',
-].join('\n');
-
-const UNCOMMITTED = [
-  'diff --git a/src/bar.ts b/src/bar.ts',
-  'rename from src/old-bar.ts',
-  'rename to src/bar.ts',
-  '--- a/src/old-bar.ts',
-  '+++ b/src/bar.ts',
-  '@@ -1,2 +1,2 @@',
-  ' shared',
-  '-legacy',
-  '+modern',
-].join('\n');
-
-describe('buildDiffSearchProjection', () => {
-  it('orders committed then uncommitted filenames, headers, and displayed lines', () => {
-    const projection = buildDiffSearchProjection(COMMITTED, UNCOMMITTED, 'src');
-    expect(projection.sources.filter((s) => s.kind === 'file-header').map((s) => `${s.section}:${s.text}`)).toEqual([
-      'committed:src/foo.ts',
-      'uncommitted:src/bar.ts',
-    ]);
-    expect(projection.matches.map((match) => match.target.itemId)).toEqual([
-      'committed:src/foo.ts',
-      'uncommitted:src/bar.ts',
-    ]);
-  });
-
-  it('preserves section/file/side identity and de-dupes context lines shown in both panes', () => {
-    const projection = buildDiffSearchProjection(COMMITTED, UNCOMMITTED, 'shared');
-    expect(projection.sources.filter((source) => source.text === 'shared')).toHaveLength(2);
-    expect(projection.matches.map((match) => match.target)).toEqual([
-      {
-        kind: 'diff-line',
-        section: 'committed',
-        filePath: 'src/foo.ts',
-        itemId: 'committed:src/foo.ts',
-        side: 'additions',
-        lineNumber: 1,
-        startColumn: 0,
-        endColumn: 6,
-      },
-      {
-        kind: 'diff-line',
-        section: 'uncommitted',
-        filePath: 'src/bar.ts',
-        itemId: 'uncommitted:src/bar.ts',
-        side: 'additions',
-        lineNumber: 1,
-        startColumn: 0,
-        endColumn: 6,
-      },
-    ]);
-  });
-
-  it('includes visible commit-log lines in diff search results', () => {
-    const projection = buildDiffSearchProjection(COMMITTED, '', 'hello', 'abc123 hello\ndef456');
-    expect(projection.matches).toHaveLength(1);
-    expect(projection.matches[0]?.target.itemId).toBe('commit-log:0');
-  });
-
-  it('keeps changed lines side-aware', () => {
-    const projection = buildDiffSearchProjection(COMMITTED, UNCOMMITTED, 'before');
-    expect(projection.matches.map((match) => match.target)).toEqual([
-      {
-        kind: 'diff-line',
-        section: 'committed',
-        filePath: 'src/foo.ts',
-        itemId: 'committed:src/foo.ts',
-        side: 'deletions',
-        lineNumber: 2,
-        startColumn: 0,
-        endColumn: 6,
-      },
-    ]);
-  });
-
-  it('walks parsed hunk rows so context after insertions is only indexed once', () => {
-    const diff = [
-      'diff --git a/src/demo.ts b/src/demo.ts',
-      '--- a/src/demo.ts',
-      '+++ b/src/demo.ts',
-      '@@ -1,2 +1,3 @@',
-      ' shared',
-      '+inserted',
-      ' tail',
-    ].join('\n');
-
-    const projection = buildDiffSearchProjection(diff, '', 'tail');
-    expect(projection.sources.filter((source) => source.text === 'tail')).toHaveLength(1);
-    expect(projection.matches).toHaveLength(1);
-    expect(projection.matches[0]?.target).toEqual({
-      kind: 'diff-line',
-      section: 'committed',
-      filePath: 'src/demo.ts',
-      itemId: 'committed:src/demo.ts',
-      side: 'additions',
-      lineNumber: 3,
-      startColumn: 0,
-      endColumn: 4,
-    });
   });
 });
 
