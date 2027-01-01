@@ -274,63 +274,68 @@ function fillRecipe(form: HTMLElement, recipe: { name: string; checkoutOne: stri
 
 function expectCollision(message: HTMLElement, labels: string) {
   expect(message).toHaveTextContent(`${labels} both end in “build”.`);
-  expect(message).toHaveTextContent('Choose folders with distinct final directory names');
+  expect(message).toHaveTextContent('Final directory names must be distinct after following links');
 }
 
 describe('Project checkout names', () => {
-  it.each(collidingRoots)('does not POST a recipe with colliding $shape', async ({ checkoutTwo, shared, labels }) => {
-    const fixed = { id: 'p', name: 'Project', checkout_one: '/work/build', checkout_two: '/other/Build', shared_folder: '/data/shared' };
-    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [] }).mockResolvedValueOnce({ ok: true, json: async () => fixed });
-    const onSelect = vi.fn();
+  it.each(collidingRoots)('warns but saves and selects a new Project with matching $shape names', async ({ checkoutTwo, shared, labels }) => {
+    const recipe = { name: 'Project', checkout_one: '/work/build', checkout_two: checkoutTwo, shared_folder: shared };
+    const project = { id: 'p', ...recipe };
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [] }).mockResolvedValueOnce({ ok: true, json: async () => project });
+    const onSelect = vi.fn(); const onInvalidate = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    render(<ManagedProjects onSelect={onSelect} onInvalidate={() => {}} />);
+    render(<ManagedProjects onSelect={onSelect} onInvalidate={onInvalidate} />);
     await screen.findByRole('combobox');
     fireEvent.click(screen.getByText('Save a Project'));
-    const form = screen.getByRole('button', { name: 'Save Project' }).closest('form')!;
-    fillRecipe(form, { name: fixed.name, checkoutOne: fixed.checkout_one, checkoutTwo, shared });
-    fireEvent.submit(form);
-    expectCollision(screen.getByRole('alert'), labels);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(onSelect).not.toHaveBeenCalled();
-
-    fillRecipe(form, { name: fixed.name, checkoutOne: fixed.checkout_one, checkoutTwo: fixed.checkout_two, shared: fixed.shared_folder });
-    fireEvent.submit(form);
-    await waitFor(() => expect(onSelect).toHaveBeenCalledWith(fixed));
+    const save = screen.getByRole('button', { name: 'Save Project' });
+    const form = save.closest('form')!;
+    fillRecipe(form, { name: recipe.name, checkoutOne: recipe.checkout_one, checkoutTwo, shared });
+    expectCollision(within(form).getByRole('status'), labels);
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith(project));
     expect(fetchMock).toHaveBeenLastCalledWith('/api/managed-projects', expect.objectContaining({
-      method: 'POST', body: JSON.stringify({ name: fixed.name, checkout_one: fixed.checkout_one, checkout_two: fixed.checkout_two, shared_folder: fixed.shared_folder }),
+      method: 'POST', body: JSON.stringify(recipe),
     }));
+    expect(onInvalidate).not.toHaveBeenCalled();
+    expectCollision(screen.getByRole('status'), labels);
     expect(screen.getByText('Enter an objective below and send it to create a Project conversation.')).toBeInTheDocument();
   });
 
-  it.each(collidingRoots)('fences new launch for saved $shape while allowing archive and repair', async ({ checkoutTwo, shared, labels }) => {
-    const project = { id: 'p', name: 'Project', checkout_one: '/work/build', checkout_two: checkoutTwo, shared_folder: shared };
-    const fixed = { ...project, checkout_two: null, shared_folder: null };
-    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [project] }).mockResolvedValueOnce({ ok: true, json: async () => fixed });
-    const selectionChanged = vi.fn();
+  it.each(collidingRoots)('restores the exact original $shape recipe and permits selection and Edit', async ({ checkoutTwo, shared, labels }) => {
+    const original = { name: 'Project', checkout_one: '/work/build', checkout_two: checkoutTwo, shared_folder: shared };
+    const expected = { ...original, checkout_one: '/work/changed' };
+    const restored = { id: 'p', ...original };
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [{ id: 'p', ...expected }] })
+      .mockResolvedValueOnce({ ok: true, json: async () => restored });
+    const onSelect = vi.fn(); const onInvalidate = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    render(<ManagedProjects onSelect={selectionChanged} onInvalidate={() => selectionChanged('launch blocked')} />);
-    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
-    expectCollision(screen.getByRole('status'), labels);
-    expect(selectionChanged.mock.calls).toEqual([[project], ['launch blocked']]);
-    expect(screen.getByRole('combobox')).toHaveValue('p');
-    fireEvent.click(screen.getByRole('button', { name: 'Archive Project' }));
-    expect(screen.getByRole('button', { name: 'Confirm archive' })).toBeEnabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel archive' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
-    const form = screen.getByRole('button', { name: 'Save changes' }).closest('form')!;
-    fireEvent.submit(form);
-    expectCollision(screen.getByRole('alert'), labels);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-
-    fillRecipe(form, { name: fixed.name, checkoutOne: fixed.checkout_one, checkoutTwo: '', shared: '' });
-    fireEvent.submit(form);
-    await waitFor(() => expect(selectionChanged.mock.calls).toEqual([[project], ['launch blocked'], [fixed]]));
+    render(<ManagedProjects onSelect={onSelect} onInvalidate={onInvalidate} />);
+    const selector = await screen.findByRole('combobox');
+    fireEvent.change(selector, { target: { value: 'p' } });
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
-    expect(screen.getByText('Enter an objective below and send it to create a Project conversation.')).toBeInTheDocument();
-    const { id, ...expected } = project;
-    expect(fetchMock).toHaveBeenLastCalledWith(`/api/managed-projects/${id}`, expect.objectContaining({
-      method: 'PUT', body: JSON.stringify({ expected, replacement: { ...expected, checkout_two: null, shared_folder: null } }),
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    const save = screen.getByRole('button', { name: 'Save changes' });
+    const form = save.closest('form')!;
+    fillRecipe(form, { name: original.name, checkoutOne: original.checkout_one, checkoutTwo, shared });
+    expectCollision(within(form).getByRole('status'), labels);
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith(restored));
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/managed-projects/p', expect.objectContaining({
+      method: 'PUT', body: JSON.stringify({ expected, replacement: original }),
     }));
+
+    fireEvent.change(selector, { target: { value: '' } });
+    fireEvent.change(selector, { target: { value: 'p' } });
+    expect(onSelect.mock.calls.slice(-2)).toEqual([[null], [restored]]);
+    expect(onInvalidate).not.toHaveBeenCalled();
+    expectCollision(screen.getByRole('status'), labels);
+    expect(screen.getByText('Enter an objective below and send it to create a Project conversation.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Archive Project' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    expectCollision(screen.getByRole('status'), labels);
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
   });
 
   it('shows colliding historical roots unchanged in exact request recovery review', async () => {
