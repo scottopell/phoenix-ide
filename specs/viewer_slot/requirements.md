@@ -15,6 +15,9 @@ THE SYSTEM SHALL retain its navigation-command semantics, including hash, source
 WHILE a concurrent render is uncommitted,
 THE SYSTEM SHALL NOT publish its location or reader navigation identity as authority for viewer mutations or navigation-command consumption.
 
+WHEN a web conversation URL requests a retired Git viewer (`viewer=diff`),
+THE SYSTEM SHALL clear the viewer-owned parameters without opening a viewer, preserving the reader's location under REQ-VS-002.
+
 ## REQ-VS-004: User Closes Active Viewer
 
 WHEN a supported viewer dismissal closes the active slot,

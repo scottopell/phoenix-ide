@@ -1,15 +1,11 @@
-import { lazy, Suspense, type ComponentProps } from 'react';
+import { lazy, Suspense } from 'react';
 import type { Message } from '../../api';
 import type { OpenFileState } from '../FileExplorer/fileExplorerTypes';
 import type { ViewerPresentation, ViewerSlot } from '../../contexts/ViewerSlotContext';
-import type { ConversationDiffViewer as ConversationDiffViewerType } from './ConversationDiffViewer';
 import type { useResizablePane } from '../../hooks';
 
 const FileViewer = lazy(() =>
   import('../FileViewer').then((m) => ({ default: m.FileViewer })),
-);
-const ConversationDiffViewer = lazy(() =>
-  import('./ConversationDiffViewer').then((m) => ({ default: m.ConversationDiffViewer })),
 );
 const BrowserViewPanel = lazy(() =>
   import('../BrowserViewPanel').then((m) => ({ default: m.BrowserViewPanel })),
@@ -21,7 +17,6 @@ const MessageViewer = lazy(() =>
   import('../MessageViewer').then((m) => ({ default: m.MessageViewer })),
 );
 
-type DiffProps = ComponentProps<typeof ConversationDiffViewerType>;
 type InspectSlot = Extract<ViewerSlot, { kind: 'inspect' }>;
 type MessageSlot = Extract<ViewerSlot, { kind: 'message' }>;
 type ProseSlot = Extract<ViewerSlot, { kind: 'prose' }>;
@@ -33,10 +28,6 @@ export interface ConversationViewerHostProps {
   showSplitPaneViewer: boolean;
   openFileState: OpenFileState | null;
   proseSlot: ProseSlot | null;
-  paneDiffOpen: boolean;
-  fullscreenDiffOpen: boolean;
-  diffTarget: DiffProps['target'];
-  activePrIdentity: DiffProps['activePrIdentity'];
   browserViewerOpen: boolean;
   inspectViewerOpen: boolean;
   inspectSlot: InspectSlot | null;
@@ -46,7 +37,6 @@ export interface ConversationViewerHostProps {
   rootDir?: string | undefined;
   writableComposerMounted: boolean;
   onCloseFileViewer: () => void;
-  onCloseDiff: () => void;
   onCloseBrowserView: () => void;
   onCloseInspector: () => void;
   onCloseMessageViewer: () => void;
@@ -60,16 +50,12 @@ export function NarrowDesktopViewerHost(props: ConversationViewerHostProps) {
   const {
     conversationId,
     openFileState,
-    paneDiffOpen,
-    diffTarget,
-    activePrIdentity,
     browserViewerOpen,
     messageViewerOpen,
     messageSlot,
     viewableMessages,
     rootDir,
     onCloseFileViewer,
-    onCloseDiff,
     onCloseBrowserView,
     onCloseMessageViewer,
     onSendNotes,
@@ -86,22 +72,6 @@ export function NarrowDesktopViewerHost(props: ConversationViewerHostProps) {
             onSendNotes={onSendNotes}
             patchContext={openFileState.patchContext ?? undefined}
             focus={openFileState.focus}
-            inline
-          />
-        </Suspense>
-      </div>
-    );
-  }
-  if (paneDiffOpen && conversationId) {
-    return (
-      <div id="app">
-        <Suspense fallback={null}>
-          <ConversationDiffViewer
-            conversationId={conversationId}
-            target={diffTarget}
-            activePrIdentity={activePrIdentity}
-            onClose={onCloseDiff}
-            onSendNotes={onSendNotes}
             inline
           />
         </Suspense>
@@ -141,7 +111,7 @@ export function NarrowDesktopViewerHost(props: ConversationViewerHostProps) {
   return null;
 }
 
-/** Mobile / fallback overlays and fullscreen diff takeover. */
+/** Mobile / fallback overlays. */
 export function ConversationViewerOverlays(props: ConversationViewerHostProps) {
   const {
     conversationId,
@@ -149,10 +119,6 @@ export function ConversationViewerOverlays(props: ConversationViewerHostProps) {
     isWideDesktop,
     showSplitPaneViewer,
     openFileState,
-    paneDiffOpen,
-    fullscreenDiffOpen,
-    diffTarget,
-    activePrIdentity,
     browserViewerOpen,
     inspectViewerOpen,
     inspectSlot,
@@ -162,7 +128,6 @@ export function ConversationViewerOverlays(props: ConversationViewerHostProps) {
     rootDir,
     writableComposerMounted,
     onCloseFileViewer,
-    onCloseDiff,
     onCloseBrowserView,
     onCloseInspector,
     onCloseMessageViewer,
@@ -182,29 +147,6 @@ export function ConversationViewerOverlays(props: ConversationViewerHostProps) {
             onSendNotes={onSendNotes}
             patchContext={openFileState.patchContext ?? undefined}
             focus={openFileState.focus}
-          />
-        </Suspense>
-      )}
-      {fullscreenDiffOpen && conversationId && (
-        <Suspense fallback={null}>
-          <ConversationDiffViewer
-            conversationId={conversationId}
-            target={diffTarget}
-            activePrIdentity={activePrIdentity}
-            onClose={onCloseDiff}
-            onSendNotes={onSendNotes}
-            takeover
-          />
-        </Suspense>
-      )}
-      {paneDiffOpen && !showSplitPaneViewer && conversationId && (
-        <Suspense fallback={null}>
-          <ConversationDiffViewer
-            conversationId={conversationId}
-            target={diffTarget}
-            activePrIdentity={activePrIdentity}
-            onClose={onCloseDiff}
-            onSendNotes={onSendNotes}
           />
         </Suspense>
       )}
@@ -312,9 +254,6 @@ export function ConversationViewerSplitPane(props: ConversationViewerSplitPanePr
     showSplitPaneViewer,
     openFileState: splitPanePrs,
     proseSlot,
-    paneDiffOpen,
-    diffTarget,
-    activePrIdentity,
     browserViewerOpen,
     inspectViewerOpen,
     inspectSlot,
@@ -324,7 +263,6 @@ export function ConversationViewerSplitPane(props: ConversationViewerSplitPanePr
     rootDir,
     writableComposerMounted,
     onCloseFileViewer,
-    onCloseDiff,
     onCloseBrowserView,
     onCloseInspector,
     onCloseMessageViewer,
@@ -349,16 +287,7 @@ export function ConversationViewerSplitPane(props: ConversationViewerSplitPanePr
       />
       <div className="conversation-viewer-pane">
         <Suspense fallback={null}>
-          {paneDiffOpen && conversationId ? (
-            <ConversationDiffViewer
-              conversationId={conversationId}
-              target={diffTarget}
-              activePrIdentity={activePrIdentity}
-              onClose={onCloseDiff}
-              onSendNotes={onSendNotes}
-              inline
-            />
-          ) : splitPanePrs ? (
+          {splitPanePrs ? (
             <FileViewer
               filePath={splitPanePrs.path}
               rootDir={splitPanePrs.rootDir}

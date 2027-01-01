@@ -4,7 +4,6 @@
  */
 
 import { useState, useCallback, useEffect, useMemo } from 'react';
-import { ExternalLink } from 'lucide-react';
 import { FileTree } from './FileTree';
 import { FileTreeContextMenu } from './FileTreeContextMenu';
 import { McpStatusPanel } from '../McpStatusPanel';
@@ -16,7 +15,6 @@ import { WorkScopeSection } from '../WorkScopePanel';
 import { useSeededLiveCount } from '../useWorkScopeSeed';
 import { workScopeLiveCount } from '../workScopeHelpers';
 import { useFileExplorer } from '../../hooks/useFileExplorer';
-import { useViewerSlotCommands } from '../../contexts/ViewerSlotContext';
 import type { SkillEntry, TaskEntry, WorkScopeInventory } from '../../api';
 import './FileExplorerPanel.css';
 import { ORDINARY_GROUNDING, type GroundingContext } from './groundingContext';
@@ -35,7 +33,6 @@ interface Props {
   workScopeKey?: string | null | undefined;
   liveWorkScope?: WorkScopeInventory | null | undefined;
   executionCapable?: boolean;
-  canOpenWorkspaceDiff?: boolean | undefined;
 }
 
 function extractTaskId(branchName: string | null | undefined): string | undefined {
@@ -53,9 +50,8 @@ const DEFAULT_TASK_GROUP_EXPANDED: Record<string, boolean> = {
   'wont-do': false,
 };
 
-export function FileExplorerPanel({ collapsed, onToggle, rootPath, conversationId, showToast, showError, branchName, activeSlug, width, workScopeKey, liveWorkScope, executionCapable = false, canOpenWorkspaceDiff = false, grounding = ORDINARY_GROUNDING }: Props) {
+export function FileExplorerPanel({ collapsed, onToggle, rootPath, conversationId, showToast, showError, branchName, activeSlug, width, workScopeKey, liveWorkScope, executionCapable = false, grounding = ORDINARY_GROUNDING }: Props) {
   const { openFile, activeFile } = useFileExplorer();
-  const { openDiffFullscreen } = useViewerSlotCommands();
   const [refreshKey, setRefreshKey] = useState(0);
   const [selectedSkill, setSelectedSkill] = useState<SkillEntry | null>(null);
   const [selectedTask, setSelectedTask] = useState<TaskEntry | null>(null);
@@ -163,11 +159,6 @@ export function FileExplorerPanel({ collapsed, onToggle, rootPath, conversationI
             {rootPath ? projectName : 'Read-only history'}
           </span>
         </div>
-        {hasFileRoot && conversationId && canOpenWorkspaceDiff && (
-          <button className="fe-refresh" type="button" onClick={() => openDiffFullscreen('workspace')} title="Open Workspace Diff" aria-label="Open Workspace Diff">
-            <ExternalLink size={13} aria-hidden="true" />
-          </button>
-        )}
         {hasFileRoot && (
           <button className="fe-refresh" onClick={handleRefresh} title="Refresh file tree" aria-label="Refresh file tree">&#8635;</button>
         )}

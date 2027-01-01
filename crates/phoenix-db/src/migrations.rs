@@ -1378,6 +1378,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "hosted_tool_discovery",
         sql: include_str!("migrations/hosted_tool_discovery.sql"),
     },
+    Migration {
+        version: 246,
+        name: "project_supplied_workspace",
+        sql: include_str!("migrations/project_supplied_workspace.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -18017,6 +18022,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (246, "project_supplied_workspace"),
         (245, "hosted_tool_discovery"),
         (244, "managed_single_checkout"),
         (243, "managed_direct_turn_edits"),

@@ -7,7 +7,7 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/rea
 import { MemoryRouter } from 'react-router-dom';
 import { FileExplorerPanel } from './FileExplorerPanel';
 import { FileExplorerProvider } from './FileExplorerContext';
-import { ViewerSlotProvider, useViewerSlotData } from '../../contexts/ViewerSlotContext';
+import { ViewerSlotProvider } from '../../contexts/ViewerSlotContext';
 import { ConversationProvider } from '../../conversation';
 import { api } from '../../api';
 import type { SkillEntry, TaskEntry } from '../../api';
@@ -70,17 +70,11 @@ function skill(name: string, source: string, path: string): SkillEntry {
   return { name, description: `${name} description`, source, path };
 }
 
-function ViewerProbe() {
-  const slot = useViewerSlotData();
-  return slot.kind === 'diff' ? <div>{`${slot.target} diff (${slot.presentation})`}</div> : null;
-}
-
-function renderPanel(conversationId = 'conv-1', canOpenWorkspaceDiff = true, collapsed = false, executionCapable?: boolean, coordinatorHome = false) {
+function renderPanel(conversationId = 'conv-1', collapsed = false, executionCapable?: boolean, coordinatorHome = false) {
   return render(
     <MemoryRouter initialEntries={['/c/slug']}>
       <ConversationProvider>
         <ViewerSlotProvider scopeKey={conversationId} browserSessionActive={false}>
-          <ViewerProbe />
           <FileExplorerProvider>
             <FileExplorerPanel
               collapsed={collapsed}
@@ -92,7 +86,6 @@ function renderPanel(conversationId = 'conv-1', canOpenWorkspaceDiff = true, col
               showError={() => {}}
               branchName="main"
               activeSlug="slug"
-              canOpenWorkspaceDiff={canOpenWorkspaceDiff}
               workScopeKey="work:attached-1"
               executionCapable={executionCapable ?? false}
             />
@@ -124,25 +117,19 @@ describe('FileExplorerPanel load capability forwarding', () => {
     const rendered = renderPanel();
     expect(screen.getByTestId('work-scope').getAttribute('data-execution-capable')).toBe('false');
     rendered.unmount();
-    renderPanel('conv-1', true, false, true);
+    renderPanel('conv-1', false, true);
     expect(screen.getByTestId('work-scope').getAttribute('data-execution-capable')).toBe('true');
     expect(screen.getByTestId('work-scope').getAttribute('data-scope-key')).toBe('work:attached-1');
   });
 });
 
 describe('FileExplorerPanel grounding detail navigation', () => {
-  it('browses files without requesting Git status and keeps the standalone diff action', async () => {
+  it('browses files without requesting Git status or showing a workspace diff action', async () => {
     renderPanel();
     await waitFor(() => expect(api.getConversationTaskCount).toHaveBeenCalled());
     expect(screen.getByTestId('file-tree')).toBeInTheDocument();
     expect(screen.queryByText('Git')).not.toBeInTheDocument();
     expect(api.getConversationGitStatus).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Open Workspace Diff' }));
-    expect(await screen.findByText('workspace diff (fullscreen)')).toBeInTheDocument();
-  });
-
-  it('does not offer diff without the existing workspace capability', () => {
-    renderPanel('conv-1', false);
     expect(screen.queryByRole('button', { name: 'Open Workspace Diff' })).not.toBeInTheDocument();
   });
 
@@ -247,7 +234,7 @@ describe('FileExplorerPanel grounding detail navigation', () => {
 
 describe('Coordinator home grounding', () => {
   it('shows server home and explicit scope, browses files without project/retirement/Git authority', async () => {
-    renderPanel('global', false, false, false, true);
+    renderPanel('global', false, false, true);
     expect(screen.getByText('Coordinator home')).toBeInTheDocument();
     expect(screen.getByText('/data/coordinator')).toBeInTheDocument();
     expect(screen.getByText('Scope: owned-home')).toBeInTheDocument();

@@ -2641,8 +2641,8 @@ async fn get_creation_managed_association(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let policy = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT p.git_policy FROM product_creation_jobs j \
+    let (policy, enrolled): (Option<String>, bool) = sqlx::query_as(
+        "SELECT p.git_policy, EXISTS(SELECT 1 FROM managed_project_members m WHERE m.request_id=j.request_id) FROM product_creation_jobs j \
          LEFT JOIN product_creation_projects p ON p.request_id = j.request_id \
          WHERE j.request_id = ?1",
     )
@@ -2651,12 +2651,24 @@ async fn get_creation_managed_association(
     .await
     .map_err(|error| AppError::Internal(error.to_string()))?
     .ok_or_else(|| AppError::NotFound("product creation request not found".to_string()))?;
-    let destination = match policy.as_deref() {
-        None => "ordinary",
-        Some("managed") if crate::runtime::managed_projects_enabled() => "managed",
-        Some(_) => "unsupported_project",
-    };
+    let destination = creation_recovery_destination(
+        policy.as_deref(),
+        enrolled,
+        crate::runtime::managed_projects_enabled(),
+    );
     Ok(Json(serde_json::json!({ "destination": destination })))
+}
+
+fn creation_recovery_destination(
+    policy: Option<&str>,
+    enrolled: bool,
+    enabled: bool,
+) -> &'static str {
+    match policy {
+        None => "ordinary",
+        Some("managed" | "direct") if enrolled && enabled => "managed",
+        Some(_) => "unsupported_project",
+    }
 }
 
 async fn get_product_conversation_creation(
@@ -2699,13 +2711,20 @@ async fn get_product_conversation_creation(
     } else {
         false
     };
-    product_creation_status_response(job, delivery_retryable, route).map(Json)
+    product_creation_status_response(
+        job,
+        delivery_retryable,
+        route,
+        read.has_supplied_preparation,
+    )
+    .map(Json)
 }
 
 pub(crate) fn product_creation_status_response(
     job: crate::db::ProductCreationJobRecord,
     delivery_retryable: bool,
     canonical_route: Option<String>,
+    has_supplied_preparation: bool,
 ) -> Result<super::types::ProductConversationCreationStatusResponse, AppError> {
     use super::types::{
         ProductConversationCreationFailureStatus as Failure,
@@ -2733,9 +2752,10 @@ pub(crate) fn product_creation_status_response(
                 .retry_at
                 .or(job.delivery_retry_at)
                 .map(|at| at.to_rfc3339()),
-            allowed_actions: super::product_conversations::creation_allowed_actions(
+            allowed_actions: super::product_conversations::creation_allowed_actions_for_job(
                 &job.status,
                 delivery_retryable,
+                has_supplied_preparation,
             ),
         });
     }
@@ -2760,8 +2780,11 @@ pub(crate) fn product_creation_status_response(
             transcript_row_id,
         });
     }
-    let allowed_actions =
-        super::product_conversations::creation_allowed_actions(&job.status, delivery_retryable);
+    let allowed_actions = super::product_conversations::creation_allowed_actions_for_job(
+        &job.status,
+        delivery_retryable,
+        has_supplied_preparation,
+    );
     if job.status == "cancelled" {
         return Ok(Response::Cancelled {
             request_id: job.request_id,
@@ -2853,6 +2876,32 @@ mod product_creation_acceptance_tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn recovery_destination_requires_enrollment_and_enabled_projects() {
+        assert_eq!(
+            creation_recovery_destination(None, false, false),
+            "ordinary"
+        );
+        for policy in ["managed", "direct"] {
+            assert_eq!(
+                creation_recovery_destination(Some(policy), true, true),
+                "managed"
+            );
+            assert_eq!(
+                creation_recovery_destination(Some(policy), false, true),
+                "unsupported_project"
+            );
+            assert_eq!(
+                creation_recovery_destination(Some(policy), true, false),
+                "unsupported_project"
+            );
+        }
+        assert_eq!(
+            creation_recovery_destination(Some("private"), true, true),
+            "unsupported_project"
+        );
+    }
 
     fn request_body(request_id: &str, cwd: &str) -> Value {
         serde_json::json!({
@@ -3178,8 +3227,18 @@ mod product_creation_acceptance_tests {
                 let mut projected_job = job.clone();
                 projected_job.status = (*status).to_string();
                 projected_job.last_error = Some("provisioning stopped".to_string());
+                let retained = serde_json::to_value(
+                    product_creation_status_response(projected_job.clone(), false, None, true)
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(!retained["allowed_actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|action| action == "delete"));
                 let projected = serde_json::to_value(
-                    product_creation_status_response(projected_job, false, None).unwrap(),
+                    product_creation_status_response(projected_job, false, None, false).unwrap(),
                 )
                 .unwrap();
                 assert_eq!(projected["kind"], kind);
@@ -3209,9 +3268,10 @@ mod product_creation_acceptance_tests {
         }
         let mut retryable = job.clone();
         retryable.status = "delivery_failed".to_string();
-        let projected =
-            serde_json::to_value(product_creation_status_response(retryable, true, None).unwrap())
-                .unwrap();
+        let projected = serde_json::to_value(
+            product_creation_status_response(retryable, true, None, false).unwrap(),
+        )
+        .unwrap();
         assert_eq!(projected["kind"], "failed");
         assert_eq!(projected["status"], "delivery_failed");
         assert_eq!(
@@ -3222,7 +3282,7 @@ mod product_creation_acceptance_tests {
         assert!(projected.get("transcript_row_id").is_none());
         let mut unknown = job;
         unknown.status = "unknown".to_string();
-        assert!(product_creation_status_response(unknown, false, None).is_err());
+        assert!(product_creation_status_response(unknown, false, None, false).is_err());
     }
 
     #[tokio::test]
@@ -3277,9 +3337,10 @@ mod product_creation_acceptance_tests {
             .unwrap();
         let mut cancelled = job.clone();
         cancelled.status = "cancelled".to_string();
-        let recovery =
-            serde_json::to_value(product_creation_status_response(cancelled, false, None).unwrap())
-                .unwrap();
+        let recovery = serde_json::to_value(
+            product_creation_status_response(cancelled, false, None, false).unwrap(),
+        )
+        .unwrap();
         assert_eq!(recovery["kind"], "cancelled");
         assert_eq!(
             recovery["allowed_actions"],
@@ -3288,7 +3349,7 @@ mod product_creation_acceptance_tests {
         assert!(recovery.get("transcript_row_id").is_none());
         let mut published = job;
         published.status = "published".to_string();
-        assert!(product_creation_status_response(published.clone(), false, None).is_err());
+        assert!(product_creation_status_response(published.clone(), false, None, false).is_err());
         published.published_product_id = Some(published.product_conversation_id.clone());
         published.published_conversation_id = Some("canonical-transcript".to_string());
         let ready = serde_json::to_value(
@@ -3296,6 +3357,7 @@ mod product_creation_acceptance_tests {
                 published,
                 false,
                 Some("/c/readable-name".to_string()),
+                false,
             )
             .unwrap(),
         )

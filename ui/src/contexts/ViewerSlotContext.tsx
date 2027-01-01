@@ -16,8 +16,6 @@ import { clearLastViewer, getLastViewer, setLastViewer } from '../storage/lastVi
  * coordinating effects in ConversationPage with one type.
  *
  *   ?viewer=prose&file=<abs>&root=<abs>   → prose
- *   ?viewer=diff&presentation=<mode>      → diff   (payload fetched on mount,
- *                                                    keyed by conversation id)
  *   ?viewer=browser                       → browser
  *   (no ?viewer=)                          → none
  *
@@ -28,20 +26,15 @@ import { clearLastViewer, getLastViewer, setLastViewer } from '../storage/lastVi
  */
 
 export type ViewerPresentation = 'fullscreen' | 'pane';
-export type DiffPresentation = ViewerPresentation;
-
 export interface ProseFile {
   path: string;
   rootDir: string;
   focus?: ViewerFocus | undefined;
 }
 
-export type DiffTarget = 'workspace' | 'active_pr';
-
 export type ViewerSlot =
   | { kind: 'none' }
   | { kind: 'prose'; presentation: ViewerPresentation; file: ProseFile; patchContext: PatchContext | null }
-  | { kind: 'diff'; presentation: DiffPresentation; target: DiffTarget }
   | { kind: 'browser' }
   | { kind: 'inspect'; handleId: string }
   | { kind: 'message'; presentation: ViewerPresentation; sequenceId: number; messageId?: string | undefined; occurrenceToken?: string | undefined };
@@ -51,8 +44,6 @@ export type ViewerSlot =
  *  re-render when the open viewer or the session flag changes. */
 export interface ViewerSlotCommands {
   openProse: (path: string, rootDir: string, options?: OpenFileOptions) => void;
-  openDiff: (presentation: DiffPresentation, target?: DiffTarget) => void;
-  openDiffFullscreen: (target?: DiffTarget) => void;
   openBrowser: () => void;
   /** Open the process inspector on a single bash handle by opaque id. */
   openInspect: (handleId: string) => void;
@@ -72,8 +63,8 @@ export interface ViewerSlotValue extends ViewerSlotCommands {
 
 // Three contexts, not one, so a consumer subscribes only to the slice it reads:
 // commands (stable), the slot union, and the browser-session flag are
-// independent. A button that only calls `openDiffFullscreen` no longer
-// re-renders when the open viewer or the session flag changes.
+// independent. A command-only consumer need not re-render when the open
+// viewer or the session flag changes.
 const ViewerSlotCommandsContext = createContext<ViewerSlotCommands | null>(null);
 const ViewerSlotDataContext = createContext<ViewerSlot | null>(null);
 const ViewerSlotBrowserActiveContext = createContext<boolean | null>(null);
@@ -137,7 +128,6 @@ function deriveSlot(
   const viewer = searchParams.get(VIEWER_PARAM);
   const presentationParam = searchParams.get(DIFF_PRESENTATION_PARAM);
   const presentation: ViewerPresentation = presentationParam === 'fullscreen' ? 'fullscreen' : 'pane';
-  const target = searchParams.get(DIFF_TARGET_PARAM);
   const file = searchParams.get(FILE_PARAM);
   const root = searchParams.get(ROOT_PARAM);
 
@@ -160,15 +150,6 @@ function deriveSlot(
         slot: { kind: 'prose', presentation, file: { path: file, rootDir: root, focus }, patchContext },
         malformed: false,
       };
-    }
-    case 'diff': {
-      if (presentationParam !== 'fullscreen' && presentationParam !== 'pane') {
-        return { slot: { kind: 'none' }, malformed: true };
-      }
-      if (target !== null && target !== 'workspace' && target !== 'active_pr') {
-        return { slot: { kind: 'none' }, malformed: true };
-      }
-      return { slot: { kind: 'diff', presentation, target: target ?? 'workspace' }, malformed: false };
     }
     case 'browser':
       return { slot: { kind: 'browser' }, malformed: false };
@@ -312,18 +293,6 @@ export function ViewerSlotProvider({
     [setPatchContext, writeUrl],
   );
 
-  const openDiff = useCallback((presentation: DiffPresentation, target: DiffTarget = 'workspace') => {
-    setPatchContext(null);
-    writeUrl((next) => {
-      clearSlotParams(next);
-      next.set(VIEWER_PARAM, 'diff');
-      next.set(DIFF_PRESENTATION_PARAM, presentation);
-      next.set(DIFF_TARGET_PARAM, target);
-    });
-  }, [setPatchContext, writeUrl]);
-
-  const openDiffFullscreen = useCallback((target: DiffTarget = 'workspace') => openDiff('fullscreen', target), [openDiff]);
-
   const openBrowser = useCallback(() => {
     setPatchContext(null);
     writeUrl((next) => {
@@ -402,24 +371,21 @@ export function ViewerSlotProvider({
   // carries viewer params is left alone (browser back/forward, shared link).
   const enteredScopeRef = useRef<string | undefined | typeof UNSET_SCOPE>(UNSET_SCOPE);
   const restorationScheduledForScopeRef = useRef<string | undefined>(undefined);
+  // A discarded Diff entry stays authoritative through the first known session flag.
+  const retiredViewerEntryScopeRef = useRef<string | undefined>(undefined);
   const [restorationSettledScope, setRestorationSettledScope] = useState<string | undefined | typeof UNSET_SCOPE>(UNSET_SCOPE);
+  const browserSessionReady = browserSessionStateLoaded && browserSessionActive !== undefined;
   useEffect(() => {
     const isEntry = enteredScopeRef.current !== scopeKey;
     if (!isEntry) return;
     restorationScheduledForScopeRef.current = undefined;
-    if (!scopeKey) {
-      enteredScopeRef.current = scopeKey;
-      setRestorationSettledScope(scopeKey);
-      return;
-    }
-    if (!browserSessionStateLoaded || browserSessionActive === undefined) return;
-    if (location.key === 'default') {
-      enteredScopeRef.current = scopeKey;
-      setRestorationSettledScope(scopeKey);
-      return;
-    }
+    retiredViewerEntryScopeRef.current = searchParams.get(VIEWER_PARAM) === 'diff' ? scopeKey : undefined;
+    // Record URL-authoritative entries before normalization replaces the URL,
+    // even when browser readiness is still pending.
     if (
-      searchParams.has(VIEWER_PARAM)
+      !scopeKey
+      || location.key === 'default'
+      || searchParams.has(VIEWER_PARAM)
       || searchParams.has(FILE_PARAM)
       || searchParams.has(ROOT_PARAM)
       || searchParams.has(DIFF_PRESENTATION_PARAM)
@@ -432,20 +398,20 @@ export function ViewerSlotProvider({
       return;
     }
     const stored = getLastViewer(scopeKey);
-    if (!stored) {
+    const storedParams = stored ? new URLSearchParams(stored) : undefined;
+    if (storedParams?.get(VIEWER_PARAM) === 'diff') retiredViewerEntryScopeRef.current = scopeKey;
+    if (!browserSessionReady) return;
+    if (!storedParams) {
       enteredScopeRef.current = scopeKey;
       setRestorationSettledScope(scopeKey);
       return;
     }
-    const storedParams = new URLSearchParams(stored);
-    if (storedParams.get(VIEWER_PARAM) === 'browser') {
-      if (!browserSessionStateLoaded || browserSessionActive === undefined) return;
-      if (!browserSessionActive) {
-        clearLastViewer(scopeKey);
-        enteredScopeRef.current = scopeKey;
-        setRestorationSettledScope(scopeKey);
-        return;
-      }
+    const { slot: storedSlot } = deriveSlot(storedParams, null);
+    if (storedSlot.kind === 'none' || (storedSlot.kind === 'browser' && !browserSessionActive)) {
+      clearLastViewer(scopeKey);
+      enteredScopeRef.current = scopeKey;
+      setRestorationSettledScope(scopeKey);
+      return;
     }
     enteredScopeRef.current = scopeKey;
     restorationScheduledForScopeRef.current = scopeKey;
@@ -455,7 +421,7 @@ export function ViewerSlotProvider({
         for (const value of storedParams.getAll(param)) next.append(param, value);
       }
     });
-  }, [scopeKey, browserSessionActive, browserSessionStateLoaded, location.key, searchParams, writeUrl]);
+  }, [scopeKey, browserSessionActive, browserSessionReady, location.key, searchParams, writeUrl]);
 
   useEffect(() => {
     if (restorationScheduledForScopeRef.current !== scopeKey) return;
@@ -472,7 +438,7 @@ export function ViewerSlotProvider({
   }, [scopeKey, slot.kind]);
 
   // REQ-VS-008 / REQ-VS-009: browser-session edges. Rising edge auto-opens the
-  // browser viewer only when the slot is empty (never steals prose/diff);
+  // browser viewer only when the slot is empty (never steals another viewer);
   // falling edge auto-closes only when the browser viewer is showing and
   // invalidates its ephemeral snapshot so a dead viewer cannot be restored.
   //
@@ -485,12 +451,22 @@ export function ViewerSlotProvider({
   // prior conversation's flag would be misread as an edge on entry.
   const prevActiveRef = useRef(browserSessionActive);
   const edgeScopeRef = useRef(scopeKey);
-  const browserAutoOpenPending = edgeScopeRef.current === scopeKey
-    && prevActiveRef.current !== true
-    && browserSessionStateLoaded
-    && browserSessionActive === true
-    && slot.kind === 'none';
-  const restorationSettled = restorationSettledScope === scopeKey && !browserAutoOpenPending;
+  const slotKind = slot.kind;
+  const shouldAutoOpenBrowser = useCallback(() => {
+    const previous = prevActiveRef.current;
+    const retiredViewerHydration = previous === undefined
+      && scopeKey !== undefined
+      && retiredViewerEntryScopeRef.current === scopeKey;
+    return edgeScopeRef.current === scopeKey
+      && previous !== true
+      && !retiredViewerHydration
+      && browserSessionActive === true
+      && slotKind === 'none';
+  }, [scopeKey, browserSessionActive, slotKind]);
+  const browserAutoOpenPending = browserSessionStateLoaded && shouldAutoOpenBrowser();
+  const restorationSettled = restorationSettledScope === scopeKey
+    && (!scopeKey || browserSessionReady)
+    && !browserAutoOpenPending;
   const clearStoredBrowserSnapshot = useCallback((key: string | undefined) => {
     if (!key) return;
     const stored = getLastViewer(key);
@@ -499,8 +475,11 @@ export function ViewerSlotProvider({
     }
   }, []);
   const pendingBrowserFallScopeRef = useRef<string | undefined>(undefined);
-  const slotKind = slot.kind;
   useEffect(() => {
+    const autoOpen = shouldAutoOpenBrowser();
+    if (browserSessionActive !== undefined && retiredViewerEntryScopeRef.current === scopeKey) {
+      retiredViewerEntryScopeRef.current = undefined;
+    }
     if (edgeScopeRef.current !== scopeKey) {
       edgeScopeRef.current = scopeKey;
       prevActiveRef.current = browserSessionActive;
@@ -509,7 +488,7 @@ export function ViewerSlotProvider({
     }
     const prev = prevActiveRef.current;
     prevActiveRef.current = browserSessionActive;
-    if (prev !== true && browserSessionActive === true && slotKind === 'none') {
+    if (autoOpen) {
       if (restorationScheduledForScopeRef.current !== scopeKey) openBrowser();
     } else if (prev === true && browserSessionActive === false && slotKind === 'browser') {
       // The observed lifecycle fall closes the viewer immediately. Storage
@@ -536,14 +515,15 @@ export function ViewerSlotProvider({
     browserSessionActive,
     browserSessionStateLoaded,
     slotKind,
+    shouldAutoOpenBrowser,
     openBrowser,
     clearSlot,
     clearStoredBrowserSnapshot,
   ]);
 
   const commands = useMemo<ViewerSlotCommands>(
-    () => ({ openProse, openDiff, openDiffFullscreen, openBrowser, openInspect, openMessage, setPresentation, close }),
-    [openProse, openDiff, openDiffFullscreen, openBrowser, openInspect, openMessage, setPresentation, close],
+    () => ({ openProse, openBrowser, openInspect, openMessage, setPresentation, close }),
+    [openProse, openBrowser, openInspect, openMessage, setPresentation, close],
   );
 
   return (

@@ -1,7 +1,6 @@
 /**
  * Pure mapping layer between Phoenix file review-note anchors and Pierre's
- * `@pierre/diffs` *file* model (the non-diff `CodeViewFileItem`). Mirror of
- * `pierreDiffMapping` for the single-file viewer: nothing here touches the DOM,
+ * `@pierre/diffs` file model (`CodeViewFileItem`). Nothing here touches the DOM,
  * React, or Pierre's rendered output — it only converts a file's raw text and
  * Phoenix `kind: 'file'` anchors into a Pierre `CodeViewFileItem` /
  * `LineAnnotation`s and back. Unit-tested in `pierreFileMapping.test.ts`.

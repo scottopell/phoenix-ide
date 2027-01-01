@@ -5,7 +5,6 @@
 
 import { X } from 'lucide-react';
 import { FileTree } from './FileTree';
-import { useViewerSlotCommands } from '../../contexts/ViewerSlotContext';
 import './FileBrowserOverlay.css';
 import { ORDINARY_GROUNDING, type GroundingContext } from './groundingContext';
 
@@ -16,11 +15,9 @@ interface Props {
   conversationId: string;
   onClose: () => void;
   onFileSelect: (filePath: string, rootDir: string) => void;
-  canOpenWorkspaceDiff?: boolean | undefined;
 }
 
-export function FileBrowserOverlay({ isOpen, rootPath, conversationId, onClose, onFileSelect, canOpenWorkspaceDiff = false, grounding = ORDINARY_GROUNDING }: Props) {
-  const { openDiffFullscreen } = useViewerSlotCommands();
+export function FileBrowserOverlay({ isOpen, rootPath, conversationId, onClose, onFileSelect, grounding = ORDINARY_GROUNDING }: Props) {
   if (!isOpen) return null;
 
   const displayPath = rootPath.length > 40
@@ -33,19 +30,8 @@ export function FileBrowserOverlay({ isOpen, rootPath, conversationId, onClose, 
         <div className="file-browser-header">
           <div className="file-browser-heading">
             <div className="file-browser-path" title={rootPath}>{displayPath}</div>
-            {grounding.kind === 'coordinator_home' ? (
+            {grounding.kind === 'coordinator_home' && (
               <div>Coordinator home · Scope: {grounding.workScopeId ?? 'unavailable'}</div>
-            ) : canOpenWorkspaceDiff && (
-              <button
-                type="button"
-                className="file-browser-open-diff"
-                onClick={() => {
-                  onClose();
-                  openDiffFullscreen('workspace');
-                }}
-              >
-                Open Workspace Diff
-              </button>
             )}
           </div>
           <button className="file-browser-btn" onClick={onClose} aria-label="Close">

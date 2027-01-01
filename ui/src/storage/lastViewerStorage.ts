@@ -9,9 +9,7 @@
 // the URL is authoritative on cold reload. The provider gates restore on
 // useLocation().key !== 'default'.
 //
-// Designed string-in / string-out so future ?viewer=diff or ?viewer=browser
-// shapes round-trip without changes here -- the helper does not mirror the
-// URL grammar.
+// Stores the query verbatim without interpreting the viewer URL grammar.
 
 const KEY_PREFIX = 'phoenix:lastviewer:';
 

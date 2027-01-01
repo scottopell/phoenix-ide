@@ -37,7 +37,7 @@ export function itemVersion(id: string): number | undefined {
   return item?.version;
 }
 
-// The mock intentionally mirrors only the surface PhoenixDiffCodeView touches;
+// The mock intentionally mirrors only the file-viewer surface Phoenix uses;
 // `any` keeps it from re-stating Pierre's full generic prop types.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export function makeCodeViewMock() {
