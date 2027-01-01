@@ -565,6 +565,52 @@ describe('ViewerSlot — browser-session edges (REQ-VS-008/009)', () => {
     expect(restorationSettled).toBe(true);
   });
 
+  it.each(['active_pr', 'workspace'])('discards a stored %s diff without replay when readiness arrives after entry', (target) => {
+    const stored = `viewer=diff&presentation=fullscreen&target=${target}&filter=stale`;
+    setLastViewer('conv-A', stored);
+    let latest: ViewerSlotValue | null = null;
+    let restorationSettled = false;
+    const locations: Location[] = [];
+    function Destination() {
+      const [loaded, setLoaded] = useState(false);
+      return (
+        <ViewerSlotProvider scopeKey="conv-A" browserSessionActive={false} browserSessionStateLoaded={loaded}>
+          <button onClick={() => setLoaded(true)}>load</button>
+          <Capture onCtx={(ctx) => { latest = ctx; }} />
+          <RestorationCapture onSettled={(settled) => { restorationSettled = settled; }} />
+          <ReaderLocationCapture onLocation={(location) => { locations.push(location); }} />
+        </ViewerSlotProvider>
+      );
+    }
+    function Enter() {
+      const navigate = useNavigate();
+      return <button onClick={() => navigate('/c/conv-A?filter=current#message-1', { state: { source: 'reader' } })}>enter</button>;
+    }
+    const { getByText } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route path="/" element={<Enter />} />
+          <Route path="/c/:slug" element={<Destination />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(getByText('enter'));
+    expect(latest!.slot.kind).toBe('none');
+    expect(restorationSettled).toBe(false);
+    expect(getLastViewer('conv-A')).toBe(stored);
+    const entry = locations.at(-1);
+    expect(entry).toMatchObject({ search: '?filter=current', hash: '#message-1', state: { source: 'reader' } });
+    locations.length = 0;
+
+    fireEvent.click(getByText('load'));
+    expect(latest!.slot.kind).toBe('none');
+    expect(restorationSettled).toBe(true);
+    expect(getLastViewer('conv-A')).toBeNull();
+    expect(locations.at(-1)).toBe(entry);
+    expect(locations.every((location) => location === entry)).toBe(true);
+  });
+
   it('settles and discards a malformed stored viewer snapshot', async () => {
     setLastViewer('conv-A', 'viewer=unknown-kind');
     let restorationSettled = false;

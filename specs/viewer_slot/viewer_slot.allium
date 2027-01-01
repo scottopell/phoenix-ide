@@ -578,21 +578,17 @@ rule UserClosesClearsStorage {
     ensures: ViewerSnapshotCleared(slot.conversation.slug)
 }
 
--- The restore rule. Fires only on in-app entry to a conversation whose URL
--- has no viewer params. The restoration boundary validates ephemeral browser
--- snapshots against loaded server liveness: an inactive browser snapshot is
--- discarded and leaves the slot none; an active browser snapshot and every
--- durable viewer snapshot may decorate the URL. Explicit URL hydration above
--- remains independent of this convenience-storage policy.
+-- Restore applies only on in-app entry without explicit viewer parameters.
+-- Explicit URL hydration remains independent of this storage policy.
 rule InAppNavigationRestoresFromStorage {
     when: ConversationEntered(slot, in_app)
     requires: slot.kind = none
     ensures: UrlRestorationRequested(slot)
-    -- Effect: after conversation truth loads, the handler reads storage. If
-    -- the snapshot names browser while browser_session_active=false, it clears
-    -- that snapshot and does not update the URL. Otherwise it calls
-    -- setSearchParams(stored, { replace: true }) and the matching UrlHydrates*
-    -- rule applies on the next render.
+    -- After conversation truth loads, discard a snapshot that does not resolve
+    -- to a supported viewer or names a browser with no active session. In
+    -- either case restoration settles with an empty slot and no URL update.
+    -- Otherwise restore the viewer parameters by replacing the current entry;
+    -- the matching UrlHydrates* rule applies to the resulting URL.
 }
 
 -- @guidance: cold-reload entry is intentionally NOT covered by a

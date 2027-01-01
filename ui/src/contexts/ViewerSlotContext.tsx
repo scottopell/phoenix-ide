@@ -407,14 +407,12 @@ export function ViewerSlotProvider({
       return;
     }
     const storedParams = new URLSearchParams(stored);
-    if (storedParams.get(VIEWER_PARAM) === 'browser') {
-      if (!browserSessionStateLoaded || browserSessionActive === undefined) return;
-      if (!browserSessionActive) {
-        clearLastViewer(scopeKey);
-        enteredScopeRef.current = scopeKey;
-        setRestorationSettledScope(scopeKey);
-        return;
-      }
+    const { slot: storedSlot } = deriveSlot(storedParams, null);
+    if (storedSlot.kind === 'none' || (storedSlot.kind === 'browser' && !browserSessionActive)) {
+      clearLastViewer(scopeKey);
+      enteredScopeRef.current = scopeKey;
+      setRestorationSettledScope(scopeKey);
+      return;
     }
     enteredScopeRef.current = scopeKey;
     restorationScheduledForScopeRef.current = scopeKey;
