@@ -95,7 +95,8 @@ try {
         const nextObservation = await page.waitForResponse(response => new URL(response.url()).pathname === `/api/product-conversations/creation/${payload.creation.request_id}` && response.request().method() === 'GET');
         assert.equal(nextObservation.status(), 404);
         assert.equal(memberPostCount, countBeforeReload);
-        assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), 'Analyze the managed Project journey.');
+        await page.getByRole('region', { name: 'Saved Project submission' }).getByText('Original objective: Analyze the managed Project journey.', { exact: true }).waitFor();
+        assert.equal(await page.locator('textarea.new-conv-textarea:visible, textarea.new-conv-textarea-mobile:visible').count(), 0);
       }
       console.log(JSON.stringify({ phase: 'managed-rejection', requestId: payload.creation.request_id, index }));
       await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
