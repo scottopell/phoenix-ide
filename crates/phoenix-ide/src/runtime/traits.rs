@@ -4078,14 +4078,86 @@ fn managed_checkout_selection_rejects_shared_and_colliding_basenames() {
     assert!(resolve_managed_checkout(&roots, "same").is_err());
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod project_inspection;
+
+#[cfg(unix)]
+fn project_inspection_available() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        crate::tools::managed_project_files::inspect::available()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
 #[cfg(unix)]
 fn managed_definitions() -> Vec<phoenix_llm::ToolDefinition> {
+    managed_definitions_for(project_inspection_available())
+}
+
+#[cfg(unix)]
+fn managed_definitions_for(inspection: bool) -> Vec<phoenix_llm::ToolDefinition> {
     [
-        ("managed_read", "Read a UTF-8 root-level file from the explicitly selected managed checkout.", serde_json::json!({"type":"object","properties":{"checkout":{"type":"string"},"name":{"type":"string"}},"required":["checkout","name"],"additionalProperties":false})),
+        ("managed_list", "List visible entries in one directory of the explicitly selected Project checkout. Use an empty directory for the checkout root.", serde_json::json!({"type":"object","properties":{"checkout":{"type":"string"},"directory":{"type":"string"}},"required":["checkout","directory"],"additionalProperties":false})),
+        ("managed_read", if inspection { "Read bounded UTF-8 text at a checkout-relative path from the explicitly selected Project checkout." } else { "Read a UTF-8 root-level file from the explicitly selected managed checkout." }, serde_json::json!({"type":"object","properties":{"checkout":{"type":"string"},"name":{"type":"string"}},"required":["checkout","name"],"additionalProperties":false})),
         ("managed_create", "Create a new UTF-8 root-level file in the explicitly selected managed checkout; existing paths are never overwritten.", serde_json::json!({"type":"object","properties":{"checkout":{"type":"string"},"name":{"type":"string"},"content":{"type":"string"}},"required":["checkout","name","content"],"additionalProperties":false})),
         ("managed_edit", "Edit an existing UTF-8 root-level file in the explicitly selected managed checkout using its exact previously read content; displaced content is retained privately. The replacement is owner-only (original owner permission bits retained; e.g. 0644 becomes 0600 and 0755 becomes 0700); unsupported ownership, permissions or extended metadata are refused; Darwin OS-managed provenance is allowed, not copied.", serde_json::json!({"type":"object","properties":{"checkout":{"type":"string"},"name":{"type":"string"},"expected":{"type":"string"},"content":{"type":"string"}},"required":["checkout","name","expected","content"],"additionalProperties":false})),
         ("managed_recovery", "List retained or uncertain managed edits, including server-side identity verification guidance. Pass the last sequence to continue.", serde_json::json!({"type":"object","properties":{"after":{"type":"integer","minimum":0}},"additionalProperties":false})),
-    ].into_iter().map(|(name, description, input_schema)| phoenix_llm::ToolDefinition { name: name.into(), description: description.into(), input_schema, defer_loading: false }).collect()
+    ].into_iter().filter(|(name, ..)| inspection || *name != "managed_list").map(|(name, description, input_schema)| phoenix_llm::ToolDefinition { name: name.into(), description: description.into(), input_schema, defer_loading: false }).collect()
+}
+
+#[cfg(unix)]
+fn requests_checkout_inspection(name: &str, input: &serde_json::Value) -> bool {
+    name == "managed_list"
+        || name == "managed_read"
+            && input
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| path.contains('/'))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn unavailable_inspection_advertises_only_legacy_project_file_reads() {
+    let unavailable = managed_definitions_for(false);
+    let available = managed_definitions_for(true);
+    let legacy = unavailable
+        .iter()
+        .find(|d| d.name == "managed_read")
+        .unwrap();
+    let nested = available.iter().find(|d| d.name == "managed_read").unwrap();
+    assert!(legacy.description.contains("root-level"));
+    assert!(nested.description.contains("checkout-relative"));
+    assert_eq!(legacy.input_schema, nested.input_schema);
+    assert!(!unavailable.iter().any(|d| d.name == "managed_list"));
+    assert!(available.iter().any(|d| d.name == "managed_list"));
+    assert!(!requests_checkout_inspection(
+        "managed_read",
+        &serde_json::json!({"name":"lib.rs"})
+    ));
+    assert!(requests_checkout_inspection(
+        "managed_read",
+        &serde_json::json!({"name":"src/lib.rs"})
+    ));
+    assert!(requests_checkout_inspection(
+        "managed_list",
+        &serde_json::json!({"directory":""})
+    ));
+    assert!(!requests_checkout_inspection(
+        "managed_edit",
+        &serde_json::json!({"name":"src/lib.rs"})
+    ));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedListInput {
+    checkout: String,
+    directory: String,
 }
 
 #[cfg(unix)]
@@ -4418,7 +4490,8 @@ impl PrivateProjectToolExecutor {
     #[allow(clippy::too_many_lines)]
     async fn execute_managed(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
         let (name, input, schema) = call.into_bound_parts();
-        let definition = managed_definitions()
+        let inspection_available = project_inspection_available();
+        let definition = managed_definitions_for(inspection_available)
             .into_iter()
             .find(|definition| definition.name == name)?;
         if schema
@@ -4466,28 +4539,43 @@ impl PrivateProjectToolExecutor {
             let policy: String = sqlx::query_scalar("SELECT p.git_policy FROM product_creation_projects p JOIN managed_project_members m ON m.request_id=p.request_id WHERE p.request_id=?1")
                 .bind(&request).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
             let checkout = input.get("checkout").and_then(serde_json::Value::as_str).ok_or("explicit checkout name required")?.to_owned();
-            let (ordinal, path, identity, expected, supplied) = match policy.as_str() {
-                "managed" => {
-                    let workspace = manager.db().verify_published_managed_project_workspace(&request).await.map_err(|error| error.to_string())?;
-                    let plan = manager.db().managed_project_plan(&request).await.map_err(|error| error.to_string())?;
-                    let root = resolve_managed_checkout(plan.roots(), &checkout)?;
-                    let ordinal = root.ordinal();
-                    let expected = std::path::Path::new(&workspace).join(root.exposure());
-                    let (path, identity): (String, String) = sqlx::query_as("SELECT r.resource_identity, e.checkout_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE s.request_id=?1 AND s.ordinal=?2")
-                        .bind(&request).bind(ordinal).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
-                    if std::path::Path::new(&path) != expected { return Err("managed checkout mapping changed".into()); }
-                    (ordinal, path, identity, expected, false)
-                },
-                "direct" => {
-                    let roots = manager.db().supplied_project_tool_roots(&request).await.map_err(|error| error.to_string())?;
-                    let mut matching = roots.into_iter().filter(|(_, path, _)| std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str) == Some(checkout.as_str()));
-                    let (ordinal, path, identity) = matching.next().ok_or("unknown supplied checkout")?;
-                    if matching.next().is_some() { return Err("ambiguous supplied checkout name".into()); }
-                    let expected = std::path::PathBuf::from(&path);
-                    (ordinal, path, identity, expected, true)
-                },
-                _ => return Err("unknown Project workspace policy".into()),
+            let resolve = || async {
+                Ok::<_, String>(match policy.as_str() {
+                    "managed" => {
+                        let workspace = manager.db().verify_published_managed_project_workspace(&request).await.map_err(|error| error.to_string())?;
+                        let plan = manager.db().managed_project_plan(&request).await.map_err(|error| error.to_string())?;
+                        let root = resolve_managed_checkout(plan.roots(), &checkout)?;
+                        let ordinal = root.ordinal();
+                        let expected = std::path::Path::new(&workspace).join(root.exposure());
+                        let (path, identity): (String, String) = sqlx::query_as("SELECT r.resource_identity, e.checkout_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE s.request_id=?1 AND s.ordinal=?2")
+                            .bind(&request).bind(ordinal).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
+                        if std::path::Path::new(&path) != expected { return Err("managed checkout mapping changed".into()); }
+                        (ordinal, path, identity, expected, Some(std::path::PathBuf::from(workspace)))
+                    },
+                    "direct" => {
+                        let roots = manager.db().supplied_project_tool_roots(&request).await.map_err(|error| error.to_string())?;
+                        let mut matching = roots.into_iter().filter(|(_, path, _)| std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str) == Some(checkout.as_str()));
+                        let (ordinal, path, identity) = matching.next().ok_or("unknown supplied checkout")?;
+                        if matching.next().is_some() { return Err("ambiguous supplied checkout name".into()); }
+                        let expected = std::path::PathBuf::from(&path);
+                        (ordinal, path, identity, expected, None)
+                    },
+                    _ => return Err("unknown Project workspace policy".into()),
+                })
             };
+            let inspect = requests_checkout_inspection(&name, &input);
+            if inspect && !inspection_available {
+                return Err("nested Project checkout inspection is unavailable".into());
+            }
+            let (ordinal, path, identity, expected, managed_workspace) = resolve().await.map_err(|error| {
+                if inspect {
+                    "Project checkout is unknown, ambiguous, or no longer verified".to_owned()
+                } else {
+                    error
+                }
+            })?;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let _ = managed_workspace;
             match name.as_str() {
                 "managed_create" => {
                     use sha2::{Digest, Sha256};
@@ -4581,7 +4669,7 @@ impl PrivateProjectToolExecutor {
                         return Err("edit refused: content exceeds managed file size limit".to_owned());
                     }
                     let repository = manager.db().workflow_repository();
-                    let (workspace, workspace_identity) = if supplied {
+                    let (workspace, workspace_identity) = if policy == "direct" {
                         manager.db().supplied_project_effect_custody(&request).await.map_err(|error| format!("edit refused: supplied custody: {error}"))?
                     } else {
                         repository.managed_edit_workspace(&request).await.map_err(|error| format!("edit refused: workspace unavailable: {error}"))?.ok_or("edit refused: workspace custody unavailable")?
@@ -4663,6 +4751,60 @@ impl PrivateProjectToolExecutor {
                             std::future::pending().await
                         }
                     }
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                "managed_read" | "managed_list" if inspect => {
+                    let read = name == "managed_read";
+                    let relative = if read {
+                        let args: ManagedReadInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
+                        debug_assert_eq!(args.checkout, checkout);
+                        args.name
+                    } else {
+                        let args: ManagedListInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
+                        debug_assert_eq!(args.checkout, checkout);
+                        args.directory
+                    };
+                    if ctx.cancel.is_cancelled() || manager.local_authority_is_closed() {
+                        return Err("Project inspection stopped".into());
+                    }
+                    let excluded = project_inspection::check(&manager, &request, &expected, managed_workspace.as_deref()).await?;
+                    let root = expected.clone();
+                    let pinned = identity.clone();
+                    let denied_objects = excluded.clone();
+                    let cancelled = ctx.cancel.clone();
+                    let content = tokio::task::spawn_blocking(move || {
+                        if cancelled.is_cancelled() {
+                            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                        }
+                        crate::tools::managed_project_files::inspect::contents(&root, &pinned, &relative, read, &denied_objects)
+                    }).await.map_err(|_| "checkout inspection interrupted")?
+                        .map_err(|error| format!("checkout inspection refused: {error}"))?;
+                    if project_inspection::check(&manager, &request, &expected, managed_workspace.as_deref()).await? != excluded {
+                        return Err("Project inspection exclusions changed; result discarded".into());
+                    }
+                    if resolve().await.ok() != Some((ordinal, path, identity, expected, managed_workspace))
+                        || self.current(Some(turn.0), Some(ctx.working_dir())).await.ok().as_deref() != Some(request.as_str())
+                        || manager.managed_member_request(&self.conversation_id).await.ok().flatten().as_deref() != Some(request.as_str())
+                    {
+                        return Err("Project checkout mapping changed; inspection result discarded".into());
+                    }
+                    let dispatch = manager.private_followup_dispatch.lock().await;
+                    let registration = dispatch.get(&self.conversation_id).ok_or("private Project binding missing")?;
+                    if ctx.cancel.is_cancelled() || manager.local_authority_is_closed()
+                        || registration.turn_id != turn.0
+                        || !Arc::ptr_eq(&self.identity, &registration.identity)
+                        || !managed_read_authorized(
+                            &authority,
+                            registration.dispatched_authority.as_ref(),
+                            manager.db().workflow_repository().adopted_direct_turn_attempt_is_active(phoenix_workflow::TurnAuthorityId(registration.turn_id), &authority).await.map_err(|error| error.to_string())?,
+                        )
+                    {
+                        return Err("private Project attempt was stopped or reclaimed; read result discarded".into());
+                    }
+                    if ctx.cancel.is_cancelled() || manager.local_authority_is_closed() {
+                        return Err("Project inspection stopped; result discarded".into());
+                    }
+                    Ok(ToolOutput::success(content))
                 }
                 "managed_read" => {
                     let args: ManagedReadInput = serde_json::from_value(input).map_err(|error| error.to_string())?;

@@ -117,6 +117,22 @@ pub fn checkout_metadata_paths(path: &Path) -> Result<[PathBuf; 2], String> {
 /// # Errors
 /// Returns an error when identity cannot be determined on this platform.
 pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
+    observe_checkout(path, false).map(|(identity, _)| identity)
+}
+
+/// Observe canonical Git administrative locations together with their physical witnesses.
+///
+/// # Errors
+/// Returns an error if the checkout or its Git registration cannot be observed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn checkout_registration(path: &Path) -> Result<(CheckoutIdentity, [PathBuf; 2]), String> {
+    observe_checkout(path, true)
+}
+
+fn observe_checkout(
+    path: &Path,
+    canonical_metadata: bool,
+) -> Result<(CheckoutIdentity, [PathBuf; 2]), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -130,15 +146,26 @@ pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
         if std::fs::canonicalize(path).map_err(|e| e.to_string())? != path {
             return Err("captured checkout path changed".into());
         }
-        Ok(CheckoutIdentity {
+        let metadata = ["--absolute-git-dir", "--git-common-dir"].map(|flag| {
+            let metadata = git_dir(path, flag)?;
+            if canonical_metadata {
+                std::fs::canonicalize(metadata).map_err(|error| error.to_string())
+            } else {
+                Ok(metadata)
+            }
+        });
+        let [git_dir, common_dir] = metadata;
+        let [git_dir, common_dir] = [git_dir?, common_dir?];
+        let identity = CheckoutIdentity {
             checkout: witness(path)?,
-            git_dir: witness(&git_dir(path, "--absolute-git-dir")?)?,
-            common_dir: witness(&git_dir(path, "--git-common-dir")?)?,
-        })
+            git_dir: witness(&git_dir)?,
+            common_dir: witness(&common_dir)?,
+        };
+        Ok((identity, [git_dir, common_dir]))
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (path, canonical_metadata);
         Err("checkout identity is unavailable on this platform".into())
     }
 }
@@ -405,6 +432,15 @@ fn physical_identity_relationship(
         }
     }
     Ok(None)
+}
+
+/// Check that a captured root's ancestry can be established in the Linux mount namespace.
+///
+/// # Errors
+/// Refuses an unobservable mount table or ambiguous mount relationships.
+#[cfg(target_os = "linux")]
+pub fn verify_inspection_mount(root: &Path) -> Result<(), String> {
+    check_mount_relationship(root, root)
 }
 
 #[cfg(target_os = "linux")]

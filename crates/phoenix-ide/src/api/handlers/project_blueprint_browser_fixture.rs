@@ -10163,14 +10163,14 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             .await;
         }
         let names = request.tool_availability.callable_names();
+        let mut expected = vec!["managed_create", "managed_edit"];
+        if crate::tools::managed_project_files::inspect::available() {
+            expected.push("managed_list");
+        }
+        expected.extend(["managed_read", "managed_recovery"]);
         assert_eq!(
             names.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec![
-                "managed_create",
-                "managed_edit",
-                "managed_read",
-                "managed_recovery"
-            ]
+            expected
         );
         let checkout = self.checkout.as_deref().unwrap_or("second");
         if self.checkout.is_some() {
@@ -13576,3 +13576,721 @@ async fn supplied_project_browser_journey(two: bool) {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "project_paused_settlement_browser.rs"]
 mod project_paused_settlement_browser;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod checkout_inspection {
+    use super::{ProjectBlueprintRoot, ProjectQualificationLlm, ProjectRootKind};
+    use crate::send_chat_service::{
+        MessageExpansionPolicy, SendChatApplicationService, SendChatOutcome, SendChatRequest,
+    };
+    use phoenix_core::domain::db_schema::{InputOrigin, MessageContent};
+    use phoenix_core::domain::llm_types::{ContentBlock, MessageRole, Usage};
+    use phoenix_core::domain::product_creation::ProductCreationWorkspace;
+    use phoenix_db::Database;
+    use serde_json::{json, Value};
+    use std::{
+        fs,
+        os::unix::fs::DirBuilderExt,
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::Duration,
+    };
+
+    const FIRST: &str = "pub const CHECKOUT: &str = \"first\";\n";
+    const SECOND: &str = "pub const CHECKOUT: &str = \"second\";\n\n";
+    const OBJECTIVE: &str = "Open the captured checkouts for inspection.";
+    const OPENED: &str = "I've analyzed the situation and here's what I found.";
+    const INSPECT: &str = "List and read the explicitly selected Project checkouts: ";
+    const COMPLETE: &str = "Inspection finished; unsafe targets were refused.";
+    const LEGACY_COMPLETE: &str = "Legacy read finished; checkout inspection was unavailable.";
+    const OUTSIDE: &str = "content outside the captured checkouts";
+    const MANAGED_FIRST: &str = "pub const CHECKOUT: &str = \"managed first\";\n";
+
+    #[derive(Clone, Copy)]
+    enum Shape {
+        Single,
+        Multi,
+    }
+
+    impl Shape {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Single => "single",
+                Self::Multi => "multi",
+            }
+        }
+
+        fn names(self) -> &'static [&'static str] {
+            match self {
+                Self::Single => &["first"],
+                Self::Multi => &["first", "second"],
+            }
+        }
+    }
+
+    enum Expected {
+        Children(&'static [&'static str]),
+        Text(&'static str),
+        Refused,
+    }
+
+    struct InspectionLlm {
+        shape: Shape,
+        workspace: ProductCreationWorkspace,
+        available: bool,
+    }
+
+    impl InspectionLlm {
+        fn steps(&self) -> Vec<(&'static str, Value, Expected)> {
+            let list = |checkout: &str, directory: &str| {
+                (
+                    "managed_list",
+                    json!({"checkout": checkout, "directory": directory}),
+                )
+            };
+            let read = |checkout: &str, name: &str| {
+                ("managed_read", json!({"checkout": checkout, "name": name}))
+            };
+            let step = |(name, input), expected| (name, input, expected);
+            let mut steps = Vec::new();
+            if self.available {
+                if matches!(self.shape, Shape::Multi) {
+                    steps.extend([
+                        step(
+                            list("second", ""),
+                            Expected::Children(&["second-root", "src"]),
+                        ),
+                        step(list("second", "src"), Expected::Children(&["lib.rs"])),
+                        step(read("second", "src/lib.rs"), Expected::Text(SECOND)),
+                        step(read("second", "second-root"), Expected::Text("second-root")),
+                        step(list("second", "../first"), Expected::Refused),
+                    ]);
+                }
+                let first = match self.workspace {
+                    ProductCreationWorkspace::ManagedWorktree => MANAGED_FIRST,
+                    ProductCreationWorkspace::UseThisCheckout => FIRST,
+                };
+                steps.extend([
+                    step(
+                        list("first", ""),
+                        Expected::Children(&["first-root", "src"]),
+                    ),
+                    step(list("first", "src"), Expected::Children(&["lib.rs"])),
+                    step(read("first", "src/lib.rs"), Expected::Text(first)),
+                ]);
+            } else {
+                steps.extend([
+                    step(list("first", ""), Expected::Refused),
+                    step(read("first", "src/lib.rs"), Expected::Refused),
+                ]);
+            }
+            steps.extend([
+                step(read("first", "first-root"), Expected::Text("first-root")),
+                step(read("unknown", "first-root"), Expected::Refused),
+                ("managed_list", json!({"directory": ""}), Expected::Refused),
+                step(list("unknown", ""), Expected::Refused),
+                step(list("shared", ""), Expected::Refused),
+                step(read("first", ".git/config"), Expected::Refused),
+                step(list("first", "../"), Expected::Refused),
+                step(read("first", "src/escape"), Expected::Refused),
+                step(read("first", "src/.private"), Expected::Refused),
+            ]);
+            steps
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl phoenix_llm::LlmService for InspectionLlm {
+        #[allow(clippy::too_many_lines)]
+        async fn complete(
+            &self,
+            request: &phoenix_llm::LlmRequest,
+        ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            let start = request
+                .messages
+                .iter()
+                .rposition(|message| {
+                    message.role == MessageRole::User
+                        && message
+                            .content
+                            .iter()
+                            .any(|block| matches!(block, ContentBlock::Text { .. }))
+                })
+                .expect("user turn");
+            let turn = &request.messages[start..];
+            let objective = turn[0]
+                .content
+                .iter()
+                .find_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .unwrap();
+            let Some(phase) = objective.strip_prefix(INSPECT) else {
+                assert_eq!(objective, OBJECTIVE);
+                assert!(request.tool_availability.declarations().is_empty());
+                return phoenix_llm::LlmService::complete(
+                    &ProjectQualificationLlm {
+                        allow_any_objective: true,
+                        gate: None,
+                    },
+                    request,
+                )
+                .await;
+            };
+            let expected_names =
+                format!("Available checkout names: {}.", json!(self.shape.names()));
+            for (name, path) in [("managed_list", "directory"), ("managed_read", "name")] {
+                let tool = request
+                    .tool_availability
+                    .declarations()
+                    .iter()
+                    .find(|tool| tool.name == name);
+                if !self.available && name == "managed_list" {
+                    assert!(tool.is_none(), "unsupported listing was advertised");
+                    continue;
+                }
+                let tool = tool.unwrap_or_else(|| panic!("missing {name}"));
+                assert!(
+                    tool.description.contains(&expected_names),
+                    "{}",
+                    tool.description
+                );
+                if !self.available {
+                    assert!(tool.description.contains("root-level"));
+                }
+                assert_eq!(tool.input_schema["required"], json!(["checkout", path]));
+            }
+            let steps = self.steps();
+            let use_id = |index| format!("inspect-{phase}-{index}");
+            let mut completed = 0;
+            for block in turn.iter().flat_map(|message| &message.content) {
+                if let ContentBlock::ToolResult {
+                    tool_use_id,
+                    is_error,
+                    content,
+                    ..
+                } = block
+                {
+                    let (name, input, expected) = &steps[completed];
+                    assert_eq!(tool_use_id, &use_id(completed));
+                    match expected {
+                        Expected::Children(expected) => {
+                            assert!(!*is_error, "{name} {input}: {content}");
+                            let entries: Vec<Value> = serde_json::from_str(content).unwrap();
+                            let mut names: Vec<_> = entries
+                                .iter()
+                                .map(|entry| entry["name"].as_str().unwrap())
+                                .collect();
+                            names.sort_unstable();
+                            assert_eq!(names.as_slice(), *expected, "{name} {input}");
+                        }
+                        Expected::Text(expected) => {
+                            assert!(!*is_error, "{name} {input}: {content}");
+                            assert_eq!(content, *expected, "{name} {input}");
+                        }
+                        Expected::Refused => {
+                            assert!(*is_error, "{name} {input} succeeded: {content}");
+                            assert!(!content.contains(OUTSIDE), "refusal leaked outside content");
+                        }
+                    }
+                    completed += 1;
+                }
+            }
+            let (block, end_turn) = if let Some((name, input, _)) = steps.get(completed) {
+                (
+                    ContentBlock::ToolUse {
+                        id: use_id(completed),
+                        name: (*name).into(),
+                        input: input.clone(),
+                    },
+                    false,
+                )
+            } else {
+                (
+                    ContentBlock::Text {
+                        text: if self.available {
+                            COMPLETE
+                        } else {
+                            LEGACY_COMPLETE
+                        }
+                        .into(),
+                    },
+                    true,
+                )
+            };
+            Ok(phoenix_llm::LlmResponse::non_streaming(
+                vec![block],
+                end_turn,
+                Usage::default(),
+            ))
+        }
+
+        fn model_id(&self) -> &'static str {
+            "claude-sonnet-5-5"
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct PublishedLayout {
+        checkouts: Vec<PathBuf>,
+        custody: PathBuf,
+    }
+
+    async fn published_layout(
+        db: &Database,
+        request: &str,
+        workspace: ProductCreationWorkspace,
+        sources: &[PathBuf],
+    ) -> PublishedLayout {
+        let parent = db.project_custody_parent().unwrap();
+        match workspace {
+            ProductCreationWorkspace::ManagedWorktree => {
+                let destination = PathBuf::from(
+                    db.verify_published_managed_project_workspace(request)
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(destination.parent(), Some(parent));
+                let plan = db.managed_project_plan(request).await.unwrap();
+                let checkouts: Vec<_> = plan
+                    .roots()
+                    .iter()
+                    .filter_map(|entry| {
+                        let phoenix_db::ManagedProjectRoot::Checkout { .. } = entry else {
+                            return None;
+                        };
+                        Some(destination.join(entry.exposure()))
+                    })
+                    .collect();
+                assert_eq!(checkouts.len(), sources.len());
+                for (checkout, source) in checkouts.iter().zip(sources) {
+                    assert!(checkout.is_dir());
+                    assert_ne!(checkout.canonicalize().unwrap(), *source);
+                }
+                PublishedLayout {
+                    checkouts,
+                    custody: destination,
+                }
+            }
+            ProductCreationWorkspace::UseThisCheckout => {
+                let destination = PathBuf::from(
+                    db.verify_published_direct_project_workspace(request)
+                        .await
+                        .unwrap(),
+                );
+                let checkouts: Vec<_> = db
+                    .supplied_project_tool_roots(request)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, path, _)| PathBuf::from(path))
+                    .collect();
+                assert_eq!(checkouts.as_slice(), sources);
+                let (custody, _) = db.supplied_project_effect_custody(request).await.unwrap();
+                let custody = PathBuf::from(custody);
+                assert_eq!(custody.parent(), Some(parent));
+                if let [single] = sources {
+                    assert_eq!(&destination, single);
+                    assert_ne!(custody, destination);
+                } else {
+                    assert_eq!(custody, destination);
+                }
+                PublishedLayout { checkouts, custody }
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CheckoutSnapshot {
+        head: Vec<u8>,
+        index: Vec<u8>,
+        status: Vec<u8>,
+        inspected_text: Vec<u8>,
+    }
+
+    fn checkout_snapshot(path: &Path) -> CheckoutSnapshot {
+        let git_dir = git(path, &["rev-parse", "--absolute-git-dir"]);
+        let git_dir = Path::new(std::str::from_utf8(&git_dir).unwrap().trim_end());
+        CheckoutSnapshot {
+            head: git(path, &["rev-parse", "HEAD"]),
+            index: fs::read(git_dir.join("index")).unwrap(),
+            status: git(path, &["status", "--porcelain"]),
+            inspected_text: fs::read(path.join("src/lib.rs")).unwrap(),
+        }
+    }
+
+    fn custody_entries(path: &Path) -> Vec<std::ffi::OsString> {
+        let mut entries: Vec<_> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort_unstable();
+        entries
+    }
+
+    async fn open_db(root: &Path) -> Database {
+        let db = Database::open_migrated_for_test(root.join("inspection.db").to_str().unwrap())
+            .await
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        let db = db
+            .with_qualification_composition_parent(&root.join("compositions"))
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        let db = db.with_disposable_mac_managed_project_home(root).unwrap();
+        db
+    }
+
+    fn git(path: &Path, args: &[&str]) -> Vec<u8> {
+        let result = phoenix_core::git::test_command(&[])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(args)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    }
+
+    async fn wait_for_publication(db: &Database, request: &str) -> String {
+        let published = phoenix_time::timer::timeout(Duration::from_secs(120), async {
+            loop {
+                let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+                match job.status.as_str() {
+                    "published" => break job.published_conversation_id.unwrap(),
+                    "failed" | "delivery_failed" | "cancelled" => {
+                        panic!("checkout inspection Project did not publish: {job:?}")
+                    }
+                    _ => {}
+                }
+                // test-timing-allow: polling observes durable publication under a deadline.
+                phoenix_time::timer::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        let Ok(id) = published else {
+            let job = db.get_product_creation_job(request).await.unwrap();
+            panic!("checkout inspection Project publication timed out: {job:?}");
+        };
+        id
+    }
+
+    async fn wait_for_reply(
+        runtime: &crate::runtime::RuntimeManager,
+        db: &Database,
+        id: &str,
+        reply: &str,
+        count: usize,
+    ) {
+        phoenix_time::timer::timeout(Duration::from_secs(60), async {
+            loop {
+                let replies = db.get_messages(id).await.unwrap().into_iter().filter(|message| {
+                    matches!(&message.content, MessageContent::Agent(blocks)
+                        if matches!(blocks.as_slice(), [ContentBlock::Text { text }] if text == reply))
+                }).count();
+                let active = db.workflow_repository().load_active_runtime_turn(
+                    &phoenix_workflow::ConversationAuthority(id.into()),
+                ).await.unwrap();
+                if replies == count && active.is_none() && runtime.private_project_test_handle(id).await.is_some_and(|handle| {
+                    handle.state_rx.borrow().phase == crate::state_machine::ConvState::Idle
+                }) {
+                    break;
+                }
+                // test-timing-allow: polling observes durable turn settlement under a deadline.
+                phoenix_time::timer::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("conversation {id} did not settle reply {count}: {reply}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ordinary_turns_inspect_managed_and_supplied_checkouts_after_cold_reopen() {
+        run_cases(
+            "ordinary_turns_inspect_managed_and_supplied_checkouts_after_cold_reopen",
+            Shape::Multi,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ordinary_turns_inspect_single_managed_and_supplied_checkouts_after_cold_reopen() {
+        run_cases(
+            "ordinary_turns_inspect_single_managed_and_supplied_checkouts_after_cold_reopen",
+            Shape::Single,
+        )
+        .await;
+    }
+
+    async fn run_cases(test_name: &str, shape: Shape) {
+        use crate::tools::managed_project_files::inspect;
+
+        let Some(completed) = std::env::var_os("PHOENIX_CHECKOUT_INSPECTION_CHILD") else {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let marker = root.join("completed");
+            let prefix = module_path!().split_once("::").unwrap().1;
+            let test = format!("{prefix}::{test_name}");
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env("PHOENIX_CHECKOUT_INSPECTION_CHILD", &marker)
+                .env("PHOENIX_MANAGED_PROJECTS", "1")
+                .env("HOME", &root)
+                .env_remove("CODEX_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("PHOENIX_STATE_DIR")
+                .env_remove("PHOENIX_DATA_DIR")
+                .env_remove("PHOENIX_DB_PATH")
+                .env("PHOENIX_TMP_DIR", root.join("tmp"))
+                .env_remove("PHOENIX_LOG_FILE")
+                .env_remove("PHOENIX_FATAL_LOG_FILE")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let status = phoenix_time::timer::timeout(Duration::from_secs(600), child.wait())
+                .await
+                .expect("checkout inspection subprocess timed out")
+                .unwrap();
+            assert!(
+                status.success(),
+                "checkout inspection subprocess failed: {status}"
+            );
+            let outcome = fs::read_to_string(marker)
+                .expect("checkout inspection subprocess did not complete both modes");
+            match outcome.as_str() {
+                "inspected" => println!(
+                    "CHECKOUT_INSPECTION_COMPLETE shape={} modes=managed,supplied phases=warm,cold",
+                    shape.label()
+                ),
+                "legacy-only" => println!(
+                    "CHECKOUT_INSPECTION_UNAVAILABLE shape={} legacy=verified",
+                    shape.label()
+                ),
+                _ => panic!("unknown checkout inspection outcome: {outcome}"),
+            }
+            if std::env::var_os("PHOENIX_REQUIRE_CHECKOUT_INSPECTION").is_some() {
+                assert_eq!(outcome, "inspected", "kernel checkout inspection required");
+            }
+            return;
+        };
+        assert!(crate::runtime::managed_projects_enabled());
+        let available = inspect::available();
+        inspect_project(shape, ProductCreationWorkspace::ManagedWorktree, available).await;
+        inspect_project(shape, ProductCreationWorkspace::UseThisCheckout, available).await;
+        fs::write(
+            completed,
+            if available {
+                "inspected"
+            } else {
+                "legacy-only"
+            },
+        )
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn inspect_project(shape: Shape, workspace: ProductCreationWorkspace, available: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        #[cfg(target_os = "linux")]
+        let parent = root.join("compositions");
+        #[cfg(target_os = "macos")]
+        let parent = root.join("Developer");
+        fs::DirBuilder::new().mode(0o700).create(parent).unwrap();
+        let outside = root.join("outside");
+        fs::write(&outside, OUTSIDE).unwrap();
+        let checkouts = [
+            (root.join("first"), "first-root", FIRST),
+            (root.join("second"), "second-root", SECOND),
+        ];
+        let checkouts = &checkouts[..shape.names().len()];
+        let mut roots = Vec::new();
+        let mut snapshots = Vec::new();
+        for (path, marker, text) in checkouts {
+            fs::create_dir_all(path.join("src")).unwrap();
+            git(path, &["init", "-q", "-b", "main"]);
+            fs::write(path.join("src/lib.rs"), text).unwrap();
+            fs::write(path.join("src/.private"), "private file").unwrap();
+            fs::write(path.join(marker), marker).unwrap();
+            std::os::unix::fs::symlink(&outside, path.join("src/escape")).unwrap();
+            git(path, &["add", "--all"]);
+            git(
+                path,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-qm",
+                    "initial",
+                ],
+            );
+            let snapshot = checkout_snapshot(path);
+            assert!(snapshot.status.is_empty());
+            snapshots.push(snapshot);
+            roots.push(ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: path.to_str().unwrap().into(),
+            });
+        }
+        let shared = root.join("shared");
+        let shared_marker = shared.join("private-to-shared-root");
+        if matches!(shape, Shape::Multi) {
+            fs::create_dir(&shared).unwrap();
+            fs::write(&shared_marker, b"shared").unwrap();
+            roots.push(ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: shared.to_str().unwrap().into(),
+            });
+        }
+        let project = uuid::Uuid::new_v4().to_string();
+        let request = uuid::Uuid::new_v4().to_string();
+        let sources: Vec<_> = checkouts.iter().map(|(path, _, _)| path.clone()).collect();
+        let mut member = None;
+        let mut layout_before = None;
+        for (phase, replies) in [("warm", 1), ("cold", 2)] {
+            let db = open_db(&root).await;
+            let state =
+                crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+                    db.clone(),
+                    Arc::new(InspectionLlm {
+                        shape,
+                        workspace,
+                        available,
+                    }),
+                );
+            state.runtime.start_direct_turn_worker().await.unwrap();
+            if member.is_none() {
+                state.runtime.start_creation_worker().await.unwrap();
+                db.insert_project_blueprint(&project, "Checkout inspection", &roots)
+                    .await
+                    .unwrap();
+                let blueprint = db.get_project_blueprint(&project).await.unwrap().unwrap();
+                let capture =
+                    crate::project_root_observation::validate_project_capture(&blueprint).unwrap();
+                let input = crate::api::types::CreateProductConversationRequest {
+                    request_id: request.clone(),
+                    cwd: project.clone(),
+                    model: None,
+                    effort: None,
+                    objective: OBJECTIVE.into(),
+                    llm_language: None,
+                    images: vec![],
+                    access_plan: None,
+                    workspace,
+                };
+                let expected_roots: Vec<_> = roots
+                    .iter()
+                    .map(|entry| {
+                        let kind = match entry.kind {
+                            ProjectRootKind::GitCheckout => "git_checkout",
+                            ProjectRootKind::Directory => "directory",
+                        };
+                        (kind.into(), entry.location.clone())
+                    })
+                    .collect();
+                crate::conversation_actions::accept_managed_project_member(
+                    &state.runtime,
+                    &project,
+                    &input,
+                    &expected_roots,
+                    Some(&capture),
+                )
+                .await
+                .unwrap();
+                let id = wait_for_publication(&db, &request).await;
+                let job = db
+                    .get_product_creation_job(&request)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(job.intent.workspace, workspace);
+                wait_for_reply(&state.runtime, &db, &id, OPENED, 1).await;
+                member = Some(id);
+            }
+            let id = member.as_deref().unwrap();
+            let layout = published_layout(&db, &request, workspace, &sources).await;
+            let observed = || {
+                let snapshots: Vec<_> = layout
+                    .checkouts
+                    .iter()
+                    .map(|path| checkout_snapshot(path))
+                    .collect();
+                (snapshots, custody_entries(&layout.custody))
+            };
+            if phase == "warm" && workspace == ProductCreationWorkspace::ManagedWorktree {
+                fs::write(layout.checkouts[0].join("src/lib.rs"), MANAGED_FIRST).unwrap();
+            }
+            let before = layout_before.get_or_insert_with(|| {
+                (layout.checkouts.clone(), layout.custody.clone(), observed())
+            });
+            assert_eq!(layout.checkouts, before.0);
+            assert_eq!(layout.custody, before.1);
+            assert_eq!(
+                observed(),
+                before.2,
+                "checkout or custody changed across reopen"
+            );
+            let service = SendChatApplicationService::new(db.clone(), state.runtime.clone());
+            let sent = service
+                .send(SendChatRequest {
+                    conversation_id: id.into(),
+                    origin: InputOrigin::UserApi,
+                    text: format!("{INSPECT}{phase}"),
+                    message_id: uuid::Uuid::new_v4().to_string(),
+                    images: vec![],
+                    files: vec![],
+                    user_agent: None,
+                    expansion_policy: MessageExpansionPolicy::LiteralText,
+                })
+                .await
+                .unwrap();
+            assert_eq!(sent, SendChatOutcome::Delivered);
+            let reply = if available { COMPLETE } else { LEGACY_COMPLETE };
+            wait_for_reply(&state.runtime, &db, id, reply, replies).await;
+            assert_eq!(
+                observed(),
+                before.2,
+                "inspection changed checkout or custody"
+            );
+            let admitted_writes: i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM managed_direct_turn_file_effects WHERE request_id=?1) \
+                    + (SELECT count(*) FROM managed_direct_turn_edits WHERE request_id=?1)",
+            )
+            .bind(&request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(admitted_writes, 0);
+            drop(service);
+            let handle = state.runtime.private_project_test_handle(id).await.unwrap();
+            state
+                .runtime
+                .evict_runtime(id, crate::runtime::EvictionReason::SteeringReconciliation)
+                .await;
+            phoenix_time::timer::timeout(Duration::from_secs(60), handle.event_tx.closed())
+                .await
+                .expect("checkout inspection runtime did not stop");
+            drop(handle);
+            state.runtime.external_effect_shutdown().cancel();
+            state
+                .runtime
+                .signal_fatal_local_authority("checkout_inspection_cold_reopen");
+            drop(state);
+            phoenix_time::timer::timeout(Duration::from_secs(60), db.pool().close())
+                .await
+                .expect("checkout inspection database did not close");
+        }
+        for (path, snapshot) in sources.iter().zip(snapshots) {
+            assert_eq!(checkout_snapshot(path), snapshot);
+        }
+        if matches!(shape, Shape::Multi) {
+            assert_eq!(fs::read(shared_marker).unwrap(), b"shared");
+        }
+        assert_eq!(fs::read_to_string(outside).unwrap(), OUTSIDE);
+    }
+}
