@@ -1,5 +1,5 @@
 import { ManagedEditRecoveryLink } from '../components/Projects/ManagedEditRecoveryLink';
-import { conversationGroundingContext } from '../components/FileExplorer/groundingContext';
+import { conversationGroundingContext, gateProjectGrounding } from '../components/FileExplorer/groundingContext';
 import { resolveFilePathAgainstRoot } from '../utils/filePathTarget';
 import { defaultAccessPlan, hasPlanChoice, resolvePlanRoute } from '../accessPlans';
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useReducer } from 'react';
@@ -1932,14 +1932,20 @@ function ConversationPageContent({
     }
   }, [convStateForChildren.type, conversationId]);
   const handleSendTextOnly = useCallback((text: string) => handleSend(text, []), [handleSend]);
-  const grounding = conversationGroundingContext(conversation ?? null, routePrefix === '/global');
+  const grounding = gateProjectGrounding(conversationGroundingContext(conversation ?? null, routePrefix === '/global'), {
+    conversationId: conversationId ?? null,
+    confirmedLive: confirmedLive && !isArchived && !serverArchived
+      && !new URLSearchParams(location.search).has('source_transcript'),
+  });
   const isCoordinatorHome = grounding.kind === 'coordinator_home';
-  const fileRootPath = isArchived || !conversation
+  const projectFileBrowser = grounding.kind === 'project_member';
+  const fileRootPath = isArchived || !conversation || projectFileBrowser || grounding.kind === 'project_unavailable'
     ? null
     : (isCoordinatorHome ? conversation.cwd : (conversation.worktree_path ?? conversation.cwd));
+  const canBrowseFiles = projectFileBrowser || !!fileRootPath;
   const handleOpenFiles = useCallback(() => {
-    if (fileRootPath) setShowFileBrowser(true);
-  }, [fileRootPath]);
+    if (canBrowseFiles) setShowFileBrowser(true);
+  }, [canBrowseFiles]);
   const handleOpenMobileTerminal = useCallback(() => {
     setShowMobileTerminal(true);
   }, []);
@@ -1948,8 +1954,8 @@ function ConversationPageContent({
     requestAnimationFrame(() => terminalLauncherRef.current?.focus({ preventScroll: true }));
   }, []);
   useEffect(() => {
-    if (!fileRootPath) setShowFileBrowser(false);
-  }, [fileRootPath]);
+    if (!canBrowseFiles) setShowFileBrowser(false);
+  }, [canBrowseFiles]);
   const openFileState = fileRootPath ? fileExplorer.openFileState : null;
   const browserViewerOpen = !isArchived && browserOpen;
   const inspectViewerOpen = !isArchived && inspectOpen;
@@ -2683,7 +2689,7 @@ function ConversationPageContent({
         phaseStateUpdatedAt={atom.phaseStateUpdatedAt}
         firstByteRequestId={atom.firstByteRequestId}
         turnRetryContext={atom.turnRetryContext}
-        onOpenFiles={isDesktop || !fileRootPath ? undefined : handleOpenFiles}
+        onOpenFiles={isDesktop || !canBrowseFiles ? undefined : handleOpenFiles}
         workspaceAction={canMutateCurrentConversation && !isArchived && !isCoordinatorHome
           && !conversation.parent_conversation_id && conversation.runtime_role !== 'sub_agent'
           && convStateForChildren.type !== 'provisioning' && convStateForChildren.type !== 'client_decode_error'
@@ -2786,11 +2792,11 @@ function ConversationPageContent({
       )}
 
       {/* Mobile file browser overlay */}
-      {fileRootPath && (
+      {canBrowseFiles && conversation && (
         <FileBrowserOverlay
           grounding={grounding}
           isOpen={showFileBrowser}
-          rootPath={fileRootPath}
+          rootPath={fileRootPath ?? ''}
           conversationId={conversation.id}
           onClose={() => setShowFileBrowser(false)}
           onFileSelect={handleFileSelect}

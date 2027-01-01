@@ -1,0 +1,19 @@
+.project-files {
+  padding: 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.project-files ul {
+  list-style: none;
+  margin: 0;
+  padding-inline-start: 0.75rem;
+}
+
+.project-files summary {
+  cursor: pointer;
+  padding-block: 0.2rem;
+}
+
+.project-files pre {
+  white-space: pre-wrap;
+}

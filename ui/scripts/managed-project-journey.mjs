@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, readdirSync, renameSync, mkdirSync, rmdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync, mkdirSync, rmdirSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
 import { randomUUID } from 'node:crypto';
+import { verifyProjectFiles } from './project-files-witness.mjs';
 
 const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password,
   PHOENIX_PROJECT_GIT_ROOT: first, PHOENIX_PROJECT_GIT_ROOT_TWO: second,
@@ -152,6 +153,20 @@ try {
   for (const root of [first, second, managedFirst, managedSecond]) assert.equal(status(root), '');
   assert.equal(readFileSync(join(shared, 'sentinel'), 'utf8'), 'shared sentinel');
   assert.deepEqual(readdirSync(shared), ['sentinel']);
+  writeFileSync(join(shared, 'sentinel'), 'live shared browser text');
+  let filesEndpoint;
+  try {
+    filesEndpoint = await verifyProjectFiles(page, {
+      checkouts: [
+        { path: managedFirst, name: 'original', text: 'first sentinel' },
+        { path: managedSecond, name: 'original', text: 'second sentinel' },
+      ],
+      shared: { name: 'sentinel', text: 'live shared browser text' },
+      ordinaryPath: managedFirst,
+    });
+  } finally {
+    writeFileSync(join(shared, 'sentinel'), 'shared sentinel');
+  }
   await page.reload();
   await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor({ timeout: 120000 });
   await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).waitFor({ timeout: 120000 });
@@ -261,6 +276,7 @@ try {
   const archived = page.waitForResponse(r => r.url().endsWith(`/api/managed-projects/${project.id}/archive`) && r.request().method() === 'POST');
   await panel.getByRole('button', { name: 'Confirm archive' }).click();
   assert.equal((await archived).status(), 204);
+  assert.equal((await context.request.get(filesEndpoint)).status(), 404);
   const replayArchived = await context.request.post(memberPath, { data: originalRequest, headers: { origin: baseURL } });
   assert.equal(replayArchived.status(), 202, await replayArchived.text());
   assert.deepEqual(await replayArchived.json(), body);

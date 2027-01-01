@@ -95,6 +95,37 @@ impl Database {
         Ok(roots)
     }
 
+    pub(super) async fn supplied_browser_roots(
+        &self,
+        request: &str,
+    ) -> DbResult<Vec<ProjectBrowserRoot>> {
+        self.verify_published_direct_project_workspace(request)
+            .await?;
+        self.supplied_roots(request)
+            .await?
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, root)| {
+                let shared = root.kind == "directory";
+                let identity = if shared {
+                    root.directory
+                } else {
+                    root.checkout.map(|id| id.checkout)
+                }
+                .ok_or_else(|| DbError::Serialization("unidentified supplied root".into()))?;
+                let ordinal = i64::try_from(ordinal)
+                    .map_err(|_| DbError::Serialization("invalid root ordinal".into()))?;
+                Ok(ProjectBrowserRoot::new(
+                    ordinal,
+                    &root.configured,
+                    root.path,
+                    identity,
+                    shared,
+                ))
+            })
+            .collect()
+    }
+
     pub async fn supplied_project_tool_roots(
         &self,
         request: &str,

@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
+import { verifyProjectFiles } from './project-files-witness.mjs';
 
 const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password, PHOENIX_PROJECT_GIT_ROOT: first, PHOENIX_PROJECT_GIT_ROOT_TWO: second, PHOENIX_PROJECT_SHARED_ROOT: shared } = process.env;
 const waitForHarness = () => new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
 const git = (root, ...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
 const roots = second ? [first, second] : [first];
+if (second) writeFileSync(`${shared}/live`, 'previous shared content');
 const before = roots.map(root => ({ status: git(root, 'status', '--porcelain', '--untracked-files=all'), head: git(root, 'rev-parse', 'HEAD'), worktrees: git(root, 'worktree', 'list', '--porcelain'), original: readFileSync(`${root}/original`, 'utf8'), untracked: readFileSync(`${root}/existing-untracked`, 'utf8') }));
 const browser = await chromium.launch({ headless: true });
 try {
@@ -71,7 +73,14 @@ try {
   await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor();
   assert.equal(await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).count(), 1);
   roots.forEach((root, i) => assert.deepEqual({ status: git(root, 'status', '--porcelain', '--untracked-files=all'), head: git(root, 'rev-parse', 'HEAD'), worktrees: git(root, 'worktree', 'list', '--porcelain'), original: readFileSync(`${root}/original`, 'utf8'), untracked: readFileSync(`${root}/existing-untracked`, 'utf8') }, before[i]));
-  if (second) { writeFileSync(`${shared}/live`, 'live shared content'); }
+  if (second) {
+    writeFileSync(`${shared}/live`, 'live shared content');
+  }
+  await verifyProjectFiles(page, {
+    checkouts: before.map((root, i) => ({ path: roots[i], name: 'original', text: root.original })),
+    shared: second ? { name: 'live', text: 'live shared content' } : undefined,
+    ordinaryPath: first,
+  });
   console.log(JSON.stringify({ phase: 'supplied-first-response', requestId: body.request_id, productId: body.product_conversation_id, shape: roots.length }));
   await waitForHarness();
   await page.reload();

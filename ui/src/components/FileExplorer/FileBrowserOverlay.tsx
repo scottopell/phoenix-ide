@@ -5,6 +5,7 @@
 
 import { X } from 'lucide-react';
 import { FileTree } from './FileTree';
+import { ProjectFiles } from './ProjectFiles';
 import './FileBrowserOverlay.css';
 import { ORDINARY_GROUNDING, type GroundingContext } from './groundingContext';
 
@@ -18,8 +19,9 @@ interface Props {
 }
 
 export function FileBrowserOverlay({ isOpen, rootPath, conversationId, onClose, onFileSelect, grounding = ORDINARY_GROUNDING }: Props) {
-  if (!isOpen) return null;
+  if (!isOpen || grounding.kind === 'project_unavailable') return null;
 
+  const projectMember = grounding.kind === 'project_member' ? grounding.memberId : null;
   const displayPath = rootPath.length > 40
     ? '.../' + rootPath.split('/').slice(-2).join('/')
     : rootPath;
@@ -29,7 +31,7 @@ export function FileBrowserOverlay({ isOpen, rootPath, conversationId, onClose, 
       <div className="file-browser-container" onClick={e => e.stopPropagation()}>
         <div className="file-browser-header">
           <div className="file-browser-heading">
-            <div className="file-browser-path" title={rootPath}>{displayPath}</div>
+            <div className="file-browser-path" title={projectMember ? undefined : rootPath}>{projectMember ? 'Project files · read-only' : displayPath}</div>
             {grounding.kind === 'coordinator_home' && (
               <div>Coordinator home · Scope: {grounding.workScopeId ?? 'unavailable'}</div>
             )}
@@ -39,12 +41,12 @@ export function FileBrowserOverlay({ isOpen, rootPath, conversationId, onClose, 
           </button>
         </div>
         <div className="file-browser-content">
-          <FileTree
+          {projectMember ? <ProjectFiles key={projectMember} memberId={projectMember} /> : <FileTree
             key={`${conversationId}\0${rootPath}`}
             rootPath={rootPath}
             onFileSelect={onFileSelect}
             conversationId={conversationId}
-          />
+          />}
         </div>
       </div>
     </div>

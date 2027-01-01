@@ -48,6 +48,15 @@ pub(crate) fn process_log_config() -> &'static LogConfig {
     PROCESS_LOG_CONFIG.get_or_init(LogConfig::from_env)
 }
 
+pub(crate) fn browser_protected_log_paths(config: &LogConfig) -> std::io::Result<Vec<PathBuf>> {
+    config
+        .file
+        .iter()
+        .chain(&config.fatal_file)
+        .map(|path| path_identity(path))
+        .collect()
+}
+
 thread_local! {
     /// What the logging hook hands to the fatal hook it chains to, and gets back.
     static TRACE: std::cell::Cell<Option<backtrace::Trace>> = const { std::cell::Cell::new(None) };

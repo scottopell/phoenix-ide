@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FileBrowserOverlay } from './FileBrowserOverlay';
+import { gateProjectGrounding } from './groundingContext';
 
 function Browser({ onFileSelect }: {
   onFileSelect: (filePath: string, rootDir: string) => void;
@@ -27,6 +28,26 @@ afterEach(() => {
 });
 
 describe('FileBrowserOverlay', () => {
+  it('removes an open Project browser on readiness loss without fetching the ordinary tree', async () => {
+    const fetcher = vi.fn(async (_url: string) => Response.json({
+      kind: 'roots', roots: [{ ordinal: 0, label: 'Member checkout' }],
+    }));
+    vi.stubGlobal('fetch', fetcher);
+    function Surface({ live }: { live: boolean }) {
+      return <MemoryRouter>
+        <FileBrowserOverlay isOpen rootPath="/ordinary" conversationId="member"
+          grounding={gateProjectGrounding({ kind: 'project_member', memberId: 'member' },
+            { conversationId: 'member', confirmedLive: live })}
+          onClose={() => {}} onFileSelect={() => {}} />
+      </MemoryRouter>;
+    }
+    const { rerender } = render(<Surface live />);
+    await screen.findByText('Member checkout');
+    rerender(<Surface live={false} />);
+    expect(screen.queryByText('Member checkout')).toBeNull();
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/managed-projects/members/member/files']);
+  });
+
   it('lists and opens files without Git requests or a workspace diff action', async () => {
     const fetchMock = vi.fn(async (input: string) => {
       const pathname = new URL(input, 'http://localhost').pathname;
