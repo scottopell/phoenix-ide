@@ -10,14 +10,19 @@ function openDirectory(label: string) {
 
 function mockFiles() {
   let status = 200;
+  let finishDirectory: (response: Response) => void = () => {};
+  const pendingDirectory = new Promise<Response>(resolve => { finishDirectory = resolve; });
   const fetcher = vi.fn(async (input: string) => {
     const query = new URL(input, 'http://localhost').searchParams;
     if (query.has('text')) return new Response(JSON.stringify({ kind: 'text', text: 'authorized text' }), { status });
-    if (query.has('root')) return Response.json({ kind: 'directory', entries: [{ name: 'note.txt', directory: false }] });
+    if (query.get('path') === 'pending') return pendingDirectory;
+    if (query.has('root')) return Response.json({ kind: 'directory', entries: [
+      { name: 'note.txt', directory: false }, { name: 'pending', directory: true },
+    ] });
     return Response.json({ kind: 'roots', roots: [{ ordinal: 0, label: 'Verified checkout' }] });
   });
   vi.stubGlobal('fetch', fetcher);
-  return { fetcher, deny: (code: number) => { status = code; } };
+  return { fetcher, finishDirectory, deny: (code: number) => { status = code; } };
 }
 
 afterEach(() => {
@@ -26,7 +31,29 @@ afterEach(() => {
 });
 
 describe('Project files session', () => {
-  it.each([401, 403, 404])('discards visible preview state and hidden directory cache on %s', async status => {
+  it.each([401, 403, 404])('clears a visible preview when an outstanding directory read returns %s', async status => {
+    const { fetcher, finishDirectory } = mockFiles();
+    render(<ProjectFiles memberId="member" />);
+    await screen.findByText('Verified checkout');
+    openDirectory('Verified checkout');
+    await screen.findByText('pending');
+    openDirectory('pending');
+    await waitFor(() => expect(fetcher.mock.calls.some(([url]) => url.endsWith('path=pending'))).toBe(true));
+    fireEvent.click(screen.getByRole('button', { name: 'note.txt' }));
+    expect(await screen.findByText('authorized text')).toBeVisible();
+    expect(screen.getByText('Verified checkout')).not.toBeVisible();
+    expect(screen.getByRole('button', { name: 'Back to Project files' })).toBeVisible();
+
+    finishDirectory(new Response(null, { status }));
+    await screen.findByText(/Project files unavailable/);
+    expect(screen.queryByText('authorized text')).toBeNull();
+    expect(screen.queryByText('Verified checkout')).toBeNull();
+    expect(screen.queryByText('note.txt')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Back to Project files', hidden: true })).toBeNull();
+    expect(fetcher.mock.calls.every(([url]) => url.startsWith('/api/managed-projects/members/member/files'))).toBe(true);
+  });
+
+  it.each([401, 403, 404])('discards the Back cache when reopening a file returns %s', async status => {
     const { deny, fetcher } = mockFiles();
     render(<ProjectFiles memberId="member" />);
     await screen.findByText('Verified checkout');

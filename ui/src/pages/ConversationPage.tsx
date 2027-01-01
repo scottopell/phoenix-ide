@@ -1942,7 +1942,7 @@ function ConversationPageContent({
   const fileRootPath = isArchived || !conversation || projectFileBrowser || grounding.kind === 'project_unavailable'
     ? null
     : (isCoordinatorHome ? conversation.cwd : (conversation.worktree_path ?? conversation.cwd));
-  const canBrowseFiles = projectFileBrowser || !!fileRootPath;
+  const canBrowseFiles = projectFileBrowser ? !isDesktop : !!fileRootPath;
   const handleOpenFiles = useCallback(() => {
     if (canBrowseFiles) setShowFileBrowser(true);
   }, [canBrowseFiles]);
