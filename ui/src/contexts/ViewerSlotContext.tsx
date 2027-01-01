@@ -372,23 +372,17 @@ export function ViewerSlotProvider({
   const enteredScopeRef = useRef<string | undefined | typeof UNSET_SCOPE>(UNSET_SCOPE);
   const restorationScheduledForScopeRef = useRef<string | undefined>(undefined);
   const [restorationSettledScope, setRestorationSettledScope] = useState<string | undefined | typeof UNSET_SCOPE>(UNSET_SCOPE);
+  const browserSessionReady = browserSessionStateLoaded && browserSessionActive !== undefined;
   useEffect(() => {
     const isEntry = enteredScopeRef.current !== scopeKey;
     if (!isEntry) return;
     restorationScheduledForScopeRef.current = undefined;
-    if (!scopeKey) {
-      enteredScopeRef.current = scopeKey;
-      setRestorationSettledScope(scopeKey);
-      return;
-    }
-    if (!browserSessionStateLoaded || browserSessionActive === undefined) return;
-    if (location.key === 'default') {
-      enteredScopeRef.current = scopeKey;
-      setRestorationSettledScope(scopeKey);
-      return;
-    }
+    // Record URL-authoritative entries before normalization replaces the URL,
+    // even when browser readiness is still pending.
     if (
-      searchParams.has(VIEWER_PARAM)
+      !scopeKey
+      || location.key === 'default'
+      || searchParams.has(VIEWER_PARAM)
       || searchParams.has(FILE_PARAM)
       || searchParams.has(ROOT_PARAM)
       || searchParams.has(DIFF_PRESENTATION_PARAM)
@@ -400,6 +394,7 @@ export function ViewerSlotProvider({
       setRestorationSettledScope(scopeKey);
       return;
     }
+    if (!browserSessionReady) return;
     const stored = getLastViewer(scopeKey);
     if (!stored) {
       enteredScopeRef.current = scopeKey;
@@ -422,7 +417,7 @@ export function ViewerSlotProvider({
         for (const value of storedParams.getAll(param)) next.append(param, value);
       }
     });
-  }, [scopeKey, browserSessionActive, browserSessionStateLoaded, location.key, searchParams, writeUrl]);
+  }, [scopeKey, browserSessionActive, browserSessionReady, location.key, searchParams, writeUrl]);
 
   useEffect(() => {
     if (restorationScheduledForScopeRef.current !== scopeKey) return;
@@ -457,7 +452,9 @@ export function ViewerSlotProvider({
     && browserSessionStateLoaded
     && browserSessionActive === true
     && slot.kind === 'none';
-  const restorationSettled = restorationSettledScope === scopeKey && !browserAutoOpenPending;
+  const restorationSettled = restorationSettledScope === scopeKey
+    && (!scopeKey || browserSessionReady)
+    && !browserAutoOpenPending;
   const clearStoredBrowserSnapshot = useCallback((key: string | undefined) => {
     if (!key) return;
     const stored = getLastViewer(key);

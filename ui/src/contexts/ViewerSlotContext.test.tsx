@@ -611,6 +611,69 @@ describe('ViewerSlot — browser-session edges (REQ-VS-008/009)', () => {
     expect(locations.every((location) => location === entry)).toBe(true);
   });
 
+  it.each([
+    ['cold', 'active_pr'],
+    ['cold', 'workspace'],
+    ['in-app', 'active_pr'],
+    ['in-app', 'workspace'],
+  ])('keeps a %s explicit %s diff entry empty when readiness arrives after normalization', (entry, target) => {
+    const stored = 'viewer=prose&file=%2Frepo%2FREADME.md&root=%2Frepo&keep=stale';
+    setLastViewer('conv-A', stored);
+    const explicit = {
+      pathname: '/c/conv-A',
+      search: `?viewer=diff&presentation=fullscreen&target=${target}&keep=current`,
+      hash: '#message-1',
+    };
+    const state = { source: 'reader' };
+    let latest: ViewerSlotValue | null = null;
+    let restorationSettled = false;
+    const visits: { location: Location; readerKey: string }[] = [];
+    function Harness() {
+      const location = useLocation();
+      const navigate = useNavigate();
+      const [loaded, setLoaded] = useState(false);
+      const scopeKey = location.pathname === explicit.pathname ? 'conv-A' : undefined;
+      return (
+        <ViewerSlotProvider scopeKey={scopeKey} browserSessionActive={scopeKey ? true : undefined} browserSessionStateLoaded={loaded}>
+          <button onClick={() => navigate(explicit, { state })}>enter diff</button>
+          <button onClick={() => setLoaded(true)}>load</button>
+          <button onClick={() => navigate('/')}>leave</button>
+          <button onClick={() => navigate('/c/conv-A?keep=next')}>enter bare</button>
+          <Capture onCtx={(ctx) => { latest = ctx; }} />
+          <RestorationCapture onSettled={(settled) => { restorationSettled = settled; }} />
+          <ReaderLocationCapture onLocation={(location, readerKey) => { visits.push({ location, readerKey }); }} />
+        </ViewerSlotProvider>
+      );
+    }
+    const { getByText } = render(
+      <MemoryRouter initialEntries={[entry === 'cold' ? { ...explicit, state } : '/']}>
+        <Harness />
+      </MemoryRouter>,
+    );
+
+    if (entry === 'in-app') fireEvent.click(getByText('enter diff'));
+    const requested = visits.find((visit) => visit.location.search === explicit.search)!;
+    const normalized = visits.at(-1)!;
+    expect(normalized.location).toMatchObject({ ...explicit, search: '?keep=current', state });
+    expect(normalized.location.key).not.toBe(requested.location.key);
+    expect(normalized.readerKey).toBe(requested.location.key);
+    expect(restorationSettled).toBe(false);
+
+    fireEvent.click(getByText('load'));
+    expect(latest!.slot.kind).toBe('none');
+    expect(restorationSettled).toBe(true);
+    expect(visits.at(-1)?.location).toBe(normalized.location);
+    expect(getLastViewer('conv-A')).toBe(stored);
+
+    fireEvent.click(getByText('leave'));
+    fireEvent.click(getByText('enter bare'));
+    expect(latest!.slot).toMatchObject({ kind: 'prose', file: { path: '/repo/README.md' } });
+    expect(restorationSettled).toBe(true);
+    const restored = new URLSearchParams(visits.at(-1)?.location.search);
+    expect(restored.get('keep')).toBe('next');
+    expect(restored.get('viewer')).toBe('prose');
+  });
+
   it('settles and discards a malformed stored viewer snapshot', async () => {
     setLastViewer('conv-A', 'viewer=unknown-kind');
     let restorationSettled = false;
