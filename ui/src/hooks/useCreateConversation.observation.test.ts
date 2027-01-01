@@ -1372,7 +1372,10 @@ describe('exact-request creation observation', () => {
     apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
     await act(async () => { await hook.result.current.handleSend(); });
     expect(storedCreation()).toMatchObject({ kind: 'paused', request: { request_id: 'request-2', objective: 'Edited recovery objective' } });
-    expect(hook.result.current.draft).toBe('Edited recovery objective');
+    expect(hook.result.current.savedRequest?.objective).toBe('Edited recovery objective');
+    expect(hook.result.current.savedSubmissionReadOnly).toBe(true);
+    expect(hook.result.current.draft).toBe('');
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).not.toBe('Edited recovery objective');
     if (status === 400) expect(hook.result.current.error).toBe(guidance);
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
     expect(readManagedRecoveryDraft()).toBeNull();
@@ -1380,18 +1383,26 @@ describe('exact-request creation observation', () => {
     const reloaded = mountCreation();
     await act(async () => { await apiMock.getEnv.mock.results.at(-1)?.value; });
     expect(reloaded.result.current.savedRequest?.objective).toBe('Edited recovery objective');
+    expect(reloaded.result.current.savedSubmissionReadOnly).toBe(true);
+    expect(reloaded.result.current.draft).not.toBe('Edited recovery objective');
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).not.toBe('Edited recovery objective');
     expect(reloaded.result.current.recoverySelectionRequired).toBe(true);
     expect(reloaded.result.current.canSend).toBe(false);
   });
 
-  it('retains the uncertain request if persisting a rejection fails', async () => {
+  it('retains the durable request if persisting a rejection fails', async () => {
     apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Admission failed', 400));
-    creationStoreMock.storeProductCreationRequest.mockRejectedValueOnce(new Error('storage unavailable'));
+    creationStoreMock.storeProductCreationRequest
+      .mockImplementationOnce(async (stored: { request: { request_id: string } }) => {
+        creationStoreState.records.set(stored.request.request_id, stored);
+      })
+      .mockRejectedValueOnce(new Error('storage unavailable'));
     const hook = mountCreation();
     await prepareCreation(hook);
     act(() => hook.result.current.selectManagedProject({ id: 'project-1', name: 'Project', checkout_one: '/checkout', checkout_two: null, shared_folder: null }));
     await act(async () => { await hook.result.current.handleSend(); });
-    expect(storedCreation()).toMatchObject({ kind: 'uncertain', request: { objective: 'Create the original objective' } });
+    expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+    expect(storedCreation()).toMatchObject({ kind: 'paused', request: { objective: 'Create the original objective' } });
     expect(hook.result.current.error).toContain('Unable to preserve the rejected Project request');
   });
 
