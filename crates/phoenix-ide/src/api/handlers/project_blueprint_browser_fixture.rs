@@ -8157,6 +8157,11 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     .await
     .unwrap();
     assert_eq!(status, StatusCode::ACCEPTED);
+    sqlx::query("INSERT INTO managed_project_members (request_id) VALUES (?1)")
+        .bind(&request)
+        .execute(db.pool())
+        .await
+        .unwrap();
     db.qualification_enable_worker_project(&request);
     let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel();
     let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();

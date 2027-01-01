@@ -6924,22 +6924,11 @@ mod product_creation_delivery_replay_tests {
         let db = Database::open_creation_pre_source_identity_for_test(db_path.to_str().unwrap())
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE project_parent_first_preparations (request_id TEXT NOT NULL, destination TEXT NOT NULL)")
-            .execute(db.pool()).await.unwrap();
-        sqlx::query("CREATE TABLE product_creation_custody_epoch (singleton INTEGER PRIMARY KEY, reservation_events INTEGER NOT NULL)")
-            .execute(db.pool()).await.unwrap();
-        sqlx::query("INSERT INTO product_creation_custody_epoch VALUES (1, 0)")
-            .execute(db.pool())
-            .await
-            .unwrap();
         let home = tempfile::tempdir().unwrap();
-        let mut claimed = accept_and_claim_product_at(&db, "legacy-pin", &repo).await;
         let (oid, base) = strict_product_creation_pin(&repo).unwrap();
-        let published = accept_and_claim_product_at(&db, "legacy-published-worker", &repo).await;
-        let published_path = deterministic_worktree_path(
-            repo.to_str().unwrap(),
-            published.job.product_conversation_id.as_str(),
-        );
+        let published_product = "legacy-published-product";
+        let interrupted_product = "legacy-interrupted-product";
+        let published_path = deterministic_worktree_path(repo.to_str().unwrap(), published_product);
         std::fs::create_dir_all(published_path.parent().unwrap()).unwrap();
         crate::git_ops::run_git(
             &repo,
@@ -6958,91 +6947,17 @@ mod product_creation_delivery_replay_tests {
         )
         .unwrap();
         let published_path_str = published_path.to_str().unwrap().to_string();
-        let mut conversation = stale_delivery_conversation(
-            "legacy-published-conversation",
-            &published.job.product_conversation_id,
-            &published_path_str,
-        );
-        conversation.archived = false;
-        conversation.model = Some("gpt-6.2-sol".to_string());
-        conversation.conv_mode = ConvMode::DetachedProductCreation {
-            worktree_path: NonEmptyString::new(published_path_str.clone()).unwrap(),
-            base_branch: NonEmptyString::new(base.clone()).unwrap(),
-        };
-        advance_product_metadata_for_test(&db, &published).await;
-        assert!(db
-            .publish_product_creation_atomically(&ProductCreationPublishInput {
-                request_id: "legacy-published-worker".to_string(),
-                claim: published.claim.clone(),
-                conversation,
-                authority_kind: AuthorityKind::RestrictedExplore,
-                environment: EnvironmentContext::AllocatedWorktree {
-                    cwd: published_path_str.clone(),
-                    worktree_path: published_path_str.clone(),
-                    branch_name: None,
-                    base_branch: Some(base.clone()),
-                },
-                git_publication: Some(ProductCreationGitPublicationFacts {
-                    repository_root: repo.to_str().unwrap().to_string(),
-                    exact_checkout_oid: oid.clone(),
-                }),
-            })
-            .await
-            .unwrap());
-        let delivery = crate::db::ClaimedProductCreationJob {
-            claim: published.claim,
-            job: db
-                .get_product_creation_job("legacy-published-worker")
-                .await
-                .unwrap()
-                .unwrap(),
-        };
-        sqlx::query("CREATE TABLE managed_project_members (request_id TEXT PRIMARY KEY, delivery_claim_state TEXT NOT NULL)")
-            .execute(db.pool()).await.unwrap();
-        let fingerprint = "product-create:legacy-published-worker".to_string();
-        db.append_product_creation_steering_entry(
-            &delivery,
-            &phoenix_core::domain::sm_event::SteerEntry {
-                text: delivery.job.intent.objective.clone(),
-                origin: delivery.job.intent.origin.input_origin(),
-                message_id: delivery.job.request_id.clone(),
-                llm_text: None,
-                images: Vec::new(),
-                files: Vec::new(),
-                user_agent: None,
-                skill_invocation: None,
-            },
-            &fingerprint,
-        )
-        .await
-        .unwrap();
-        assert!(db
-            .complete_product_creation_delivery(
-                &delivery.job.request_id,
-                &delivery.claim,
-                &crate::db::SteeringAcceptanceFingerprint::Exact(fingerprint),
-                &delivery.job.intent.live_intent().unwrap(),
-            )
-            .await
-            .unwrap());
-        assert!(db
-            .resolve_ordinary_product_conversation(delivery.job.product_conversation_id.as_str())
-            .await
-            .is_ok());
-        sqlx::query("DROP TABLE managed_project_members")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        assert!(db
-            .remove_steering_entry("legacy-published-conversation", "legacy-published-worker")
-            .await
-            .unwrap());
-        sqlx::query("UPDATE product_creation_jobs SET pin_exact_checkout_oid = ?2, pin_logical_base = ?3, pin_freshness = 'fresh' WHERE request_id = ?1")
-            .bind("legacy-pin").bind(&oid).bind(&base).execute(db.pool()).await.unwrap();
-        let path = deterministic_worktree_path(
-            repo.to_str().unwrap(),
-            claimed.job.product_conversation_id.as_str(),
-        );
+        sqlx::query("INSERT INTO work_scopes (id, authority_kind, environment_kind, cwd, worktree_path, base_branch, created_at, updated_at) VALUES ('legacy-scope', 'restricted_explore', 'allocated_worktree', ?1, ?1, ?2, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')")
+            .bind(&published_path_str).bind(&base).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_conversations (id, kind, ordinary_lifecycle) VALUES (?1, 'ordinary', 'open')")
+            .bind(published_product).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO conversations (id, product_conversation_id, work_scope_id, runtime_role, user_initiated, cm_kind, model, state_updated_at, created_at, updated_at) VALUES ('legacy-published-conversation', ?1, 'legacy-scope', 'user', 1, 'detached_product_creation', 'gpt-6.2-sol', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')")
+            .bind(published_product).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, published_product_id, published_conversation_id, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, provisioning_stage) VALUES ('legacy-published-worker', ?1, ?2, 'inspect', 'phoenix-native', 'published', ?1, 'legacy-published-conversation', 0, 0, 1, 'finalize_publication')")
+            .bind(published_product).bind(repo.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros, pin_exact_checkout_oid, pin_logical_base, pin_freshness) VALUES ('legacy-pin', ?1, ?2, 'inspect', 'phoenix-native', 'claimed', 0, 0, 1, 'worker', 'token', 1, ?3, ?4, 'fresh')")
+            .bind(interrupted_product).bind(repo.to_str().unwrap()).bind(&oid).bind(&base).execute(db.pool()).await.unwrap();
+        let path = deterministic_worktree_path(repo.to_str().unwrap(), interrupted_product);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         crate::git_ops::run_git(
             &repo,
@@ -7051,36 +6966,8 @@ mod product_creation_delivery_replay_tests {
         .unwrap();
         write_product_creation_owner_marker(&path, "legacy-owner").unwrap();
         std::fs::write(path.join("user-data"), "preserve").unwrap();
-        assert!(db
-            .reserve_product_creation_resource(
-                "legacy-pin:worktree",
-                "legacy-pin",
-                &claimed.claim,
-                repo.to_str().unwrap(),
-                path.to_str().unwrap(),
-                phoenix_time::utc_now()
-            )
-            .await
-            .unwrap());
-        assert!(db
-            .record_product_creation_resource_ownership(
-                "legacy-pin",
-                &claimed.claim,
-                path.to_str().unwrap(),
-                "legacy-owner",
-                phoenix_time::utc_now()
-            )
-            .await
-            .unwrap());
-        sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = 'legacy-pin'").execute(db.pool()).await.unwrap();
-        sqlx::query("DROP TABLE project_parent_first_preparations")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        sqlx::query("DROP TABLE product_creation_custody_epoch")
-            .execute(db.pool())
-            .await
-            .unwrap();
+        sqlx::query("INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, ownership_token, created_at_unix_micros, updated_at_unix_micros) VALUES ('legacy-pin:worktree', 'legacy-pin', 1, ?1, ?2, 'reserved', 'legacy-owner', 0, 0)")
+            .bind(repo.to_str().unwrap()).bind(path.to_str().unwrap()).execute(db.pool()).await.unwrap();
         db.pool().close().await;
         drop(db);
         let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
@@ -7125,7 +7012,7 @@ mod product_creation_delivery_replay_tests {
             std::fs::read_to_string(published_path.join("published-user-data")).unwrap(),
             "preserve published work"
         );
-        claimed = db
+        let claimed = db
             .claim_product_creation(
                 "legacy-pin",
                 "replay-worker",

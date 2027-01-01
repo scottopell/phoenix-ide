@@ -11386,14 +11386,27 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn migration_241_reserves_existing_pending_managed_attempts() {
         let db = Database::open_in_memory_prefix_for_test(240).await.unwrap();
+        let now = phoenix_time::utc_now();
+        let future_lease = (now + chrono::Duration::hours(1)).timestamp_micros();
         for request in [
             "upgrade-pending-one",
             "upgrade-pending-four",
             "upgrade-scheduled-four",
         ] {
-            let staged = staged_delivery(&db, request).await;
+            let product = format!("product-{request}");
+            let conversation = format!("conversation-{request}");
+            let scope = format!("scope-{request}");
+            sqlx::query("INSERT INTO work_scopes (id, authority_kind, environment_kind, cwd, created_at, updated_at) VALUES (?1, 'work', 'unowned_cwd', '/repo/a', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')")
+                .bind(&scope).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO product_conversations (id, kind, ordinary_lifecycle) VALUES (?1, 'ordinary', 'open')")
+                .bind(&product).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO conversations (id, product_conversation_id, work_scope_id, runtime_role, user_initiated, archived, state_updated_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'user', 1, 1, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')")
+                .bind(&conversation).bind(&product).bind(&scope).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros, published_product_id, published_conversation_id, provisioning_stage) VALUES (?1, ?2, '/repo/a', 'inspect repository', 'phoenix-native', 'delivery_pending', 0, 0, 1, 'worker', 'token', ?4, ?2, ?3, 'bootstrap_initial_turn')")
+                .bind(request).bind(&product).bind(&conversation).bind(future_lease).execute(db.pool()).await.unwrap();
             sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES (?1, ?1, 0)")
                 .bind(request)
                 .execute(db.pool())
@@ -11413,7 +11426,6 @@ mod product_creation_tests {
                 sqlx::query("UPDATE product_creation_jobs SET claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = 0 WHERE request_id = ?1")
                     .bind(request).execute(db.pool()).await.unwrap();
             }
-            assert_eq!(staged.job.status, "delivery_pending");
         }
         assert_eq!(
             crate::migrations::run_pending_migrations(db.pool())
@@ -11439,7 +11451,6 @@ mod product_creation_tests {
                 .unwrap(),
             0
         );
-        let now = phoenix_time::utc_now();
         db.test_set_product_creation_now(now);
         let claimed = db
             .claim_next_product_creation_delivery(
@@ -14846,65 +14857,38 @@ mod product_creation_tests {
         let path = directory.path().join("legacy.db");
         let path = path.to_str().unwrap();
         let db = Database::open_prefix_for_test(path, 226).await.unwrap();
-        install_seed_only_custody_epoch(&db).await;
-        sqlx::query("CREATE TABLE managed_project_members (request_id TEXT PRIMARY KEY, delivery_claim_state TEXT NOT NULL)")
-            .execute(db.pool()).await.unwrap();
-        let delivery = staged_delivery(&db, "legacy-published").await;
-        let product_id = delivery.job.product_conversation_id.clone();
-        let fingerprint = "product-create:legacy-published".to_string();
-        db.append_product_creation_steering_entry(
-            &delivery,
-            &delivery_entry(&delivery),
-            &fingerprint,
+        let product_id = "legacy-published-product";
+        let conversation_id = "legacy-published-conversation";
+        sqlx::raw_sql(
+            "INSERT INTO work_scopes (id, authority_kind, environment_kind, cwd, created_at, updated_at)
+                 VALUES ('legacy-scope', 'work', 'unowned_cwd', '/repo/a', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+             INSERT INTO product_conversations (id, kind, ordinary_lifecycle)
+                 VALUES ('legacy-published-product', 'ordinary', 'history');
+             INSERT INTO conversations (id, product_conversation_id, work_scope_id, runtime_role, user_initiated, state_updated_at, created_at, updated_at)
+                 VALUES ('legacy-published-conversation', 'legacy-published-product', 'legacy-scope', 'user', 1, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+             INSERT INTO product_creation_jobs (
+                 request_id, product_conversation_id, cwd, objective, llm_language,
+                 status, published_product_id, published_conversation_id,
+                 accepted_at_unix_micros, updated_at_unix_micros, claim_generation
+             ) VALUES (
+                 'legacy-published', 'legacy-published-product', '/repo/a',
+                 'inspect repository', 'phoenix-native', 'published',
+                 'legacy-published-product', 'legacy-published-conversation', 0, 0, 1
+             );",
         )
+        .execute(db.pool())
         .await
         .unwrap();
-        assert!(db
-            .complete_product_creation_delivery(
-                &delivery.job.request_id,
-                &delivery.claim,
-                &SteeringAcceptanceFingerprint::Exact(fingerprint),
-                &delivery.job.intent.live_intent().unwrap(),
-            )
-            .await
-            .unwrap());
-        assert!(db
-            .resolve_ordinary_product_conversation(product_id.as_str())
-            .await
-            .is_ok());
+        let published: (String, String) = sqlx::query_as("SELECT published_product_id, published_conversation_id FROM product_creation_jobs WHERE request_id = 'legacy-published'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            published,
+            (product_id.into(), "legacy-published-conversation".into())
+        );
 
-        sqlx::query("DROP TABLE managed_project_members")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        db.accept_product_creation("legacy-interrupted", &intent("/repo/old", "interrupted"))
-            .await
-            .unwrap();
-        let claimed = db
-            .claim_product_creation(
-                "legacy-interrupted",
-                "worker",
-                "token",
-                phoenix_time::utc_now(),
-                chrono::Duration::minutes(5),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        sqlx::query("UPDATE product_creation_jobs SET pin_exact_checkout_oid = 'abc123', pin_logical_base = 'main', pin_freshness = 'fresh' WHERE request_id = 'legacy-interrupted'")
+        sqlx::raw_sql("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros, pin_exact_checkout_oid, pin_logical_base, pin_freshness) VALUES ('legacy-interrupted', 'legacy-interrupted-product', '/repo/old', 'interrupted', 'phoenix-native', 'claimed', 0, 0, 1, 'worker', 'token', 9999999999999999, 'abc123', 'main', 'fresh');
+            INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros) VALUES ('legacy-reservation', 'legacy-interrupted', 1, '/repo/old', '/worktree/old', 'reserved', 0, 0);")
             .execute(db.pool()).await.unwrap();
-        assert!(db
-            .reserve_product_creation_resource(
-                "legacy-reservation",
-                "legacy-interrupted",
-                &claimed.claim,
-                "/repo/old",
-                "/worktree/old",
-                phoenix_time::utc_now()
-            )
-            .await
-            .unwrap());
-        remove_seed_only_custody_epoch(&db).await;
         db.pool().close().await;
         drop(db);
 
@@ -14935,12 +14919,25 @@ mod product_creation_tests {
         assert_eq!(reservations.len(), 1);
         assert_eq!(reservations[0].resource_identity, "/worktree/old");
         assert_ne!(reservations[0].status, "released");
+        let published = db
+            .get_product_creation_job("legacy-published")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            published.published_product_id.as_ref().unwrap().as_str(),
+            product_id
+        );
+        assert_eq!(
+            published.published_conversation_id.as_deref(),
+            Some(conversation_id)
+        );
         assert!(db
-            .resolve_ordinary_product_conversation(product_id.as_str())
+            .resolve_ordinary_product_conversation(product_id)
             .await
             .is_ok());
         assert!(db
-            .read_ordinary_product_conversation_snapshot(product_id.as_str(), None, 10)
+            .read_ordinary_product_conversation_snapshot(product_id, None, 10)
             .await
             .is_ok());
     }

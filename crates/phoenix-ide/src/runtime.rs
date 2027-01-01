@@ -7348,12 +7348,12 @@ impl RuntimeManager {
                 .await?;
             #[cfg(test)]
             {
-                let verified_workspace = self
-                    .db
-                    .verify_published_managed_project_workspace(&registration.request_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
                 if let Some(fixture_authority) = &registration.fixture_authority {
+                    let verified_workspace = self
+                        .db
+                        .verify_published_managed_project_workspace(&registration.request_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
                     fixture_authority
                         .resolve(&self.db, &registration.request_id, &verified_workspace)
                         .await?;
