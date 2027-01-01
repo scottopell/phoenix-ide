@@ -692,7 +692,12 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
     hook.unmount();
     const reloaded = mountCreation();
-    await prepareCreation(reloaded);
+    await act(async () => {
+      await apiMock.getEnv.mock.results.at(-1)?.value;
+      await apiMock.listRecentManagementRootSuggestions.mock.results.at(-1)?.value;
+      reloaded.result.current.setDirStatus('exists');
+    });
+    expect(reloaded.result.current.draft).toBe('Retry objective');
     expect(reloaded.result.current.recoverySelectionRequired).toBe(true);
     expect(reloaded.result.current.canSend).toBe(false);
     act(() => reloaded.result.current.selectManagedProject(null));

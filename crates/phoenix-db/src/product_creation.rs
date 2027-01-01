@@ -1403,9 +1403,9 @@ impl Database {
         .await?;
         tx.rollback().await?;
         Ok(Some(PublicProductCreationStatusRead {
+            has_supplied_preparation,
             job,
             publication,
-            has_supplied_preparation,
         }))
     }
 
