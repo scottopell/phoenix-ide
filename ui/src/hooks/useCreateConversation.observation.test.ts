@@ -192,7 +192,7 @@ describe('exact-request creation observation', () => {
     localStorage.setItem('phoenix-new-conversation-draft', 'ordinary draft');
     recoveryDraft.writeRecoveryDraft('My unsent edit', 'original', 'successor', false, true);
     if (state === 'accepted') creationStoreState.records.set('successor', { version: 3, kind: 'accepted', requestId: 'successor', productConversationId: 'product-1' });
-    apiMock.getProductConversationCreation.mockResolvedValue({ kind: 'published', request_id: 'successor', product_conversation_id: 'product-1', transcript_row_id: 'transcript-1' });
+    apiMock.getProductConversationCreation.mockResolvedValue({ kind: 'published', request_id: 'successor', product_conversation_id: 'product-1', canonical_route: '/product-conversations/product-1', transcript_row_id: 'transcript-1' });
     const hook = mountCreation();
     await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
     expect(hook.result.current.draft).toBe('My unsent edit');
@@ -200,6 +200,24 @@ describe('exact-request creation observation', () => {
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
     expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('ordinary draft');
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
+  it('does not restore original images after a published loser reloads', async () => {
+    const request = { request_id: 'original', cwd: '/checkout', objective: 'Original', model: 'model-1', images: [{ media_type: 'image/png', data: 'original-image' }] };
+    creationStoreState.records.set('original', { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing' });
+    recoveryDraft.writeRecoveryDraft('My unsent edit', 'original', undefined, true, false, 'product-1', '/c/product-1');
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('My unsent edit');
+    expect(hook.result.current.images).toEqual([]);
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+    expect(readManagedRecoveryDraft()?.launchedRoute).toBe('/c/product-1');
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
+  it('rejects an external recovery disclosure route', () => {
+    recoveryDraft.writeRecoveryDraft('Edit', 'original', undefined, true, false, 'product-1', '/\\example.com');
+    expect(readManagedRecoveryDraft()).toEqual({ requestId: '' });
   });
 
   it('does not let a stale recovery choice replace an open recovery edit', async () => {

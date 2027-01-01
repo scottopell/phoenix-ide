@@ -230,7 +230,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setError(`Unable to restore this tab's creation request; no new request will be sent. ${storageError instanceof Error ? storageError.message : ''}`);
       });
     return () => { active = false; };
-  }, [initialActiveRequestId, selectEffort, selectModel, setDraft]);
+  }, [initialActiveRequestId, hydrateRecovery]);
 
   useEffect(() => {
     let active = true;
@@ -293,11 +293,12 @@ export function useCreateConversation(navigate: (path: string) => void) {
     hydrateRecovery(recovery.request, recovery.recoveryDraftObjective ?? recovery.request.objective);
     setFreshProjectRecoveries([]);
     setError(null);
-  }, [selectEffort, selectModel, setDraft]);
+  }, [hydrateRecovery]);
 
   useEffect(() => {
     const marker = readManagedRecoveryDraft();
     if (!marker) { recoveryDraftRestoreReady.current = true; return; }
+    if (marker.launchedProductId) { recoveryDraftRestoreReady.current = true; return; }
     recoveryDraftRestoreReady.current = false;
     let active = true;
     const matchesMarker = () => {
@@ -320,7 +321,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         if ((observation.kind !== 'published' && observation.kind !== 'historical_published') || observation.request_id !== observedId) throw new Error('The saved Project recovery is not yet published. Reopen it to check again.');
         const unsentEdit = draftRevision.current !== 0 ? draftRef.current : marker.editObjective;
         if (unsentEdit !== undefined) {
-          writeRecoveryDraft(unsentEdit, marker.requestId, undefined, true, false, observation.product_conversation_id);
+          writeRecoveryDraft(unsentEdit, marker.requestId, undefined, true, false, observation.product_conversation_id, observation.kind === 'published' ? observation.canonical_route : undefined);
         } else {
           clearPublishedManagedRecoveryDraft(observedId);
           if (readManagedRecoveryDraft() !== null) throw new Error('Unable to clear the completed Project recovery marker.');
@@ -346,7 +347,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       if (active && matchesMarker()) setError(`Unable to restore the original Project request. ${error instanceof Error ? error.message : ''}`);
     });
     return () => { active = false; };
-  }, [selectEffort, selectModel, setDraft]);
+  }, [hydrateRecovery]);
 
   useEffect(() => {
     const unsub = subscribeModels(modelsData => {
@@ -395,7 +396,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     if (recoveryMarker) {
       if (!recoveryDraftRestoreReady.current) return;
       if (recoveryDraftEdited.current && (recoveryMarker.successor || recoveryMarker.startOverObjective !== undefined || recoveryMarker.editObjective !== undefined)) {
-        try { writeRecoveryDraft(draft, recoveryMarker.requestId, recoveryMarker.successor, !recoveryMarker.successor, true, recoveryMarker.launchedProductId); }
+        try { writeRecoveryDraft(draft, recoveryMarker.requestId, recoveryMarker.successor, !recoveryMarker.successor, true, recoveryMarker.launchedProductId, recoveryMarker.launchedRoute); }
         catch (storageError) { setError(`Unable to save the Project recovery edit. ${storageError instanceof Error ? storageError.message : ''}`); }
       }
       return;
@@ -551,10 +552,11 @@ export function useCreateConversation(navigate: (path: string) => void) {
           if (!isCurrent()) return;
           const marker = readManagedRecoveryDraft();
           if (marker && (marker.successor ?? marker.requestId) === observedRequestId && marker.editObjective !== undefined) {
-            writeRecoveryDraft(marker.editObjective, marker.requestId, undefined, true, false, result.product_conversation_id);
+            writeRecoveryDraft(marker.editObjective, marker.requestId, undefined, true, false, result.product_conversation_id, result.canonical_route);
             setRecoverySelectionRequired(true);
             selectedRecoveryId.current = null;
             setManagedProject(null);
+            setImages([]);
           } else {
             clearPublishedManagedRecoveryDraft(observedRequestId);
           }
@@ -703,10 +705,10 @@ export function useCreateConversation(navigate: (path: string) => void) {
     && (managedProject !== null || (dirStatus !== 'invalid' && dirStatus !== 'checking'));
 
   const addImages = async (files: File[]) => {
-    if (readManagedRecoveryDraft()?.successor) { setError('Original recovery attachments cannot be changed.'); return; }
+    if (readManagedRecoveryDraft() && (!recoveryDraftRestoreReady.current || readManagedRecoveryDraft()?.successor)) { setError('Original recovery attachments cannot be changed.'); return; }
     try {
       const newImages = await processImageFiles(files);
-      if (readManagedRecoveryDraft()?.successor) { setError('Original recovery attachments cannot be changed.'); return; }
+      if (readManagedRecoveryDraft() && (!recoveryDraftRestoreReady.current || readManagedRecoveryDraft()?.successor)) { setError('Original recovery attachments cannot be changed.'); return; }
       setImages(prev => [...prev, ...newImages]);
     } catch (err) {
       console.error('Error processing images:', err);
@@ -714,12 +716,12 @@ export function useCreateConversation(navigate: (path: string) => void) {
   };
 
   const removeImage = (index: number) => {
-    if (readManagedRecoveryDraft()?.successor) { setError('Original recovery attachments cannot be changed.'); return; }
+    if (readManagedRecoveryDraft() && (!recoveryDraftRestoreReady.current || readManagedRecoveryDraft()?.successor)) { setError('Original recovery attachments cannot be changed.'); return; }
     setImages(prev => prev.filter((_, idx) => idx !== index));
   };
 
   const addFiles = async (dropped: File[]) => {
-    if (readManagedRecoveryDraft()?.successor) { setError('Original recovery attachments cannot be changed.'); return; }
+    if (readManagedRecoveryDraft() && (!recoveryDraftRestoreReady.current || readManagedRecoveryDraft()?.successor)) { setError('Original recovery attachments cannot be changed.'); return; }
     const unsupportedImage = dropped.find(file => file.type.startsWith('image/') && !SUPPORTED_IMAGE_TYPES.includes(file.type));
     if (unsupportedImage) {
       setError(`${unsupportedImage.name} is not a supported image attachment type.`);
@@ -904,7 +906,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       submissionInFlightRef.current = false;
       if (mountedRef.current) setCreating(false);
     }
-  }, [creating, selectEffort, selectModel, setDraft]);
+  }, [creating, selectEffort, selectModel]);
 
   const startOverFromCreation = useCallback((rowRequestId: string, creation: {
     cwd: string;
