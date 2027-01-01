@@ -533,8 +533,7 @@ pub(crate) async fn accept_managed_project_member(
 ) -> Result<CreateAccepted, AppError> {
     uuid::Uuid::parse_str(&req.request_id)
         .map_err(|_| AppError::BadRequest("request_id must be a UUID".into()))?;
-    if req.objective.trim().is_empty() || req.workspace != ProductCreationWorkspace::ManagedWorktree
-    {
+    if req.objective.trim().is_empty() {
         return Err(AppError::BadRequest(
             "managed Project requires an objective".into(),
         ));

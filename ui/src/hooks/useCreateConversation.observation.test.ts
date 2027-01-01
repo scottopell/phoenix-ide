@@ -681,16 +681,23 @@ describe('exact-request creation observation', () => {
     await prepareCreation(hook);
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     act(() => hook.result.current.startOverFromCreation('request-1', {
-      cwd: '/original-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
+      cwd: '/original-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null, workspace: 'use_this_checkout',
     }));
     await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('Retry objective');
+    expect(hook.result.current.workspace).toBe('managed_worktree');
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
     expect(hook.result.current.canSend).toBe(false);
     await act(async () => { await hook.result.current.handleSend(); });
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
     hook.unmount();
     const reloaded = mountCreation();
-    await prepareCreation(reloaded);
+    await act(async () => {
+      await apiMock.getEnv.mock.results.at(-1)?.value;
+      await apiMock.listRecentManagementRootSuggestions.mock.results.at(-1)?.value;
+      reloaded.result.current.setDirStatus('exists');
+    });
+    expect(reloaded.result.current.draft).toBe('Retry objective');
     expect(reloaded.result.current.recoverySelectionRequired).toBe(true);
     expect(reloaded.result.current.canSend).toBe(false);
     act(() => reloaded.result.current.selectManagedProject(null));
@@ -703,7 +710,7 @@ describe('exact-request creation observation', () => {
     expect(readManagedRecoveryDraft()?.requestId).toBe('request-1');
     act(() => reloaded.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: '/second', shared_folder: '/shared' }));
     await act(async () => { await reloaded.result.current.handleSend(); });
-    expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/selected-checkout' }), 'selected-project', [['git_checkout', '/selected-checkout'], ['git_checkout', '/second'], ['directory', '/shared']]);
+    expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/selected-checkout', objective: 'Retry objective' }), 'selected-project', [['git_checkout', '/selected-checkout'], ['git_checkout', '/second'], ['directory', '/shared']]);
   });
 
   it('submits the captured single-checkout recipe without dummy roots', async () => {
@@ -769,8 +776,8 @@ describe('exact-request creation observation', () => {
     expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Another tab draft');
   });
 
-  it('observes a paused request without automatically posting after a 404 and retains it after a retry rejection', async () => {
-    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+  it('retries the exact supplied Project request and captured roots after a 404', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1', workspace: 'use_this_checkout' as const };
     const expectedRoots: [string, string][] = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
     seedStoredCreation('request-1', { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots, guidance: 'Restore first' });
     apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
@@ -784,6 +791,7 @@ describe('exact-request creation observation', () => {
     expect(hook.result.current.canSend).toBe(false);
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+    expect(apiMock.createProductConversation).toHaveBeenCalledWith(request, 'project-1', expectedRoots);
   });
 
   it('retains the durable original request if saving missing-root guidance fails', async () => {

@@ -64,6 +64,10 @@ THE SYSTEM SHALL NOT assign behavior to REQ-PROJ-037
 
 THE SYSTEM SHALL keep the managed Project journey disabled by default. WHILE the journey is enabled, THE SYSTEM SHALL accept a named Project with either one managed Git checkout and no shared folder, or two managed Git checkouts and one explicitly supplied shared folder. THE SYSTEM SHALL report unsupported shapes as unavailable without substituting another workspace policy or creating a shared folder. THE SYSTEM SHALL preserve the captured shape throughout publication, cancellation, binding, and restart, and SHALL NOT treat an absent required shared-link proof as a captured no-shared recipe.
 
+### REQ-PROJ-069: Explicit existing checkout choice
+
+WHEN creating a Project conversation, THE SYSTEM SHALL default to managed checkouts and allow an explicit choice to use the existing checkouts for all Git roots of that conversation. THE SYSTEM SHALL explain to the user and the agent that existing changes are visible, the checkouts are shared and the conversation is not isolated. For one Git root, THE SYSTEM SHALL use that checkout directly; for two Git roots and a shared folder, THE SYSTEM SHALL expose both original checkouts and the same live shared folder in an external conversation workspace. THE SYSTEM SHALL durably retain the selected policy, Project identity and ordered captured roots through retry, uncertain acceptance, recipe changes and restart. THE SYSTEM SHALL NOT silently fall back to another policy, perform automatic Git changes, claim ownership of original roots, or delete them.
+
 ### REQ-PROJ-062: Managed file authority
 
 WHEN a managed Project turn accesses a file using its scoped managed-file capability, THE SYSTEM SHALL resolve the named checkout from the durable Project mapping and verify its identity before access. THE SYSTEM SHALL refuse a substituted or unavailable checkout without falling back to an original source checkout or another root.

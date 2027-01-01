@@ -597,6 +597,7 @@ pub enum ProductCreationPublicationRead {
 
 #[derive(Debug)]
 pub struct PublicProductCreationStatusRead {
+    pub has_supplied_preparation: bool,
     pub job: ProductCreationJobRecord,
     pub publication: Option<ProductCreationPublicationRead>,
 }
@@ -619,6 +620,7 @@ pub struct ProductCreationRecoveryJobRecord {
     pub request_id: String,
     pub status: String,
     pub delivery_retryable: bool,
+    pub has_supplied_preparation: bool,
     pub intent: ProductCreationIntent,
     pub published_product_conversation_id: Option<String>,
     pub updated_at: DateTime<Utc>,
@@ -1393,8 +1395,18 @@ impl Database {
             return Ok(None);
         }
         let publication = Self::product_creation_publication_on(&mut tx, &job).await?;
+        let has_supplied_preparation: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM project_supplied_preparations WHERE request_id = ?1)",
+        )
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.rollback().await?;
-        Ok(Some(PublicProductCreationStatusRead { job, publication }))
+        Ok(Some(PublicProductCreationStatusRead {
+            has_supplied_preparation,
+            job,
+            publication,
+        }))
     }
 
     async fn product_creation_publication_on(
@@ -1963,7 +1975,7 @@ impl Database {
                 ).bind(request_id).fetch_optional(&mut *tx).await?;
                 let captured: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal").bind(request_id).fetch_all(&mut *tx).await?;
                 let intent = resolve(ProductCreationResolution::Existing(&job))?;
-                return Ok(Some(if captured == expected_roots && owner.as_ref().is_some_and(|(owner, policy)| owner == project_id && policy == "managed")
+                return Ok(Some(if captured == expected_roots && owner.as_ref().is_some_and(|(owner, policy)| owner == project_id && policy == match intent.workspace { ProductCreationWorkspace::ManagedWorktree => "managed", ProductCreationWorkspace::UseThisCheckout => "direct" })
                     && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
                     && job.intent.matches_retry(&intent)
                 { ProductCreationAcceptOutcome::Replayed(job) } else { ProductCreationAcceptOutcome::Conflict }));
@@ -1977,8 +1989,8 @@ impl Database {
                 default_llm_language: language.as_deref().map(LlmLanguage::parse_or_default).unwrap_or_default(),
             })?;
             normalize_product_creation_intent(&intent)?;
-            if intent.workspace != ProductCreationWorkspace::ManagedWorktree || !matches!(intent.origin, ProductCreationOrigin::UserApi) {
-                return Err(DbError::ProductCreationIntentInvalid("managed checkout required".into()));
+            if !matches!(intent.origin, ProductCreationOrigin::UserApi) {
+                return Err(DbError::ProductCreationIntentInvalid("user Project creation required".into()));
             }
             let roots = capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?.roots();
             let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM named_projects WHERE id = ?1 AND archived = 0)")
@@ -1999,8 +2011,9 @@ impl Database {
             if Self::insert_product_creation_job_on(&mut tx, request_id, &product_id, &intent, unix_micros_now()).await? != 1 {
                 return Err(DbError::Serialization("Project request identity conflict".into()));
             }
-            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES (?1, ?2, 'managed', ?3)")
+            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES (?1, ?2, ?3, ?4)")
                 .bind(request_id).bind(project_id)
+                .bind(match intent.workspace { ProductCreationWorkspace::ManagedWorktree => "managed", ProductCreationWorkspace::UseThisCheckout => "direct" })
                 .bind(i64::try_from(roots.len()).map_err(|_| DbError::Serialization("too many roots".into()))?)
                 .execute(&mut *tx).await?;
             sqlx::query("INSERT INTO managed_project_members (request_id) VALUES (?1)").bind(request_id).execute(&mut *tx).await?;
@@ -3460,6 +3473,15 @@ impl Database {
                      AND product_creation_jobs.pin_exact_checkout_oid IS NULL AND product_creation_jobs.pin_logical_base IS NULL AND product_creation_jobs.pin_freshness IS NULL
                      AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id OR (r.resource_identity=u.destination AND r.status <> 'released'))
                      AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts s WHERE s.request_id=u.request_id)
+                     AND NOT EXISTS (SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=u.request_id OR w.destination=u.destination)))
+                 OR (?6 = 1 AND provisioning_stage = 'validate_intent' AND EXISTS (
+                   SELECT 1 FROM project_supplied_preparations u JOIN product_creation_projects p ON p.request_id=u.request_id AND p.git_policy='direct'
+                   WHERE u.request_id=product_creation_jobs.request_id AND u.destination=?7
+                     AND ((p.expected_root_count=1 AND u.parent_identity IS NULL AND u.directory_identity IS NULL AND u.custody_identity IS NOT NULL) OR (p.expected_root_count=3 AND u.parent_identity IS NOT NULL AND u.directory_identity IS NOT NULL AND (SELECT count(*) FROM project_supplied_links l WHERE l.request_id=u.request_id)=3))
+                     AND product_creation_jobs.staging_path IS NULL AND product_creation_jobs.staging_repo_root IS NULL AND product_creation_jobs.staging_exact_oid IS NULL
+                     AND product_creation_jobs.pin_exact_checkout_oid IS NULL AND product_creation_jobs.pin_logical_base IS NULL AND product_creation_jobs.pin_freshness IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id OR (r.resource_identity=u.destination AND r.status <> 'released'))
+                     AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts r WHERE r.request_id=u.request_id)
                      AND NOT EXISTS (SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=u.request_id OR w.destination=u.destination))))
                AND stage_updated_at_unix_micros <= ?5",
         )
@@ -3613,7 +3635,11 @@ impl Database {
                            OR (p.shared_link_attempted=0 AND p.shared_link_identity IS NULL AND EXISTS (SELECT 1 FROM product_creation_projects c WHERE c.request_id=p.request_id AND c.expected_root_count=1) AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=p.request_id)=1 AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=p.request_id AND r.ordinal=0 AND r.kind='git_checkout')=1))))
                      OR (?7 = 1 AND EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id=?1 AND u.destination=?3
                        AND u.generation=?4 AND u.worker_id=?5 AND u.claim_token=?6
-                       AND u.directory_identity IS NOT NULL AND u.checkout_link_identity IS NOT NULL AND u.shared_link_identity IS NOT NULL)))",
+                       AND u.directory_identity IS NOT NULL AND u.checkout_link_identity IS NOT NULL AND u.shared_link_identity IS NOT NULL))
+                     OR (?7 = 1 AND EXISTS (SELECT 1 FROM project_supplied_preparations u JOIN product_creation_projects p ON p.request_id=u.request_id AND p.git_policy='direct'
+                       WHERE u.request_id=?1 AND u.destination=?3
+                         AND ((p.expected_root_count=1 AND u.parent_identity IS NULL AND u.directory_identity IS NULL AND u.custody_destination IS NOT NULL AND u.custody_identity IS NOT NULL AND u.destination=(SELECT resolved_path FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0 AND kind='git_checkout') AND NOT EXISTS (SELECT 1 FROM project_supplied_links l WHERE l.request_id=?1))
+                           OR (p.expected_root_count=3 AND u.parent_identity IS NOT NULL AND u.directory_identity IS NOT NULL AND (SELECT count(*) FROM project_supplied_links l WHERE l.request_id=?1)=3)))))",
             )
             .bind(&input.request_id)
             .bind(scope_id.as_str())
@@ -4043,6 +4069,7 @@ impl Database {
         sqlx::query(
             "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, workspace, llm_language, status,
                     published_product_id, updated_at_unix_micros, last_error,
+                    EXISTS(SELECT 1 FROM project_supplied_preparations s WHERE s.request_id=j.request_id) AS has_supplied_preparation,
                     CASE WHEN j.status = 'delivery_failed' AND j.objective_origin <> 'federated_conversation'
                     AND NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id AND m.delivery_claim_state = 'ambiguous')
                AND (?3 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id))
@@ -4092,6 +4119,7 @@ impl Database {
                 request_id: row.try_get("request_id")?,
                 status: row.try_get("status")?,
                 delivery_retryable: row.try_get("delivery_retryable")?,
+                has_supplied_preparation: row.try_get("has_supplied_preparation")?,
                 published_product_conversation_id: row.try_get("published_product_id")?,
                 intent: ProductCreationIntent {
                     cwd: row.try_get("cwd")?,
@@ -4691,6 +4719,12 @@ impl Database {
         .bind(request_id)
         .execute(&mut *tx)
         .await?;
+        crate::list_write::query(
+            "UPDATE product_creation_jobs SET status = 'cleanup_ambiguous', last_error = 'supplied Project preparation retained; manual custody review required' WHERE request_id = ?1 AND status = 'cancelling' AND EXISTS (SELECT 1 FROM project_supplied_preparations s WHERE s.request_id = product_creation_jobs.request_id)",
+        )
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -4707,6 +4741,7 @@ impl Database {
              WHERE request_id = ?1
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_supplied_preparations s WHERE s.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
@@ -4731,6 +4766,7 @@ impl Database {
              WHERE request_id = ?1 AND claim_generation = ?3
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_supplied_preparations s WHERE s.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
@@ -4793,6 +4829,7 @@ impl Database {
                AND status IN ('cancelling', 'deletion_pending')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id)
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_supplied_preparations s WHERE s.request_id = j.request_id)
                AND (EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = j.request_id)
                     OR NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = j.request_id))
              ORDER BY updated_at_unix_micros, request_id
@@ -5231,6 +5268,7 @@ impl Database {
                AND cleanup_lease_until_unix_micros > ?6
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_supplied_preparations s WHERE s.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )
@@ -11376,14 +11414,27 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn migration_241_reserves_existing_pending_managed_attempts() {
         let db = Database::open_in_memory_prefix_for_test(240).await.unwrap();
+        let now = phoenix_time::utc_now();
+        let future_lease = (now + chrono::Duration::hours(1)).timestamp_micros();
         for request in [
             "upgrade-pending-one",
             "upgrade-pending-four",
             "upgrade-scheduled-four",
         ] {
-            let staged = staged_delivery(&db, request).await;
+            let product = format!("product-{request}");
+            let conversation = format!("conversation-{request}");
+            let scope = format!("scope-{request}");
+            sqlx::query("INSERT INTO work_scopes (id, authority_kind, environment_kind, cwd, created_at, updated_at) VALUES (?1, 'work', 'unowned_cwd', '/repo/a', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')")
+                .bind(&scope).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO product_conversations (id, kind, ordinary_lifecycle) VALUES (?1, 'ordinary', 'open')")
+                .bind(&product).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO conversations (id, product_conversation_id, work_scope_id, runtime_role, user_initiated, archived, state_updated_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'user', 1, 1, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')")
+                .bind(&conversation).bind(&product).bind(&scope).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros, published_product_id, published_conversation_id, provisioning_stage) VALUES (?1, ?2, '/repo/a', 'inspect repository', 'phoenix-native', 'delivery_pending', 0, 0, 1, 'worker', 'token', ?4, ?2, ?3, 'bootstrap_initial_turn')")
+                .bind(request).bind(&product).bind(&conversation).bind(future_lease).execute(db.pool()).await.unwrap();
             sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES (?1, ?1, 0)")
                 .bind(request)
                 .execute(db.pool())
@@ -11403,7 +11454,6 @@ mod product_creation_tests {
                 sqlx::query("UPDATE product_creation_jobs SET claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = 0 WHERE request_id = ?1")
                     .bind(request).execute(db.pool()).await.unwrap();
             }
-            assert_eq!(staged.job.status, "delivery_pending");
         }
         assert_eq!(
             crate::migrations::run_pending_migrations(db.pool())
@@ -11429,7 +11479,6 @@ mod product_creation_tests {
                 .unwrap(),
             0
         );
-        let now = phoenix_time::utc_now();
         db.test_set_product_creation_now(now);
         let claimed = db
             .claim_next_product_creation_delivery(
@@ -14836,65 +14885,38 @@ mod product_creation_tests {
         let path = directory.path().join("legacy.db");
         let path = path.to_str().unwrap();
         let db = Database::open_prefix_for_test(path, 226).await.unwrap();
-        install_seed_only_custody_epoch(&db).await;
-        sqlx::query("CREATE TABLE managed_project_members (request_id TEXT PRIMARY KEY, delivery_claim_state TEXT NOT NULL)")
-            .execute(db.pool()).await.unwrap();
-        let delivery = staged_delivery(&db, "legacy-published").await;
-        let product_id = delivery.job.product_conversation_id.clone();
-        let fingerprint = "product-create:legacy-published".to_string();
-        db.append_product_creation_steering_entry(
-            &delivery,
-            &delivery_entry(&delivery),
-            &fingerprint,
+        let product_id = "legacy-published-product";
+        let conversation_id = "legacy-published-conversation";
+        sqlx::raw_sql(
+            "INSERT INTO work_scopes (id, authority_kind, environment_kind, cwd, created_at, updated_at)
+                 VALUES ('legacy-scope', 'work', 'unowned_cwd', '/repo/a', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+             INSERT INTO product_conversations (id, kind, ordinary_lifecycle)
+                 VALUES ('legacy-published-product', 'ordinary', 'open');
+             INSERT INTO conversations (id, product_conversation_id, work_scope_id, runtime_role, user_initiated, state_updated_at, created_at, updated_at)
+                 VALUES ('legacy-published-conversation', 'legacy-published-product', 'legacy-scope', 'user', 1, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+             INSERT INTO product_creation_jobs (
+                 request_id, product_conversation_id, cwd, objective, llm_language,
+                 status, published_product_id, published_conversation_id,
+                 accepted_at_unix_micros, updated_at_unix_micros, claim_generation
+             ) VALUES (
+                 'legacy-published', 'legacy-published-product', '/repo/a',
+                 'inspect repository', 'phoenix-native', 'published',
+                 'legacy-published-product', 'legacy-published-conversation', 0, 0, 1
+             );",
         )
+        .execute(db.pool())
         .await
         .unwrap();
-        assert!(db
-            .complete_product_creation_delivery(
-                &delivery.job.request_id,
-                &delivery.claim,
-                &SteeringAcceptanceFingerprint::Exact(fingerprint),
-                &delivery.job.intent.live_intent().unwrap(),
-            )
-            .await
-            .unwrap());
-        assert!(db
-            .resolve_ordinary_product_conversation(product_id.as_str())
-            .await
-            .is_ok());
+        let published: (String, String) = sqlx::query_as("SELECT published_product_id, published_conversation_id FROM product_creation_jobs WHERE request_id = 'legacy-published'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            published,
+            (product_id.into(), "legacy-published-conversation".into())
+        );
 
-        sqlx::query("DROP TABLE managed_project_members")
-            .execute(db.pool())
-            .await
-            .unwrap();
-        db.accept_product_creation("legacy-interrupted", &intent("/repo/old", "interrupted"))
-            .await
-            .unwrap();
-        let claimed = db
-            .claim_product_creation(
-                "legacy-interrupted",
-                "worker",
-                "token",
-                phoenix_time::utc_now(),
-                chrono::Duration::minutes(5),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        sqlx::query("UPDATE product_creation_jobs SET pin_exact_checkout_oid = 'abc123', pin_logical_base = 'main', pin_freshness = 'fresh' WHERE request_id = 'legacy-interrupted'")
+        sqlx::raw_sql("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros, pin_exact_checkout_oid, pin_logical_base, pin_freshness) VALUES ('legacy-interrupted', 'legacy-interrupted-product', '/repo/old', 'interrupted', 'phoenix-native', 'claimed', 0, 0, 1, 'worker', 'token', 9999999999999999, 'abc123', 'main', 'fresh');
+            INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros) VALUES ('legacy-reservation', 'legacy-interrupted', 1, '/repo/old', '/worktree/old', 'reserved', 0, 0);")
             .execute(db.pool()).await.unwrap();
-        assert!(db
-            .reserve_product_creation_resource(
-                "legacy-reservation",
-                "legacy-interrupted",
-                &claimed.claim,
-                "/repo/old",
-                "/worktree/old",
-                phoenix_time::utc_now()
-            )
-            .await
-            .unwrap());
-        remove_seed_only_custody_epoch(&db).await;
         db.pool().close().await;
         drop(db);
 
@@ -14925,12 +14947,25 @@ mod product_creation_tests {
         assert_eq!(reservations.len(), 1);
         assert_eq!(reservations[0].resource_identity, "/worktree/old");
         assert_ne!(reservations[0].status, "released");
+        let published = db
+            .get_product_creation_job("legacy-published")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            published.published_product_id.as_ref().unwrap().as_str(),
+            product_id
+        );
+        assert_eq!(
+            published.published_conversation_id.as_deref(),
+            Some(conversation_id)
+        );
         assert!(db
-            .resolve_ordinary_product_conversation(product_id.as_str())
+            .resolve_ordinary_product_conversation(product_id)
             .await
             .is_ok());
         assert!(db
-            .read_ordinary_product_conversation_snapshot(product_id.as_str(), None, 10)
+            .read_ordinary_product_conversation_snapshot(product_id, None, 10)
             .await
             .is_ok());
     }

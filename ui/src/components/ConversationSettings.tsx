@@ -34,6 +34,8 @@ interface ConversationSettingsProps {
   workspace?: ProductCreationWorkspace;
   setWorkspace?: (workspace: ProductCreationWorkspace) => void;
   workspaceDisabled?: boolean;
+  projectWorkspace?: boolean;
+  projectCheckoutPaths?: string[];
 }
 
 export function ConversationSettings({
@@ -58,6 +60,8 @@ export function ConversationSettings({
   workspace = 'managed_worktree',
   setWorkspace,
   workspaceDisabled = false,
+  projectWorkspace = false,
+  projectCheckoutPaths = [],
 }: ConversationSettingsProps) {
   if (models && !models.llm_configured) {
     return <LlmStatusBanner models={models} />;
@@ -88,7 +92,7 @@ export function ConversationSettings({
         recentPaths={recentPaths}
       />
       {isGitDir === true && setWorkspace && (
-        <WorkspaceChoice workspace={workspace} setWorkspace={setWorkspace} disabled={workspaceDisabled} />
+        <WorkspaceChoice workspace={workspace} setWorkspace={setWorkspace} disabled={workspaceDisabled} project={projectWorkspace} paths={projectCheckoutPaths} />
       )}
       <label className="settings-field">
         <span className="settings-field-label">Language</span>
