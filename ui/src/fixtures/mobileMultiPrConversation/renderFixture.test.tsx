@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import { MobileMultiPrConversationFixture } from './renderFixture';
 import {
   getMobileMultiPrConversationScenario,
@@ -78,7 +78,10 @@ describe('MobileMultiPrConversationFixture', () => {
 
     expect(screen.queryByRole('button', { name: /#417/ })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /#423 open 3 new feedback/ })).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByTestId('mobile-pr-actions')).toHaveTextContent('feature/mobile-pr-selector → main');
+    const actions = screen.getByTestId('mobile-pr-actions');
+    expect(actions).toHaveTextContent('PR #423');
+    expect(within(actions).getByRole('button', { name: /address feedback/i })).toBeInTheDocument();
+    expect(within(actions).queryByRole('button', { name: /diff/i })).not.toBeInTheDocument();
   });
 
   it('opens the StateBar active-PR dialog while in-flight Work Actions are hidden', async () => {
