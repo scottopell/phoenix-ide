@@ -1145,7 +1145,7 @@ describe('exact-request creation observation', () => {
     act(() => hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: null, shared_folder: null }));
     await act(async () => { await hook.result.current.handleSend(); });
     expect(hook.result.current.savedRequest?.objective).toBe('Create the original objective');
-    act(() => hook.result.current.backFromRecovery());
+    act(() => hook.result.current.backFromSavedSubmission());
     expect(hook.result.current.draft).toBe('');
     expect(hook.result.current.images).toEqual([]);
     expect(hook.result.current.canSend).toBe(false);
@@ -1162,7 +1162,7 @@ describe('exact-request creation observation', () => {
     act(() => hook.result.current.selectManagedProject({ id: 'new', name: 'New', checkout_one: '/new', checkout_two: null, shared_folder: null }));
     expect(hook.result.current.images).toHaveLength(1);
     await act(async () => { await hook.result.current.handleSend(); });
-    act(() => hook.result.current.backFromRecovery());
+    act(() => hook.result.current.backFromSavedSubmission());
     expect(hook.result.current.draft).toBe('');
     expect(hook.result.current.images).toEqual([]);
     expect(hook.result.current.canSend).toBe(false);
@@ -1181,10 +1181,10 @@ describe('exact-request creation observation', () => {
       hook.result.current.setWorkspace('use_this_checkout');
     });
     expect(hook.result.current.cwd).toBe('/new');
-    act(() => hook.result.current.backFromRecovery());
+    act(() => hook.result.current.backFromSavedSubmission());
     expect(hook.result.current.cwd).toBe('/ordinary');
     expect(hook.result.current.workspace).toBe('managed_worktree');
-    expect(hook.result.current.managedProject).toBeNull();
+    expect(hook.result.current.hasManagedProject).toBe(false);
     expect(hook.result.current.draft).toBe('An unrelated draft');
     await act(async () => { await hook.result.current.handleSend(); });
     expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/ordinary', objective: 'An unrelated draft' }));
@@ -1209,7 +1209,7 @@ describe('exact-request creation observation', () => {
     vi.mocked(processImageFiles).mockResolvedValueOnce([{ media_type: 'image/png', data: 'later' }]);
     await act(async () => { await hook.result.current.addImages([new File(['b'], 'b.png', { type: 'image/png' })]); });
     await act(async () => { persistence.resolve(); await submit; });
-    act(() => hook.result.current.backFromRecovery());
+    act(() => hook.result.current.backFromSavedSubmission());
     expect(hook.result.current.draft).toBe('');
     expect(hook.result.current.images).toEqual([{ media_type: 'image/png', data: 'later' }]);
   });
@@ -1439,7 +1439,7 @@ describe('exact-request creation observation', () => {
     await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
     act(() => hook.result.current.acknowledgeCreationDeletion('deleted'));
     expect(creationStoreState.records.get('open')).toEqual(open);
-    act(() => hook.result.current.backFromRecovery());
+    act(() => hook.result.current.backFromSavedSubmission());
     apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
     await act(async () => {
       hook.result.current.selectFreshProjectRecovery(deleted);
@@ -1459,7 +1459,7 @@ describe('exact-request creation observation', () => {
     await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
     const deletion = deferred<void>();
     const completion = deletion.promise.then(() => hook.result.current.acknowledgeCreationDeletion('request-1'));
-    act(() => hook.result.current.backFromRecovery());
+    act(() => hook.result.current.backFromSavedSubmission());
     await act(async () => { deletion.resolve(); await completion; for (let i = 0; i < 8; i++) await Promise.resolve(); });
     expect(creationStoreState.records.get('other')).toEqual(other);
     expect(sessionStorage.getItem('phoenix-creation-deletion-ack:request-1')).toBe('1');

@@ -543,7 +543,9 @@ export function useCreateConversation(navigate: (path: string) => void) {
             }
           }
         } else {
-          setError(previous => previous ?? `Unable to observe this creation; checking again. ${err instanceof Error ? err.message : ''}`);
+          const active = activeRequestRef.current;
+          const message = `Unable to observe this creation; checking again. ${err instanceof Error ? err.message : ''}`;
+          setError(previous => previous === null || (active?.kind === 'paused' && previous === active.guidance) ? message : previous);
         }
       }
       if (isCurrent()) timeout = window.setTimeout(() => void check(), CREATION_OBSERVATION_INTERVAL_MS);
