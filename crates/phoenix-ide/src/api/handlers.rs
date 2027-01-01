@@ -2651,14 +2651,24 @@ async fn get_creation_managed_association(
     .await
     .map_err(|error| AppError::Internal(error.to_string()))?
     .ok_or_else(|| AppError::NotFound("product creation request not found".to_string()))?;
-    let destination = match policy.as_deref() {
-        None => "ordinary",
-        Some("managed" | "direct") if enrolled && crate::runtime::managed_projects_enabled() => {
-            "managed"
-        }
-        Some(_) => "unsupported_project",
-    };
+    let destination = creation_recovery_destination(
+        policy.as_deref(),
+        enrolled,
+        crate::runtime::managed_projects_enabled(),
+    );
     Ok(Json(serde_json::json!({ "destination": destination })))
+}
+
+fn creation_recovery_destination(
+    policy: Option<&str>,
+    enrolled: bool,
+    enabled: bool,
+) -> &'static str {
+    match policy {
+        None => "ordinary",
+        Some("managed" | "direct") if enrolled && enabled => "managed",
+        Some(_) => "unsupported_project",
+    }
 }
 
 async fn get_product_conversation_creation(
@@ -2866,6 +2876,32 @@ mod product_creation_acceptance_tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn recovery_destination_requires_enrollment_and_enabled_projects() {
+        assert_eq!(
+            creation_recovery_destination(None, false, false),
+            "ordinary"
+        );
+        for policy in ["managed", "direct"] {
+            assert_eq!(
+                creation_recovery_destination(Some(policy), true, true),
+                "managed"
+            );
+            assert_eq!(
+                creation_recovery_destination(Some(policy), false, true),
+                "unsupported_project"
+            );
+            assert_eq!(
+                creation_recovery_destination(Some(policy), true, false),
+                "unsupported_project"
+            );
+        }
+        assert_eq!(
+            creation_recovery_destination(Some("private"), true, true),
+            "unsupported_project"
+        );
+    }
 
     fn request_body(request_id: &str, cwd: &str) -> Value {
         serde_json::json!({
