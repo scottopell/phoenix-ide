@@ -8110,10 +8110,21 @@ mod product_creation_delivery_replay_tests {
         outcome.expect("deferred publication must wake and finish after serving unrelated work");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn interrupted_supplied_preparation_fails_closed_after_reclaim() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        #[cfg(target_os = "macos")]
+        if std::env::var("PHOENIX_SUPPLIED_PROJECT_MAC_QUALIFICATION")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
+            eprintln!("SKIP: set PHOENIX_SUPPLIED_PROJECT_MAC_QUALIFICATION=1 for hosted macOS qualification");
+            return;
+        }
         if std::env::var_os("PHOENIX_INTERRUPTED_SUPPLIED_CHILD").is_none() {
             let temp = tempfile::tempdir().unwrap();
             let marker = temp.path().join("completed");
@@ -8151,30 +8162,61 @@ mod product_creation_delivery_replay_tests {
         for (root_count, uncertain_exists) in [(1, false), (1, true), (3, false), (3, true)] {
             let db = Database::open_in_memory().await.unwrap();
             let home = tempfile::tempdir().unwrap();
-            use std::os::unix::fs::DirBuilderExt;
-            let parent = home.path().join("composition-parent");
+            let root = home.path().canonicalize().unwrap();
+            let parent = root.join("composition-parent");
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&parent)
                 .unwrap();
-            let db = db.with_qualification_composition_parent(&parent).unwrap();
-            let manager = test_runtime_manager(db.clone(), home.path());
-            let (_repo_one_dir, repo_one) = initialized_product_repository();
-            let mut repo_dirs = vec![_repo_one_dir];
+            let db = {
+                #[cfg(target_os = "macos")]
+                {
+                    db.with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+                        .unwrap()
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    db.with_qualification_composition_parent(&parent).unwrap()
+                }
+            };
+            let manager = test_runtime_manager(db.clone(), &root);
+            let repositories = root.join("repositories");
+            std::fs::create_dir(&repositories).unwrap();
+            let initialize_repository = |path: &Path| {
+                std::fs::create_dir(path).unwrap();
+                crate::git_ops::run_git(path, &["init", "-q"]).unwrap();
+                crate::git_ops::run_git(
+                    path,
+                    &[
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "-c",
+                        "commit.gpgSign=false",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "initial",
+                    ],
+                )
+                .unwrap();
+                path.to_path_buf()
+            };
+            let repo_one = initialize_repository(&repositories.join("one"));
             let mut roots = vec![phoenix_db::ProjectBlueprintRoot {
                 kind: phoenix_db::ProjectRootKind::GitCheckout,
                 location: repo_one.to_string_lossy().into_owned(),
             }];
             let mut source_roots = vec![repo_one];
             if root_count == 3 {
-                let (_repo_two_dir, repo_two) = initialized_product_repository();
-                repo_dirs.push(_repo_two_dir);
+                let repo_two = initialize_repository(&repositories.join("two"));
                 roots.push(phoenix_db::ProjectBlueprintRoot {
                     kind: phoenix_db::ProjectRootKind::GitCheckout,
                     location: repo_two.to_string_lossy().into_owned(),
                 });
                 source_roots.push(repo_two);
-                let shared = home.path().join("shared");
+                let shared = root.join("shared");
                 std::fs::create_dir(&shared).unwrap();
                 std::fs::write(shared.join("sentinel"), "keep shared").unwrap();
                 roots.push(phoenix_db::ProjectBlueprintRoot {
@@ -8258,7 +8300,6 @@ mod product_creation_delivery_replay_tests {
             let parent_identity = if root_count == 1 {
                 None
             } else {
-                use std::os::unix::fs::MetadataExt;
                 let metadata = std::fs::metadata(&parent).unwrap();
                 Some(format!("{}:{}", metadata.dev(), metadata.ino()))
             };
@@ -8297,7 +8338,7 @@ mod product_creation_delivery_replay_tests {
             }
             if root_count == 3 {
                 assert_eq!(
-                    std::fs::read(home.path().join("shared/sentinel")).unwrap(),
+                    std::fs::read(root.join("shared/sentinel")).unwrap(),
                     b"keep shared"
                 );
             }
