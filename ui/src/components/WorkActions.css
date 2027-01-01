@@ -355,13 +355,6 @@
   font-weight: 600;
 }
 
-.mobile-pr-action--review,
-.mobile-pr-action--workspace {
-  border-color: color-mix(in srgb, var(--accent-blue) 22%, transparent);
-  background: color-mix(in srgb, var(--accent-blue) 5%, transparent);
-  color: var(--accent-blue);
-}
-
 .mobile-pr-action--external {
   border-color: color-mix(in srgb, var(--accent-purple) 28%, transparent);
   background: transparent;
@@ -412,12 +405,6 @@
 .mobile-pr-actions-context strong {
   flex: 0 0 auto;
   color: var(--text-secondary);
-}
-
-.mobile-pr-actions-branch {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -563,17 +550,6 @@
   max-width: 190px;
   overflow: hidden;
   color: var(--text-secondary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.desktop-pr-chip-branch {
-  min-width: 0;
-  max-width: 150px;
-  overflow: hidden;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

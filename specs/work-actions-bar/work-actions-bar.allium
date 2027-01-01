@@ -41,7 +41,7 @@
 --   - Action legality gate: when a terminal action may fire (bedrock
 --     TaskResolved: REQ-BED-029 for terminal-on-resolution, REQ-BED-031 for
 --     context_exhausted disposability).
---   - Diff viewer (viewer_slot REQ-VS-003) and browser viewer (REQ-VS-008)
+--   - Browser viewer (viewer_slot REQ-VS-008)
 --     mechanics; the browser launcher's home (work-scope-ui REQ-WSUI-004).
 --
 -- Dependencies:
@@ -81,11 +81,10 @@ value BarInputs {
 -- The single-primary rule (REQ-WAB-003) is encoded structurally: `primary`
 -- names exactly one slot in the whole bar (or none). It is not possible to
 -- represent two glowing buttons, because `primary` holds one variant. Whether
--- a zone *renders* its verb (review_zone.show_view_diff, resolve_zone.visible,
+-- a zone *renders* its verb (resolve_zone.visible,
 -- finish_zone.show_*) is independent of which single slot glows.
 value BarPresentation {
     disposition: WorkDisposition
-    review_zone: ReviewZone
     resolve_zone: ResolveZone
     finish_zone: FinishZone
     primary: BarPrimary
@@ -93,12 +92,6 @@ value BarPresentation {
     kind: BarPresentationKind
     pr_rail: PrRailPresentation?
     selection_owner: ActivePrSelectionOwner
-}
-
--- The REVIEW zone is always the same: View Diff only. View Browser is NOT a
--- field here (REQ-WAB-006); its absence is structural.
-value ReviewZone {
-    show_view_diff: Boolean
 }
 
 value ResolveZone {
@@ -216,7 +209,6 @@ enum ResolveVerb {
 -- primaries are unrepresentable.
 enum BarPrimary {
     none                -- continued: no glowing verb anywhere
-    | review            -- the REVIEW View Diff verb glows
     | resolve           -- the RESOLVE verb glows (idle, push-forward available)
     | close             -- the FINISH Close conversation verb glows
 }
@@ -609,7 +601,7 @@ rule DispositionNoPrReview {
     ensures: bar.presentation.disposition = no_pr_review
     ensures: bar.presentation.resolve_zone.visible = false
     ensures: bar.presentation.finish_zone.show_close = false
-    ensures: bar.presentation.primary = review
+    ensures: bar.presentation.primary = none
     ensures: bar.presentation.inline_note = no_pr_dirty_note
 }
 
@@ -629,24 +621,6 @@ rule DispositionGhUnavailable {
     ensures: bar.presentation.finish_zone.show_close = true
     ensures: bar.presentation.primary = finish_primary_for_disposition(gh_unavailable, bar.inputs.pr_status)
     ensures: bar.presentation.inline_note = gh_unavailable_note
-}
-
--- ===========================================================
--- WAB 3. REVIEW ZONE (REQ-WAB-002, REQ-WAB-006)
--- ===========================================================
-
-rule ReviewZoneAlwaysShowsDiff {
-    when: WorkActionsBarRendered(bar)
-
-    ensures: bar.presentation.review_zone.show_view_diff = true
-
-    @guidance
-        -- View Diff opens the diff viewer through the viewer slot
-        -- (viewer_slot REQ-VS-003, fullscreen presentation). View Browser is
-        -- structurally absent from ReviewZone: there is no field for it. The
-        -- browser launcher is a work-scope affordance (work-scope-ui
-        -- REQ-WSUI-004), surfaced through the viewer slot (REQ-VS-008) — never
-        -- added here, even when a browser session is active.
 }
 
 -- ===========================================================

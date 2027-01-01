@@ -7,7 +7,6 @@ import { prepareMarkdown, type MarkdownMode } from '../prepareMarkdown';
 import type { ContentBlock, Message, SubAgentOutcome, ToolResultContent } from '../../api';
 import type { BashToolProgress } from '../../generated/sse';
 import type { StreamingBuffer } from '../../conversation/atom';
-import type { DiffSection } from '../../contexts/ReviewNotesContext';
 import type { PendingUserMessage } from '../../hooks/useMessageQueue';
 import type { RenderUnit } from '../../conversation/renderUnits';
 import { findLiteralMatches, type ViewerFindMatch } from './literalMatch';
@@ -51,29 +50,6 @@ export interface FileSearchSource extends SearchableSource<FileSearchMatchTarget
 }
 
 export type FileSearchProjection = SearchableSourceProjection<FileSearchMatchTarget, FileSearchSource>;
-
-export interface DiffSearchMatchTarget {
-  kind: 'commit-log-line' | 'diff-file-header' | 'diff-line';
-  section: DiffSection;
-  filePath: string;
-  itemId: string;
-  side?: 'additions' | 'deletions';
-  lineNumber?: number;
-  startColumn: number;
-  endColumn: number;
-}
-
-export interface DiffSearchSource extends SearchableSource<DiffSearchMatchTarget> {
-  kind: 'commit-log' | 'file-header' | 'line';
-  section: DiffSection;
-  filePath: string;
-  itemId: string;
-  order: number;
-  side?: 'additions' | 'deletions';
-  lineNumber?: number;
-}
-
-export type DiffSearchProjection = SearchableSourceProjection<DiffSearchMatchTarget, DiffSearchSource>;
 
 export interface ConversationUnitSearchMatchTarget {
   kind: 'unit-text';

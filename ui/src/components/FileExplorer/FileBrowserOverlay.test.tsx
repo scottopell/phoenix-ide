@@ -2,15 +2,12 @@ import { useState } from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ViewerSlotProvider, useViewerSlotData } from '../../contexts/ViewerSlotContext';
 import { FileBrowserOverlay } from './FileBrowserOverlay';
 
-function Browser({ canOpenWorkspaceDiff, onFileSelect }: {
-  canOpenWorkspaceDiff: boolean;
+function Browser({ onFileSelect }: {
   onFileSelect: (filePath: string, rootDir: string) => void;
 }) {
   const [isOpen, setIsOpen] = useState(true);
-  const slot = useViewerSlotData();
   return (
     <>
       <FileBrowserOverlay
@@ -19,9 +16,7 @@ function Browser({ canOpenWorkspaceDiff, onFileSelect }: {
         conversationId="mobile-example"
         onFileSelect={onFileSelect}
         onClose={() => setIsOpen(false)}
-        canOpenWorkspaceDiff={canOpenWorkspaceDiff}
       />
-      {slot.kind === 'diff' && <div>{`${slot.target} diff (${slot.presentation})`}</div>}
     </>
   );
 }
@@ -32,7 +27,7 @@ afterEach(() => {
 });
 
 describe('FileBrowserOverlay', () => {
-  it.each([true, false])('lists and opens files without Git requests (diff capability=%s)', async (canOpenWorkspaceDiff) => {
+  it('lists and opens files without Git requests or a workspace diff action', async () => {
     const fetchMock = vi.fn(async (input: string) => {
       const pathname = new URL(input, 'http://localhost').pathname;
       if (pathname !== '/api/files/list') return { ok: false, json: async () => ({ error: 'Unexpected request' }) };
@@ -48,9 +43,7 @@ describe('FileBrowserOverlay', () => {
     const onFileSelect = vi.fn();
     render(
       <MemoryRouter>
-        <ViewerSlotProvider browserSessionActive={false}>
-          <Browser canOpenWorkspaceDiff={canOpenWorkspaceDiff} onFileSelect={onFileSelect} />
-        </ViewerSlotProvider>
+        <Browser onFileSelect={onFileSelect} />
       </MemoryRouter>,
     );
 
@@ -59,12 +52,8 @@ describe('FileBrowserOverlay', () => {
     expect(fetchMock.mock.calls.map(([url]) => new URL(url, 'http://localhost').pathname)).toEqual(['/api/files/list']);
     expect(screen.queryByLabelText(/git status/i)).not.toBeInTheDocument();
 
-    if (canOpenWorkspaceDiff) {
-      fireEvent.click(screen.getByRole('button', { name: 'Open Workspace Diff' }));
-      expect(await screen.findByText('workspace diff (fullscreen)')).toBeInTheDocument();
-      expect(screen.queryByText('notes.md')).not.toBeInTheDocument();
-    } else {
-      expect(screen.queryByRole('button', { name: 'Open Workspace Diff' })).not.toBeInTheDocument();
-    }
+    expect(screen.queryByRole('button', { name: 'Open Workspace Diff' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByText('notes.md')).not.toBeInTheDocument();
   });
 });

@@ -23,8 +23,7 @@ It does **not** govern:
 - Action legality — the gate that permits a terminal action to fire → bedrock's `TaskResolved`
   rule (REQ-BED-029 for terminal-on-resolution; REQ-BED-031 for context-exhausted
   disposability).
-- Diff viewer and browser viewer mechanics → `viewer_slot` spec (REQ-VS-003 for the diff
-  viewer; REQ-VS-008 for the browser session).
+- Browser viewer mechanics → `viewer_slot` spec (REQ-VS-008).
 - The browser session launcher's home → `work-scope-ui` spec (REQ-WSUI-004).
 
 ---
@@ -57,13 +56,9 @@ conversations whose attached `WorkScope` can inspect and retire Git-backed work.
 
 ---
 
-### REQ-WAB-002: Responsive Three-Zone Presentation
+### REQ-WAB-002: Responsive Work Action Presentation
 
-THE SYSTEM SHALL organize available work actions into three logical zones:
-
-**REVIEW zone** — always present when the bar is visible:
-- `View Diff` — opens the diff viewer through the viewer slot (REQ-VS-003, fullscreen
-  presentation). The committed diff is the artifact of the work; this is the REVIEW verb.
+THE SYSTEM SHALL organize available work actions into two logical zones:
 
 **RESOLVE zone** — the push-forward action; suppressed in stuck phases (REQ-WAB-005):
 - The primary verb selected by `WorkDisposition` (REQ-WAB-004): `Address feedback`,
@@ -92,7 +87,7 @@ THE SYSTEM SHALL keep the transcript dominant while the rail is collapsed.
 WHEN a desktop conversation has multiple actionable associated PRs and its active PR is either
 actionable or absent
 THE SYSTEM SHALL replace the persistent multi-zone action bar with a PR rail whose entries show the
-PR number, title, branch, open-or-draft status, review state, and actionable feedback freshness.
+PR number, title, open-or-draft status, review state, and actionable feedback freshness.
 Review state SHALL use the same approved and in-progress symbols and accessible labels as the
 conversation sidebar. Review state SHALL appear on every PR entry, independently of which PR is
 active and independently of fresh-comment counts.
@@ -134,8 +129,7 @@ WHEN `WorkDisposition` produces a RESOLVE verb (idle phase only), that verb is t
 WHEN `WorkDisposition` suppresses RESOLVE (stuck phases) or there is no push-forward action
 (merged / closed / no-PR / gh-unavailable), the primary may collapse to the single FINISH
 verb `Close conversation` when closing is honest for that state.
-WHEN dirty no-PR work has no honest PR-creation link, `View Diff` in the REVIEW zone is the
-primary so the user reviews the work before any terminal close decision.
+WHEN dirty no-PR work has no honest PR-creation link, the bar SHALL show the work guidance without presenting a diff action or promoting Close.
 WHEN `WorkDisposition` is `continued`, there is no primary verb and terminal actions are
 suppressed (REQ-WAB-009).
 
@@ -179,7 +173,7 @@ reachable combination of phase, continuation, and PR state maps to exactly one r
 | 7 | eligible phase = idle, PR closed unmerged | `ready_to_close_closed_pr` | **Close conversation** (FINISH) | note explains PR closed without merge |
 | 8a | eligible phase = idle, no PR found, refresh ≠ unavailable, work-change state = clean | `no_pr_clean` | **Close conversation** (FINISH) | — |
 | 8b | eligible phase = idle, no PR found, refresh ≠ unavailable, work-change state = dirty and PR-ready | `no_pr_create_pr` | **Create PR on GitHub ↗** (RESOLVE, GitHub link) | Close suppressed; note |
-| 8c | eligible phase = idle, no PR found, refresh ≠ unavailable, work-change state dirty-needs-review / loading / unavailable | `no_pr_review` | **View Diff** (REVIEW) | Close suppressed; note |
+| 8c | eligible phase = idle, no PR found, refresh ≠ unavailable, work-change state dirty-needs-review / loading / unavailable | `no_pr_review` | None | Close suppressed; note |
 | 9 | eligible phase = idle, gh unavailable (no PR identity, refresh = unavailable) | `gh_unavailable` | **Close conversation** (FINISH) | warning note; single click |
 
 The **Address feedback** affordance is enabled when Phoenix can post an auto-fix message to
@@ -256,9 +250,7 @@ surfaces a browser session the agent spawned — keyed to the work scope, not to
 actions bar.
 
 There is no "review the final app" slot in Phoenix; Phoenix does not launch a browser session
-for the purpose of reviewing shipped work. The work actions bar REVIEW zone is scoped to diff
-review only: the committed diff is the artifact of the work, and `View Diff` (REQ-VS-003) is
-the appropriate REVIEW verb.
+for the purpose of reviewing shipped work. Work Actions does not launch a Git diff viewer.
 
 ---
 
@@ -341,7 +333,7 @@ THE SYSTEM SHALL render a thin PR rail directly above the conversation input tha
 
 WHEN the active PR is expanded
 THE SYSTEM SHALL animate a non-modal action region into rows above the rail. The first row SHALL
-contain the single hero action. A supporting row SHALL provide the legal review, GitHub link-out,
+contain the single hero action. A supporting row SHALL provide the legal GitHub link-out,
 and Close controls without promoting Close as the suggested action. The action region SHALL expose
 active-PR branch context and SHALL collapse when the active PR is activated again.
 

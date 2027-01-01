@@ -4,7 +4,6 @@ import { api } from '../api';
 import type { ProductConversationSnapshotView } from '../api';
 import type { AssociatedPrSummaryResponse, PrStatusResponse } from '../api';
 import type { ConversationPrStatusHandle } from '../hooks/useConversationPrStatus';
-import { useViewerSlotCommands } from '../contexts/ViewerSlotContext';
 import { prFeedbackFreshnessLabel, prFeedbackCoverageMarker } from './prBadge';
 import { deriveWorkDisposition } from './workDisposition';
 import type { WorkDisposition } from './workDisposition';
@@ -300,7 +299,6 @@ export function WorkControlBar({
   const usesCompactLayout = useIsCompactLayout();
   const isLoading = markingMerged || abandoning;
   const readOnly = !mutationEnabled || closeSnapshot?.ordinary_lifecycle === 'history';
-  const { openDiffFullscreen } = useViewerSlotCommands();
   const openSelectorFromFallback = () => {
     fallbackSelectorOriginRef.current = true;
     requestActivePrSelectorOpen();
@@ -384,8 +382,6 @@ export function WorkControlBar({
     : prStatus?.found && prStatus.number != null
       ? `PR #${prStatus.number}`
       : 'PR';
-  const canShowPrDiff = !!activePr && prSpecificActionsEnabled;
-  const diffLabel = canShowPrDiff ? `${activePrLabel} Diff` : 'Workspace Diff';
   const associatedPrs = useMemo(
     () => prStatusHandle.activeSelection?.associated_prs ?? [],
     [prStatusHandle.activeSelection?.associated_prs],
@@ -456,6 +452,8 @@ export function WorkControlBar({
       ? 'abandon'
       : null;
   const fallbackHasOverflowActions = fallbackOverflowAction !== null;
+  const fallbackHasPrimaryAction = disposition.primary !== 'none'
+    && (disposition.primary !== 'review' || explicitSelectionUnresolved);
   const fallbackMenuIsOpen = fallbackPanel === 'menu' && fallbackMenuAction === fallbackOverflowAction;
 
   useEffect(() => {
@@ -595,7 +593,7 @@ export function WorkControlBar({
 
   if (!disposition.visible && !error) return null;
 
-  const primaryClass = (role: 'review' | 'resolve' | 'clean_up' | 'abandon') =>
+  const primaryClass = (role: 'resolve' | 'clean_up' | 'abandon') =>
     !explicitSelectionUnresolved && disposition.primary === role ? ' work-actions-btn--primary' : '';
 
   const terminalActionStillSafe = async (): Promise<boolean> => {
@@ -605,9 +603,6 @@ export function WorkControlBar({
 
   const note = disposition.note;
   const addressFeedbackLabel = capturing ? `Capturing ${activePrLabel}…` : `Address ${activePrLabel} feedback`;
-  const addressFeedbackAriaLabel = canShowPrDiff
-    ? `${addressFeedbackLabel}. Review ${activePrLabel} diff separately if needed.`
-    : addressFeedbackLabel;
 
 
   if (!disposition.visible) {
@@ -651,7 +646,7 @@ export function WorkControlBar({
     return (
       <div
         ref={fallbackDockRef}
-        className={`mobile-work-fallback${disposition.primary === 'none' && !fallbackHasOverflowActions ? ' mobile-work-fallback--status-only' : ''}`}
+        className={`mobile-work-fallback${!fallbackHasPrimaryAction && !fallbackHasOverflowActions ? ' mobile-work-fallback--status-only' : ''}`}
         data-testid="mobile-work-fallback"
       >
         <div className="mobile-work-fallback-status">
@@ -671,7 +666,7 @@ export function WorkControlBar({
           </button>
         </div>
 
-        {(disposition.primary !== 'none' || fallbackHasOverflowActions) && <div className="mobile-work-fallback-actions">
+        {(fallbackHasPrimaryAction || fallbackHasOverflowActions) && <div className="mobile-work-fallback-actions">
           {prSelectionUnresolved && (disposition.primary === 'clean_up' || disposition.primary === 'abandon') && unresolvedPrSelectionControl}
           {disposition.primary === 'resolve' && disposition.resolve && disposition.resolve.kind !== 'address_feedback' && (
             explicitSelectionUnresolved
@@ -692,18 +687,7 @@ export function WorkControlBar({
               </button>
             ) : unresolvedPrSelectionControl
           )}
-          {disposition.primary === 'review' && (
-            explicitSelectionUnresolved ? unresolvedPrSelectionControl : (
-              <button
-                type="button"
-                className="mobile-pr-action mobile-pr-action--hero"
-                aria-label="Review workspace changes"
-                onClick={() => openDiffFullscreen('workspace')}
-              >
-                Review changes
-              </button>
-            )
-          )}
+          {disposition.primary === 'review' && explicitSelectionUnresolved && unresolvedPrSelectionControl}
           {(disposition.primary === 'clean_up' || disposition.primary === 'abandon') && (
             <CloseConversationButton
               kind={disposition.primary}
@@ -799,10 +783,6 @@ export function WorkControlBar({
       </button>
     ) : disposition.primary === 'resolve' && disposition.resolve && disposition.resolve.kind !== 'address_feedback' && !prStatusHandle.ambiguous ? (
       <ResolveLink verb={disposition.resolve} primary coverageMarker={coverageMarker} />
-    ) : disposition.primary === 'review' ? (
-      <button type="button" className="mobile-pr-action mobile-pr-action--hero" onClick={() => openDiffFullscreen('workspace')}>
-        Review workspace changes
-      </button>
     ) : null;
 
     return (
@@ -811,12 +791,6 @@ export function WorkControlBar({
           <div className="mobile-pr-actions" data-testid="mobile-pr-actions">
             {mobileHero && <div className="mobile-pr-actions-hero">{mobileHero}</div>}
             <div className="mobile-pr-actions-secondary">
-              <button type="button" className="mobile-pr-action mobile-pr-action--review" aria-label={`${activePrLabel} diff`} onClick={() => openDiffFullscreen('active_pr')}>
-                <span className="mobile-pr-action-icon" aria-hidden="true">Δ</span><span>PR diff</span>
-              </button>
-              <button type="button" className="mobile-pr-action mobile-pr-action--workspace" aria-label="Workspace diff" onClick={() => openDiffFullscreen('workspace')}>
-                <span className="mobile-pr-action-icon" aria-hidden="true">▱</span><span>Workspace</span>
-              </button>
               {disposition.secondaryResolve && (
                 <a
                   className="mobile-pr-action mobile-pr-action--external"
@@ -863,7 +837,6 @@ export function WorkControlBar({
             </div>
             <div className="mobile-pr-actions-context">
               <strong>{activePrLabel}</strong>
-              <span className="mobile-pr-actions-branch">{activePr?.head} → {activePr?.base}</span>
             </div>
           </div>
         )}
@@ -887,7 +860,6 @@ export function WorkControlBar({
                 <span className="mobile-pr-chip-number">#{pr.pr_number}</span>
                 {!usesCompactLayout && <span className="desktop-pr-chip-title">{pr.title}</span>}
                 <span className="mobile-pr-chip-state">{savingPrIdentity === identity ? 'saving…' : pr.display_state}</span>
-                {!usesCompactLayout && <span className="desktop-pr-chip-branch">{pr.head}</span>}
                 <PrReviewStateIndicator feedbackStatus={pr.feedback_status} />
                 {selected && freshnessLabel && (
                   <span className="mobile-pr-notification" aria-label={`${freshnessLabel} feedback`}>
@@ -930,13 +902,6 @@ export function WorkControlBar({
             {activePrNumber && <PrReviewStateIndicator feedbackStatus={prStatus?.feedback_status ?? null} />}
           </span>
         )}
-        <button
-          className={`work-actions-btn work-actions-view-diff${primaryClass('review')}`}
-          data-testid="view-diff-button"
-          onClick={() => openDiffFullscreen('workspace')}
-        >
-          Workspace Diff
-        </button>
         {explicitSelectionUnresolved && disposition.primary !== 'none' && (
           <button
             type="button"
@@ -947,22 +912,12 @@ export function WorkControlBar({
             Resume PR inference
           </button>
         )}
-        {canShowPrDiff && (
-          <button
-            className="work-actions-btn work-actions-view-diff"
-            data-testid="view-active-pr-diff-button"
-            aria-label={`View ${activePrLabel} diff compared with its base branch`}
-            onClick={() => openDiffFullscreen('active_pr')}
-          >
-            {diffLabel}
-          </button>
-        )}
         {disposition.primary === 'resolve' && disposition.resolve?.kind === 'address_feedback' && prSpecificActionsEnabled && (
           <button
             type="button"
             className={`work-actions-btn work-actions-address${primaryClass('resolve')}`}
             data-testid="address-feedback-button"
-            aria-label={addressFeedbackAriaLabel}
+            aria-label={addressFeedbackLabel}
             disabled={readOnly || capturing}
             onClick={handleAddressFeedback}
           >

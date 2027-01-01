@@ -195,12 +195,6 @@ AND close the file browser overlay
 WHEN the ordinary web file explorer or mobile file browser presents or refreshes files
 THE SYSTEM SHALL browse files without requesting Git status or showing Git status decorations or summaries.
 
-WHEN the desktop file explorer is expanded or the mobile file browser is open for an ordinary conversation that supports workspace diffs
-THE SYSTEM SHALL offer a standalone action to open Workspace Diff independently of Git status.
-
-WHEN the user opens Workspace Diff from the mobile file browser
-THE SYSTEM SHALL dismiss the file browser.
-
 ---
 
 ### REQ-PROJ-038: Show the Live Worktree Checkout in Diff Review

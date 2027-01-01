@@ -5,7 +5,7 @@
 --
 -- Scope: The single-slot, user-action-driven viewer system that overlays
 --        or sits beside a conversation's chat column. Governs which
---        viewer is open (prose / diff / browser / inspect / message), the data each viewer
+--        viewer is open (prose / browser / inspect / message), the data each viewer
 --        carries, and the mutex rules between them.
 -- Includes: Open / close transitions, browser-session edge auto-open
 --           and auto-close, conversation-change reset, the URL contract
@@ -22,7 +22,7 @@
 --     mutex. See bedrock.allium for their entry/exit triggers.
 --   - The chat column itself, the conversation atom, and any phase
 --     state. See bedrock.allium / conversation_atom.allium.
---   - Viewer payload rendering: Markdown layout, DiffView's commit log,
+--   - Viewer payload rendering: Markdown layout,
 --     and BrowserViewPanel's CDP wire protocol. Viewers fetch their own
 --     payloads on mount.
 --   - The mobile FileBrowserOverlay (a file-picker drawer that lets
@@ -31,14 +31,12 @@
 --     state is component-local UI affordance, out of scope here.
 --
 -- Architecture: the slot is a discriminated union -- `kind` selects
---   exactly one of {none, prose, diff, browser, inspect, message}, and the data each
+--   exactly one of {none, prose, browser, inspect, message}, and the data each
 --   variant carries lives only in the variant that needs it. This
---   makes "prose open without a file path" or "diff open without a
---   comparator" structurally unrepresentable.
+--   makes prose open without a file path structurally unrepresentable.
 --
 --   The URL is the source of truth. Search params encode the slot:
 --     ?viewer=prose&presentation=<pane|fullscreen>&file=<absolute-path>&root=<absolute-path>
---     ?viewer=diff&presentation=<fullscreen|pane>
 --     ?viewer=browser
 --     ?viewer=inspect&handle=<opaque-handle-id>
 --     ?viewer=message&presentation=<pane|fullscreen>&message=<sequence-id>
@@ -80,19 +78,6 @@ value InspectHandle {
 value MessageRef {
     sequence_id: Integer -- positive, conversation-local message sequence
 }
-
--- The diff viewer carries presentation data but no payload data. The
--- presentation is URL identity (`fullscreen` takeover or `pane` split-pane)
--- so reload/back/forward restores the same diff surface rather than inferring
--- it from viewport width. The diff endpoint
--- (GET /api/conversations/:id/diff) is conversation-keyed, not
--- comparator-keyed: it returns the diff for the conversation, base
--- determined server-side. So the diff payload is identified entirely by
--- the conversation it belongs to -- no comparator in the URL
--- (?viewer=diff&presentation=<mode>). The full payload (committed_diff,
--- uncommitted_diff, commit_log, truncation flags) is server-fetched on
--- viewer mount and is never part of slot state: it is too large for a
--- URL and re-fetches cheaply.
 
 -- Patch provenance for an open prose file. Set when the user opens
 -- the file from a patch context (clicking a modified file in a
@@ -136,7 +121,7 @@ value ViewerUrlSnapshot {
 
 -- The slot state kinds. Encoded in URL as ?viewer=<kind>.
 -- `none` corresponds to "no ?viewer= param present."
-enum ViewerKind { none | prose | diff | browser | inspect | message }
+enum ViewerKind { none | prose | browser | inspect | message }
 
 enum ViewerPresentation { fullscreen | pane }
 
@@ -172,16 +157,11 @@ entity ViewerSlot {
     -- absence otherwise.
     prose_file: ProseFile when kind = prose
     prose_presentation: ViewerPresentation when kind = prose
-    -- Presentation is slot identity: fullscreen is a dismissible takeover over
-    -- app chrome; pane is the intentional split-pane surface where available.
-    diff_presentation: ViewerPresentation when kind = diff
     inspect_handle: InspectHandle when kind = inspect
     message_ref: MessageRef when kind = message
     message_presentation: ViewerPresentation when kind = message
 
-    -- The diff variant carries no payload data: the diff is identified by the
-    -- conversation (conversation-keyed endpoint), and the browser
-    -- variant's liveness signal is conversation.browser_session_active. The
+    -- Browser liveness is conversation.browser_session_active. The
     -- message variant carries only identity; its content
     -- is resolved from the loaded conversation messages on viewer mount.
 
@@ -196,37 +176,27 @@ entity ViewerSlot {
     patch_context: PatchContext? when kind = prose
 
     -- Slot transitions. Any kind can move to any other kind in one
-    -- step (user opens a file while diff was showing, etc.); none is
+    -- step (user opens a file while the browser was showing, etc.); none is
     -- the start state and the universal close target.
     transitions kind {
         none    -> prose
-        none    -> diff
         none    -> browser
         none    -> inspect
         none    -> message
         prose   -> none
-        prose   -> diff
         prose   -> browser
         prose   -> inspect
         prose   -> message
-        diff    -> none
-        diff    -> prose
-        diff    -> browser
-        diff    -> inspect
-        diff    -> message
         browser -> none
         browser -> prose
-        browser -> diff
         browser -> inspect
         browser -> message
         inspect -> none
         inspect -> prose
-        inspect -> diff
         inspect -> browser
         inspect -> message
         message -> none
         message -> prose
-        message -> diff
         message -> browser
         message -> inspect
     }
@@ -251,11 +221,10 @@ entity ViewerSlot {
 -- Events (referenced inline by rules; not declared separately)
 ------------------------------------------------------------
 
--- User-driven events: clicking a file row, a View Diff button, the
+-- User-driven events: clicking a file row, the
 -- browser launcher, a process inspector control, a message context-menu item,
 -- or the close button on the active viewer.
 --   UserOpensProse(slot, file, patch?)
---   UserOpensDiff(slot, presentation)
 --   UserOpensBrowser(slot)
 --   UserOpensInspect(slot, handle)
 --   UserOpensMessage(slot, message, presentation)
@@ -268,7 +237,7 @@ entity ViewerSlot {
 -- restoration on mount, browser back, or another tab's pushState
 -- via storage events. Treating it as one event keeps the rule set
 -- tight; the implementation reads the URL once and dispatches.
---   UrlSlotChanged(slot, next_kind, next_prose_file?, next_diff_presentation?, next_inspect_handle?, next_message_ref?)
+--   UrlSlotChanged(slot, next_kind, next_prose_file?, next_presentation?, next_inspect_handle?, next_message_ref?)
 --
 -- Server-driven events: bedrock's Conversation.browser_session_active
 -- transitioned. The slot listens for the rising edge to auto-open
@@ -300,7 +269,7 @@ entity ViewerSlot {
 ------------------------------------------------------------
 
 -- ===========================================================
--- VS 1. OPENING A VIEWER (REQ-VS-001, REQ-VS-002, REQ-VS-003)
+-- VS 1. OPENING A VIEWER (REQ-VS-001, REQ-VS-002)
 -- ===========================================================
 
 -- @guidance
@@ -317,15 +286,8 @@ rule UserOpensProseFile {
     ensures: slot.prose_file = file
     ensures: slot.prose_presentation = pane
     ensures: slot.patch_context = patch
-    -- The diff and browser variants carry no prose data, so moving to prose
+    -- The other variants carry no prose data, so moving to prose
     -- leaves nothing else to clear beyond the kind transition.
-}
-
-rule UserOpensDiffViewer {
-    when: UserOpensDiff(slot, presentation)
-    requires: not slot.conversation.is_terminal
-    ensures: slot.kind = diff
-    ensures: slot.diff_presentation = presentation
 }
 
 rule UserOpensBrowserViewer {
@@ -411,13 +373,6 @@ rule UrlHydratesProse {
     ensures: slot.patch_context = null
 }
 
-rule UrlHydratesDiff {
-    when: UrlSlotChanged(slot, diff, _, presentation, _, _)
-    requires: presentation != null
-    ensures: slot.kind = diff
-    ensures: slot.diff_presentation = presentation
-}
-
 rule UrlHydratesBrowser {
     when: UrlSlotChanged(slot, browser, _, _, _, _)
     -- Explicit URL truth is independent of browser_session_active: a cold
@@ -448,7 +403,7 @@ rule UrlHydratesMessage {
 -- is always well-formed because it carries no required params.
 rule UrlMalformedNormalizesToNone {
     when: UrlSlotChanged(slot, kind, file, presentation, handle, message_ref)
-    requires: (kind = prose and file = null) or (kind = diff and presentation = null) or (kind = inspect and handle = null) or (kind = message and message_ref = null)
+    requires: (kind = prose and file = null) or (kind = inspect and handle = null) or (kind = message and message_ref = null)
     ensures: slot.kind = none
     ensures: UrlNormalizationRequested(slot)  -- triggers a setSearchParams clearing the bogus params
 }
@@ -478,7 +433,7 @@ rule BrowserSessionRoseAutoOpensSlot {
 }
 
 -- @guidance: when the rising edge fires while slot.kind != none,
--- no rule applies -- the user has prose or diff open and we do
+-- no rule applies -- the user has another viewer open and we do
 -- not steal their viewer. The launcher chip (rendered by
 -- ConversationPage when browser_session_active is true) is the
 -- manual entry point.
@@ -489,7 +444,7 @@ rule BrowserSessionFellAutoClosesSlot {
     ensures: slot.kind = none
     @guidance
         -- Storage cleanup removes the per-conversation snapshot only when it
-        -- still names the browser viewer. A durable prose, diff, message,
+        -- still names the browser viewer. A durable prose, message,
         -- inspect, or review snapshot survives browser shutdown.
 }
 
@@ -572,11 +527,6 @@ rule UserOpensProseWritesStorage {
     ensures: ViewerSnapshotPersisted(slot)
 }
 
-rule UserOpensDiffWritesStorage {
-    when: UserOpensDiff(slot, presentation)
-    ensures: ViewerSnapshotPersisted(slot)
-}
-
 rule UserOpensBrowserWritesStorage {
     when: UserOpensBrowser(slot)
     ensures: ViewerSnapshotPersisted(slot)
@@ -595,12 +545,6 @@ rule UserOpensMessageWritesStorage {
 rule UrlHydratesProseWritesStorage {
     when: UrlSlotChanged(slot, prose, file, _, _, _)
     requires: file != null
-    ensures: ViewerSnapshotPersisted(slot)
-}
-
-rule UrlHydratesDiffWritesStorage {
-    when: UrlSlotChanged(slot, diff, _, presentation, _, _)
-    requires: presentation != null
     ensures: ViewerSnapshotPersisted(slot)
 }
 
@@ -719,15 +663,12 @@ surface ConversationViewer {
         slot.kind
         slot.prose_file when slot.kind = prose
         slot.prose_presentation when slot.kind = prose
-        slot.diff_presentation when slot.kind = diff
         slot.inspect_handle when slot.kind = inspect
         slot.message_ref when slot.kind = message
         slot.message_presentation when slot.kind = message
 
     provides:
         UserOpensProse(slot, file, patch?)
-            when not slot.conversation.is_terminal
-        UserOpensDiff(slot, presentation)
             when not slot.conversation.is_terminal
         UserOpensBrowser(slot)
             when slot.conversation.browser_session_active
@@ -746,9 +687,8 @@ surface ConversationViewer {
 ------------------------------------------------------------
 
 -- @invariant VariantDataPresence
---   prose_file is set iff kind = prose. diff_presentation is set iff kind =
---   diff. inspect_handle is set iff kind = inspect. message_ref is set iff
---   kind = message.
+--   prose_file is set iff kind = prose, inspect_handle iff kind = inspect,
+--   and message_ref iff kind = message.
 --   Browser carries no slot data. The `when kind = ...` annotations on
 --   entity fields are the structural enforcement; this invariant restates
 --   the contract for spec consumers (and gives `allium analyse` a
@@ -761,16 +701,6 @@ invariant ProseDataPresentIffProseKind {
 invariant ProseDataAbsentWhenNotProseKind {
     for s in ViewerSlot:
         (s.kind != prose) implies (s.prose_file = null)
-}
-
-invariant DiffPresentationPresentIffDiffKind {
-    for s in ViewerSlot:
-        (s.kind = diff) implies (s.diff_presentation != null)
-}
-
-invariant DiffPresentationAbsentWhenNotDiffKind {
-    for s in ViewerSlot:
-        (s.kind != diff) implies (s.diff_presentation = null)
 }
 
 invariant InspectHandlePresentIffInspectKind {
@@ -803,7 +733,7 @@ invariant PatchContextOnlyDuringProse {
 }
 
 -- SingleSlotKind is enforced structurally by the enum -- kind is
--- a single field with values in { none, prose, diff, browser, inspect, message }.
+-- a single field with values in { none, prose, browser, inspect, message }.
 -- An invariant restating this would be tautological.
 
 -- UrlIsSourceOfTruth is documented in the entity comment and the
@@ -826,11 +756,6 @@ invariant PatchContextOnlyDuringProse {
 -- fourth viewer kind is a new enum variant, not another effect.
 -- `FileExplorerProvider` is a thin adapter that projects the slot's
 -- prose state for the file explorer panel and command palette.
---
--- The diff payload is fetched on viewer mount keyed on the conversation
--- id (the diff endpoint is conversation-keyed), while diff presentation
--- (`fullscreen` takeover vs `pane`) remains part of the URL-driven slot
--- identity so cold reload restores the same surface.
 --
 -- Test coverage: every transition in `transitions kind` has a vitest
 -- case driving the URL and asserting the slot

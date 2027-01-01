@@ -6,7 +6,6 @@
 // harness, asserting the rendered affordances per disposition case.
 //
 // Affordances (NEW design):
-//   - view-diff-button ("View Diff") — always in the REVIEW zone on Work/Branch.
 //   - address-feedback-button ("Address feedback" / "Capturing...") — carries
 //     the #288 freshness (.work-actions-pr-freshness) + coverage
 //     (.work-actions-pr-coverage[--auth] ⚠) spans.
@@ -24,7 +23,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { WorkControlBar } from './WorkActions';
 import { StateBar } from './StateBar';
 import { api, type AssociatedPrStatusEnvelope, type PrStatusResponse } from '../api';
-import { ViewerSlotProvider, useViewerSlot } from '../contexts/ViewerSlotContext';
+import { ViewerSlotProvider } from '../contexts/ViewerSlotContext';
 import { requestActivePrSelectorOpen } from './activePrSelectorIntent';
 
 // WorkControlBar reads the unified viewer slot; MemoryRouter backs the slot's
@@ -38,12 +37,6 @@ const renderWithProviders = (ui: ReactElement) =>
     </MemoryRouter>,
   );
 
-function CaptureSlot({ onSlot }: { onSlot: (slot: ReturnType<typeof useViewerSlot>['slot']) => void }) {
-  const { slot } = useViewerSlot();
-  useEffect(() => { onSlot(slot); }, [slot, onSlot]);
-  return null;
-}
-
 vi.mock('./activePrSelectorIntent', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./activePrSelectorIntent')>();
   return { ...actual, requestActivePrSelectorOpen: vi.fn() };
@@ -54,7 +47,6 @@ vi.mock('../api', () => ({
     abandonTask: vi.fn().mockResolvedValue({ success: true }),
     markMerged: vi.fn().mockResolvedValue({ success: true }),
     getProductConversationSnapshot: vi.fn().mockResolvedValue({ close: null }),
-    getConversationDiff: vi.fn(),
     getPrStatus: vi.fn(),
     createPrAutoFixContext: vi
       .fn()
@@ -245,7 +237,7 @@ describe('WorkControlBar — visibility (REQ-WAB-001)', () => {
         />,
       );
       expect(screen.getByTestId('abandon-button')).toBeInTheDocument();
-      expect(screen.getByTestId('view-diff-button')).toBeInTheDocument();
+      expect(screen.queryByTestId('view-diff-button')).not.toBeInTheDocument();
     },
   );
 
@@ -608,7 +600,7 @@ describe('WorkControlBar — idle disposition cases (REQ-WAB-004)', () => {
     expect(primaryCount()).toBe(1);
   });
 
-  it('no PR + dirty needs review → View Diff is primary and Clean up hidden', () => {
+  it('no PR + dirty needs review → Clean up stays hidden without exposing a diff', () => {
     renderWithProviders(
       <WorkControlBar
         conversationId="conv-none"
@@ -622,11 +614,10 @@ describe('WorkControlBar — idle disposition cases (REQ-WAB-004)', () => {
       />,
     );
 
-    const viewDiff = screen.getByTestId('view-diff-button');
-    expect(viewDiff).toHaveClass('work-actions-btn--primary');
+    expect(screen.queryByTestId('view-diff-button')).not.toBeInTheDocument();
     expect(screen.queryByTestId('clean-up-button')).not.toBeInTheDocument();
     expect(screen.getByText(/Uncommitted changes found/i)).toBeInTheDocument();
-    expect(primaryCount()).toBe(1);
+    expect(primaryCount()).toBe(0);
   });
   it('no PR + refresh unavailable → Clean up present; a SINGLE click calls api.markMerged; warning note shown', async () => {
     renderWithProviders(
@@ -733,31 +724,6 @@ describe('WorkControlBar — terminal cleanup actions', () => {
   });
 });
 
-describe('WorkControlBar — View Diff (View Browser gone)', () => {
-  it('View Browser is gone; View Diff opens the fullscreen diff slot', () => {
-    let slot: ReturnType<typeof useViewerSlot>['slot'] = { kind: 'none' };
-    renderWithProviders(
-      <>
-        <WorkControlBar
-          conversationId="conv-1"
-          convModeLabel="Branch"
-          phaseType="idle"
-          continuedInConvId={null}
-          prStatusHandle={prStatusHandle()}
-        />
-        <CaptureSlot onSlot={(s) => { slot = s; }} />
-      </>,
-    );
-
-    expect(screen.queryByTestId('view-browser-button')).toBeNull();
-
-    expect(slot).toEqual({ kind: 'none' });
-    fireEvent.click(screen.getByTestId('view-diff-button'));
-    expect(slot).toEqual({ kind: 'diff', presentation: 'fullscreen', target: 'workspace' });
-    expect(api.getConversationDiff).not.toHaveBeenCalled();
-  });
-});
-
 describe('WorkControlBar — active PR interactions', () => {
   it('resolves desktop ambiguity directly through the persistent PR rail', async () => {
     const handle = prStatusHandle(
@@ -801,7 +767,7 @@ describe('WorkControlBar — active PR interactions', () => {
     );
 
     expect(screen.queryByTestId('active-pr-selector-trigger')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /#12 Fix CI open task-123/ }));
+    fireEvent.click(screen.getByRole('button', { name: /#12 Fix CI open/ }));
     await waitFor(() => expect(handle.pinActivePr).toHaveBeenCalledWith({ repo_owner: 'o', repo_name: 'r', pr_number: 12 }));
   });
 
@@ -905,8 +871,8 @@ describe('WorkControlBar — active PR interactions', () => {
     );
 
     expect(screen.getByTestId('desktop-work-controls')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#12 Fix CI open task-123/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#34 Follow-up open task-123-follow-up/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#12 Fix CI open/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#34 Follow-up open/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Clean up/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Abandon/ })).not.toBeInTheDocument();
   });
@@ -963,30 +929,6 @@ describe('WorkControlBar — active PR interactions', () => {
     expect(screen.queryByTestId('mobile-pr-actions')).not.toBeInTheDocument();
   });
 
-  it('gates active PR diff behind ambiguity and otherwise uses PR-specific comparator context', () => {
-    const ambiguousHandle = prStatusHandle({ found: false }, {
-      activeSelection: selection({ associated_prs: [
-        { repo_owner: 'o', repo_name: 'r', pr_number: 12, title: 'Fix CI', url: 'https://github.com/o/r/pull/12', state: 'OPEN', draft: false, display_state: 'open', base: 'main', head: 'task-123', feedback_status: 'open' },
-        { repo_owner: 'o', repo_name: 'r', pr_number: 34, title: 'Follow-up', url: 'https://github.com/o/r/pull/34', state: 'OPEN', draft: false, display_state: 'open', base: 'task-123', head: 'task-123-follow-up', feedback_status: 'open' },
-      ] }),
-      activePrSummary: null,
-      ambiguous: true,
-    });
-    delete ambiguousHandle.activeSelection.active_pr;
-    const { rerender } = renderWithProviders(
-      <WorkControlBar conversationId="conv-1" convModeLabel="Work" phaseType="idle" continuedInConvId={null} onSendMessage={vi.fn()} prStatusHandle={ambiguousHandle} />,
-    );
-    expect(screen.queryByTestId('view-active-pr-diff-button')).not.toBeInTheDocument();
-
-    rerender(
-      <MemoryRouter>
-        <ViewerSlotProvider browserSessionActive={false}>
-          <WorkControlBar conversationId="conv-1" convModeLabel="Work" phaseType="idle" continuedInConvId={null} onSendMessage={vi.fn()} prStatusHandle={prStatusHandle({ found: true, number: 12, url: 'https://gh/pr/12', display_state: 'open', check_state: 'failing' })} />
-        </ViewerSlotProvider>
-      </MemoryRouter>,
-    );
-    expect(screen.getByTestId('view-active-pr-diff-button')).toHaveAttribute('aria-label', 'View PR #12 diff compared with its base branch');
-  });
 });
 
 describe('WorkControlBar — invariants', () => {
@@ -1289,8 +1231,8 @@ describe('WorkControlBar — desktop multi-PR rail', () => {
     );
 
     expect(screen.getByTestId('desktop-work-controls')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#12 Fix CI open task-123/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#13 Second desktop PR open task-124/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#12 Fix CI open/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#13 Second desktop PR open/ })).toBeInTheDocument();
     expect(screen.queryByText('Done?')).not.toBeInTheDocument();
   });
 
@@ -1315,10 +1257,10 @@ describe('WorkControlBar — desktop multi-PR rail', () => {
       <WorkControlBar conversationId="conv-desktop-expand" convModeLabel="Work" phaseType="idle" continuedInConvId={null} onSendMessage={vi.fn()} prStatusHandle={handle} />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /#12 Fix CI open task-123/ }));
+    fireEvent.click(screen.getByRole('button', { name: /#12 Fix CI open/ }));
     expect(screen.getByTestId('mobile-primary-address-feedback')).toHaveTextContent('Address feedback · 2 new');
-    expect(screen.getByRole('button', { name: 'PR #12 diff' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Workspace diff' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'PR #12 diff' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Workspace diff' })).not.toBeInTheDocument();
   });
 
   it('shows each desktop PR feedback status without requiring selection', () => {
@@ -1341,9 +1283,9 @@ describe('WorkControlBar — desktop multi-PR rail', () => {
       <WorkControlBar conversationId="conv-desktop-feedback" convModeLabel="Work" phaseType="idle" continuedInConvId={null} onSendMessage={vi.fn()} prStatusHandle={handle} />,
     );
 
-    expect(screen.getByRole('button', { name: /#13 Needs review open task-124$/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#14 Being handled open task-125 feedback in progress \(eyes reaction\)/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#12 Fix CI open task-123 feedback approved \(thumbs-up reaction\)/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#13 Needs review open$/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#14 Being handled open feedback in progress \(eyes reaction\)/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#12 Fix CI open feedback approved \(thumbs-up reaction\)/ })).toBeInTheDocument();
     expect(screen.getByText('👀').parentElement).toHaveAttribute('title', 'feedback in progress (eyes reaction)');
     expect(screen.getByText('👍').parentElement).toHaveAttribute('title', 'feedback approved (thumbs-up reaction)');
   });
@@ -1454,7 +1396,7 @@ describe('WorkControlBar — desktop multi-PR rail', () => {
 
     expect(screen.getByTestId('desktop-work-controls')).toBeInTheDocument();
     expect(screen.queryByText('Done?')).not.toBeInTheDocument();
-    expect(screen.getByTestId('view-diff-button')).toBeInTheDocument();
+    expect(screen.queryByTestId('view-diff-button')).not.toBeInTheDocument();
   });
 });
 
@@ -1521,8 +1463,8 @@ describe('WorkControlBar — mobile PR rail (REQ-WAB-011)', () => {
     fireEvent.click(screen.getByRole('button', { name: /#12 open 3 new feedback/ }));
     expect(screen.getByTestId('mobile-pr-actions')).toBeInTheDocument();
     expect(screen.getByTestId('mobile-primary-address-feedback')).toHaveTextContent('Address feedback · 3 new');
-    expect(screen.getByRole('button', { name: 'PR #12 diff' })).toHaveTextContent('PR diff');
-    expect(screen.getByRole('button', { name: 'Workspace diff' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'PR #12 diff' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Workspace diff' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Clean up' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^Close conversation\./ })).toHaveClass('mobile-pr-action--danger');
   });
@@ -1552,7 +1494,7 @@ describe('WorkControlBar — mobile PR rail (REQ-WAB-011)', () => {
 
     const dock = screen.getByTestId('mobile-work-fallback');
     expect(dock).toHaveTextContent('Uncommitted changes');
-    expect(screen.getByRole('button', { name: 'Review workspace changes' })).toHaveTextContent('Review changes');
+    expect(screen.queryByRole('button', { name: 'Review workspace changes' })).not.toBeInTheDocument();
     expect(screen.queryByText(/Review, commit, and push/)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Close conversation\./ })).not.toBeInTheDocument();
 
@@ -2262,7 +2204,7 @@ describe('WorkControlBar — mobile PR rail (REQ-WAB-011)', () => {
     await waitFor(() => expect(resumeInference).toHaveBeenCalledTimes(1));
     expect(screen.getByTestId('clean-up-button')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Open PR #12/ })).not.toBeInTheDocument();
-    expect(screen.getByTestId('view-diff-button')).not.toHaveClass('work-actions-btn--primary');
+    expect(screen.queryByTestId('view-diff-button')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Resume PR inference' })).toHaveClass('work-actions-btn--primary');
     expect(screen.queryByRole('link', { name: /Merge PR #12|Open PR #12/ })).not.toBeInTheDocument();
   });

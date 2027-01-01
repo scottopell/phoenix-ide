@@ -2,7 +2,7 @@
 
 ## What This Spec Covers
 
-The work actions bar describes the current finish/review/resolve action rail shown for legacy Work and Branch conversations, including PR-driven action emphasis, tooltip copy, and mobile/desktop presentation.
+The work actions bar describes the current finish/resolve action rail shown for legacy Work and Branch conversations, including PR-driven action emphasis, tooltip copy, and mobile/desktop presentation.
 
 ## Current Reality
 
