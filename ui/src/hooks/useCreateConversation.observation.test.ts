@@ -6,6 +6,8 @@ import { useCreateConversation } from './useCreateConversation';
 import { clearNewConversationDraft, readManagedRecoveryDraft } from '../newConversationDraft';
 import * as recoveryDraft from '../newConversationDraft';
 import { generateUUID } from '../utils/uuid';
+import type { FreshProjectRecovery } from '../productCreationStore';
+import { processImageFiles } from '../utils/images';
 
 const { apiMock, generateUUIDMock, creationStoreMock, creationStoreState } = vi.hoisted(() => ({
   apiMock: {
@@ -168,6 +170,27 @@ describe('exact-request creation observation', () => {
     expect(hook.result.current.draft).toBe('Unrelated draft');
     expect(hook.result.current.savedRequest).toEqual(paused.request);
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
+  it('does not enumerate recoveries while restoring an owned request', async () => {
+    seedStoredCreation('request-1', { version: 3, kind: 'managed-accepted', request: { request_id: 'request-1', cwd: '/checkout', objective: 'Saved', model: 'model-1' }, managedProjectId: 'project-1', productConversationId: 'product-1' });
+    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
+    mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(creationStoreMock.listFreshProjectRecoveries).not.toHaveBeenCalled();
+  });
+
+  it('does not overwrite a release failure with delayed discovery results', async () => {
+    const discovery = deferred<FreshProjectRecovery[]>();
+    creationStoreMock.listFreshProjectRecoveries.mockReturnValue(discovery.promise);
+    creationStoreMock.clearProductCreationRequest.mockRejectedValueOnce(new Error('storage failed'));
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Rejected', 400));
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(hook.result.current.error).toContain('storage failed');
+    await act(async () => { discovery.resolve([]); await discovery.promise; });
+    expect(hook.result.current.error).toContain('storage failed');
   });
 
   it('preserves a legacy tab-local recovery edit on read', () => {
@@ -453,12 +476,16 @@ describe('exact-request creation observation', () => {
     creationStoreState.activeRequestId = 'original';
     creationStoreState.records.set('original', paused);
     creationStoreMock.saveFreshProjectRecovery.mockRejectedValueOnce(new Error('transaction aborted'));
+    const observation = deferred<never>();
+    apiMock.getProductConversationCreation.mockReturnValue(observation.promise);
     apiMock.settlePausedProject.mockResolvedValue({ kind: 'successor', request_id: 'original', successor_request_id: 'successor' });
     const hook = mountCreation();
     await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
     await act(async () => { await hook.result.current.settlePausedCreation(); });
     expect(creationStoreState.records.get('original')).toEqual(paused);
     expect(hook.result.current.missingRootRecovery).toEqual(paused);
+    expect(hook.result.current.error).toContain('transaction aborted');
+    await act(async () => { observation.reject(new Error('observer unavailable')); await observation.promise.catch(() => {}); });
     expect(hook.result.current.error).toContain('transaction aborted');
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
@@ -1110,6 +1137,83 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation.mock.calls[1]?.[0]).toEqual(apiMock.createProductConversation.mock.calls[0]?.[0]);
   });
 
+  it('does not offer a consumed fresh Project submission after rejection and Back without reload', async () => {
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Restore checkout', 400, 'managed_root_unavailable'));
+    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    act(() => hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: null, shared_folder: null }));
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(hook.result.current.savedRequest?.objective).toBe('Create the original objective');
+    act(() => hook.result.current.backFromRecovery());
+    expect(hook.result.current.draft).toBe('');
+    expect(hook.result.current.images).toEqual([]);
+    expect(hook.result.current.canSend).toBe(false);
+    expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+  });
+
+  it('does not retain consumed Start over images after rejection and Back', async () => {
+    recoveryDraft.writeRecoveryDraft('Start over text', 'old');
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Restore checkout', 400, 'managed_root_unavailable'));
+    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    await act(async () => { await hook.result.current.addImages([new File(['data'], 'image.png', { type: 'image/png' })]); });
+    act(() => hook.result.current.selectManagedProject({ id: 'new', name: 'New', checkout_one: '/new', checkout_two: null, shared_folder: null }));
+    expect(hook.result.current.images).toHaveLength(1);
+    await act(async () => { await hook.result.current.handleSend(); });
+    act(() => hook.result.current.backFromRecovery());
+    expect(hook.result.current.draft).toBe('');
+    expect(hook.result.current.images).toEqual([]);
+    expect(hook.result.current.canSend).toBe(false);
+  });
+
+  it('restores the ordinary destination and workspace after choosing a recovery Project and Back', async () => {
+    localStorage.setItem('phoenix-last-cwd', '/ordinary');
+    localStorage.setItem('phoenix-new-conversation-draft', 'An unrelated draft');
+    const request = { request_id: 'original', cwd: '/old', objective: 'Saved', model: 'model-1' };
+    const ready = { version: 3, kind: 'recovery-ready', request, managedProjectId: 'old', expectedRoots: [['git_checkout', '/old']], guidance: 'Missing', successorRequestId: 'successor' };
+    seedStoredCreation('successor', ready);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    act(() => {
+      hook.result.current.selectManagedProject({ id: 'new', name: 'New', checkout_one: '/new', checkout_two: null, shared_folder: null });
+      hook.result.current.setWorkspace('use_this_checkout');
+    });
+    expect(hook.result.current.cwd).toBe('/new');
+    act(() => hook.result.current.backFromRecovery());
+    expect(hook.result.current.cwd).toBe('/ordinary');
+    expect(hook.result.current.workspace).toBe('managed_worktree');
+    expect(hook.result.current.managedProject).toBeNull();
+    expect(hook.result.current.draft).toBe('An unrelated draft');
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/ordinary', objective: 'An unrelated draft' }));
+    expect(apiMock.createProductConversation.mock.calls.at(-1)?.[0]).not.toHaveProperty('workspace');
+  });
+
+  it('clears submitted text and images while preserving an image added during persistence', async () => {
+    const persistence = deferred<void>();
+    creationStoreMock.storeProductCreationRequest.mockImplementationOnce(async (stored: { request: { request_id: string } }) => {
+      await persistence.promise;
+      creationStoreState.records.set(stored.request.request_id, stored);
+    });
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Restore checkout', 400, 'managed_root_unavailable'));
+    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    vi.mocked(processImageFiles).mockResolvedValueOnce([{ media_type: 'image/png', data: 'original' }]);
+    await act(async () => { await hook.result.current.addImages([new File(['a'], 'a.png', { type: 'image/png' })]); });
+    act(() => hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: null, shared_folder: null }));
+    let submit!: Promise<void>;
+    act(() => { submit = hook.result.current.handleSend(); });
+    vi.mocked(processImageFiles).mockResolvedValueOnce([{ media_type: 'image/png', data: 'later' }]);
+    await act(async () => { await hook.result.current.addImages([new File(['b'], 'b.png', { type: 'image/png' })]); });
+    await act(async () => { persistence.resolve(); await submit; });
+    act(() => hook.result.current.backFromRecovery());
+    expect(hook.result.current.draft).toBe('');
+    expect(hook.result.current.images).toEqual([{ media_type: 'image/png', data: 'later' }]);
+  });
+
   it('preserves another tab’s intervening draft when a fresh Project request becomes durable and publishes', async () => {
     const persistence = deferred<void>();
     creationStoreMock.storeProductCreationRequest.mockImplementationOnce(async (stored: { request: { request_id: string } }) => {
@@ -1312,16 +1416,61 @@ describe('exact-request creation observation', () => {
     const hook = mountCreation();
     await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
     await act(async () => { hook.result.current.acknowledgeCreationDeletion('another-request'); });
-    expect(sessionStorage.getItem('phoenix-creation-deletion-ack')).toBeNull();
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack:another-request')).toBe('1');
     await act(async () => { hook.result.current.acknowledgeCreationDeletion('request-1'); });
-    expect(sessionStorage.getItem('phoenix-creation-deletion-ack')).toBe('request-1');
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack:request-1')).toBe('1');
     hook.unmount();
     apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
     const reloaded = mountCreation();
     await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
     expect(storedCreation()).toBeNull();
     expect(reloaded.result.current.activeCreationRequestId).toBeNull();
-    expect(sessionStorage.getItem('phoenix-creation-deletion-ack')).toBeNull();
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack:request-1')).toBeNull();
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack:another-request')).toBe('1');
+  });
+
+  it('honors deletion of an inactive listed recovery without touching the open request', async () => {
+    const open: Extract<FreshProjectRecovery, { kind: 'managed-accepted' }> = { version: 3, kind: 'managed-accepted', request: { request_id: 'open', cwd: '/open', objective: 'Open', model: 'model-1' }, managedProjectId: 'open-project', productConversationId: 'open-product' };
+    const deleted: Extract<FreshProjectRecovery, { kind: 'managed-accepted' }> = { ...open, request: { ...open.request, request_id: 'deleted' } };
+    seedStoredCreation('open', open);
+    creationStoreState.records.set('deleted', deleted);
+    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    act(() => hook.result.current.acknowledgeCreationDeletion('deleted'));
+    expect(creationStoreState.records.get('open')).toEqual(open);
+    act(() => hook.result.current.backFromRecovery());
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    await act(async () => {
+      hook.result.current.selectFreshProjectRecovery(deleted);
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+    });
+    expect(creationStoreState.records.has('deleted')).toBe(false);
+    expect(creationStoreState.records.get('open')).toEqual(open);
+  });
+
+  it('honors a deferred delete acknowledgement after Back without deleting another recovery', async () => {
+    const accepted: Extract<FreshProjectRecovery, { kind: 'managed-accepted' }> = { version: 3, kind: 'managed-accepted', request: { request_id: 'request-1', cwd: '/checkout', objective: 'Saved', model: 'model-1' }, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], productConversationId: 'product-1' };
+    const other = { ...accepted, request: { ...accepted.request, request_id: 'other' } };
+    seedStoredCreation('request-1', accepted);
+    creationStoreState.records.set('other', other);
+    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    const deletion = deferred<void>();
+    const completion = deletion.promise.then(() => hook.result.current.acknowledgeCreationDeletion('request-1'));
+    act(() => hook.result.current.backFromRecovery());
+    await act(async () => { deletion.resolve(); await completion; for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    expect(creationStoreState.records.get('other')).toEqual(other);
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack:request-1')).toBe('1');
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    await act(async () => {
+      hook.result.current.selectFreshProjectRecovery(accepted);
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+    });
+    expect(creationStoreState.records.has('request-1')).toBe(false);
+    expect(creationStoreState.records.get('other')).toEqual(other);
+    expect(hook.result.current.activeCreationRequestId).toBeNull();
   });
 
   it('leaves the saved view after explicitly forgetting a managed accepted request', async () => {
