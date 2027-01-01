@@ -22,6 +22,7 @@ else:
     from release_bump_diff import LOCKFILE, MANIFEST, exact_changes, version_pair
 
 ROOT = Path(__file__).resolve().parents[1]
+BASH_CONTROL_PIN_PATH = "scripts/apple_ci_bash_control_pin.txt"
 SUITES = ("macos-app", "native-launchd", "bash-launch", "helper", "ios")
 ALL_SUITES = frozenset(SUITES)
 RUST_SERVER = ("native-launchd", "bash-launch")
@@ -65,6 +66,7 @@ _RULES = (
         ".github/workflows/main-failure-issue.yml", ".gitattributes",
     )),
     ("macOS app workflow", ("macos-app", "native-launchd"), (".github/workflows/macos-app.yml",)),
+    ("reviewed private Bash controller pin", ("bash-launch",), (BASH_CONTROL_PIN_PATH,)),
     ("Bash launch or process identity", ("bash-launch",), (
         ".github/workflows/bash-launch.yml", "crates/phoenix-core/src/process_identity.rs",
         "crates/phoenix-core/src/platform.rs", "crates/phoenix-tools/src/bash.rs",

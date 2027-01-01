@@ -153,6 +153,44 @@ class AppleImpactGitTests(unittest.TestCase):
                 self.assertTrue(all(result.reasons.values()))
                 previous = head
 
+    def test_private_control_pin_is_bash_only_even_when_disabled_or_deleted(self):
+        path = self.write(impact.BASH_CONTROL_PIN_PATH, b"a" * 40 + b"\n")
+        previous = self.commit()
+        for value in (b"b" * 40 + b"\n", b"", b"malformed\n", None):
+            with self.subTest(value=value):
+                if value is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(value)
+                head = self.commit()
+                result = impact.compare(previous, head, cwd=self.repo)
+                self.assertTrue(result.complete)
+                self.assertEqual(result.suites, {"bash-launch"})
+                self.assertEqual(result.premerge_suites, {"bash-launch"})
+                previous = head
+
+    def test_private_control_pin_does_not_mask_other_impact(self):
+        cases = (
+            (("ios/PhoenixMobile/example.swift",), {"bash-launch", "ios"}),
+            ((".github/workflows/release-helper.yml",), {"bash-launch", "helper"}),
+            ((".github/workflows/macos-app.yml",), {"bash-launch", "macos-app", "native-launchd"}),
+            (("scripts/apple_ci_main.py",), impact.ALL_SUITES),
+            (("scripts/apple_ci_impact.py",), impact.ALL_SUITES),
+        )
+        for paths, expected in cases:
+            with self.subTest(paths=paths):
+                self.git("reset", "--hard", self.base)
+                self.write(impact.BASH_CONTROL_PIN_PATH, b"a" * 40)
+                for path in paths:
+                    self.write(path)
+                result = impact.compare(self.base, self.commit(), cwd=self.repo)
+                self.assertEqual(result.suites, expected)
+        self.git("reset", "--hard", self.base)
+        self.write(impact.MANIFEST, MANIFEST.replace(OLD, NEW))
+        self.write(impact.LOCKFILE, LOCK.replace(OLD, NEW))
+        self.write(impact.BASH_CONTROL_PIN_PATH, b"a" * 40)
+        self.assertFalse(impact.compare(self.base, self.commit(), cwd=self.repo).version_only)
+
     def test_exact_version_pair(self):
         self.write(impact.MANIFEST, MANIFEST.replace(OLD, NEW))
         self.write(impact.LOCKFILE, LOCK.replace(OLD, NEW))
