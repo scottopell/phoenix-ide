@@ -212,7 +212,9 @@ class MainContract(unittest.TestCase):
             trigger = commit(".github/workflows/ios.yml", "older iOS recipe\n")
             git(Path(directory), "clone", "-q", str(origin), str(runner))
             git(runner, "checkout", "--detach", trigger)
+            compare = main.compare
             with patch.object(main, "ROOT", runner), patch.object(main, "gh") as gh, \
+                    patch.object(main, "compare", side_effect=lambda base, head: compare(base, head, cwd=runner)), \
                     patch.object(main, "summary"), patch.dict(os.environ, {
                         "GITHUB_SHA": trigger, "GITHUB_REPOSITORY": "owner/repo",
                     }):
@@ -248,6 +250,35 @@ class MainContract(unittest.TestCase):
                     main.fetch_main()
                     self.assertEqual({s for s in main.SUITES if main.recipe_changed(s, new_recipe, new)}, affected)
                     new_recipe = new
+
+                # The script changes during the migration; a later rotation changes only the data.
+                old_trigger = new_recipe
+                commit("scripts/apple_ci_main.py", "external pin loader\n")
+                migrated = commit(main.BASH_CONTROL_PIN_PATH, "a" * 40 + "\n")
+                self.assertIsNone(main.resolve_source("bash-launch", old_trigger, "owner/repo"))
+                gh.assert_called_once_with(
+                    "workflow", "run", "apple-main.yml", "--repo", "owner/repo", "--ref", "main", "-f", "suite=bash-launch",
+                )
+                gh.reset_mock()
+                rotated = commit(main.BASH_CONTROL_PIN_PATH, "b" * 40 + "\n")
+                self.assertIsNone(main.resolve_source("bash-launch", migrated, "owner/repo"))
+                gh.assert_called_once_with(
+                    "workflow", "run", "apple-main.yml", "--repo", "owner/repo", "--ref", "main", "-f", "suite=bash-launch",
+                )
+                gh.reset_mock()
+                self.assertFalse(main.still_current("bash-launch", migrated, migrated))
+                self.assertFalse(main.still_current("bash-launch", rotated, migrated))
+                for suite in set(main.SUITES) - {"bash-launch"}:
+                    with self.subTest(suite=suite):
+                        self.assertEqual(main.resolve_source(suite, migrated, "owner/repo"), rotated)
+                        self.assertTrue(main.still_current(suite, migrated, migrated))
+                self.assertTrue(main.still_current("bash-launch", rotated, rotated))
+                gh.assert_not_called()
+                ios = commit("ios/PhoenixMobile/example.swift", "// newer iOS change\n")
+                self.assertEqual(main.resolve_source("ios", migrated, "owner/repo"), ios)
+                self.assertFalse(main.still_current("ios", migrated, migrated))
+                self.assertTrue(main.still_current("bash-launch", rotated, rotated))
+                gh.assert_not_called()
 
                 gh.side_effect = subprocess.CalledProcessError(1, "gh")
                 with redirect_stdout(io.StringIO()) as output, self.assertRaises(subprocess.CalledProcessError):

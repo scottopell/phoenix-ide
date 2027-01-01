@@ -5,12 +5,13 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
 from datetime import datetime
 
-from apple_ci_impact import ROOT, SUITES, compare
+from apple_ci_impact import BASH_CONTROL_PIN_PATH, ROOT, SUITES, compare
 
 TITLES = {
     "macos-app": "macOS app failing on main",
@@ -29,8 +30,6 @@ SUITE_WORKFLOWS = {
 }
 
 
-# Reviewed private controller. Set to an empty string to force hosted validation.
-REVIEWED_CONTROL_PIN = "ba0a783e0b843ddab0a9fe2f2cb02f80fbb0b798"
 # Any change to the hosted suite requires a fresh parity review, even on the same private pin.
 REVIEWED_BASH_RECIPE = "ca7f1271772dd436eb10b09a5bb8b49aa417b1d75b7865ad418746a143027dc9"
 PUBLIC_REPO = "scottopell/phoenix-ide"
@@ -43,6 +42,22 @@ STATUS_PAGE_LIMIT = 5
 MAIN_REF = "refs/heads/main"
 PRIVATE_PENDING = re.compile(r"Waiting for private suite|Private suite running \(run [1-9][0-9]*\)")
 STATUS_PROOF_FIELDS = ("id", "context", "state", "description", "created_at")
+
+
+def read_control_pin(root):
+    path = root / BASH_CONTROL_PIN_PATH
+    try:
+        mode = path.lstat().st_mode
+        if not stat.S_ISREG(mode) or mode & 0o111:
+            return ""
+        with path.open("rb") as stream:
+            raw = stream.read(42)
+    except OSError:
+        return ""
+    return raw[:40].decode("ascii") if re.fullmatch(rb"[0-9a-f]{40}\n?", raw) else ""
+
+
+REVIEWED_CONTROL_PIN = read_control_pin(ROOT)
 
 
 def private_context():
@@ -270,7 +285,7 @@ def fetch_main():
 def recipe_changed(suite, trigger, source):
     recipe_paths = ("apple-main.yml", "apple-main-suite.yml", SUITE_WORKFLOWS[suite])
     # A queued Bash workflow must not keep using a superseded controller pin.
-    routing_paths = ("scripts/apple_ci_main.py",) if suite == "bash-launch" else ()
+    routing_paths = ("scripts/apple_ci_main.py", BASH_CONTROL_PIN_PATH) if suite == "bash-launch" else ()
     return bool(git(
         "diff", "--name-only", "--no-renames", trigger, source, "--",
         *(f".github/workflows/{path}" for path in recipe_paths), *routing_paths,
