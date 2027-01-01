@@ -88,3 +88,5 @@
   opacity: 0.5;
   cursor: default;
 }
+
+.new-conv-bottom-input[hidden] { display: none; }

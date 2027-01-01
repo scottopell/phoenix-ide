@@ -1,4 +1,3 @@
-import { readManagedRecoveryDraft } from '../newConversationDraft';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, KeyboardEvent, ClipboardEvent, ChangeEvent, DragEvent } from 'react';
 import { ManagedProjectRecoveryReview, ManagedProjects } from '../components/Projects/ManagedProjects';
 import { useNavigate } from 'react-router-dom';
@@ -207,7 +206,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
   const isDesktop = useIsDesktop();
   const mobileComposer = useMediaQuery('(max-width: 768px)');
   const voice = useDictation({
-    enabled: llmReady && !conv.creating,
+    enabled: llmReady && !conv.creating && !conv.savedSubmissionReadOnly,
     scope: JSON.stringify([conv.requestId, conv.cwd]),
     recoveryScope: `new:${conv.cwd}`,
     revision: conv.readDraftRevision,
@@ -532,6 +531,18 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         style={{ display: 'none' }}
       />
 
+      {conv.savedSubmissionReadOnly && (
+        <div role="status">
+          <section aria-label="Saved Project submission">
+            <p>Saved Project submission — objective and attachments are read-only.</p>
+            {conv.savedRequest && <><p>Original objective: {conv.savedRequest.objective}</p><p>Original model: {conv.savedRequest.model}</p><p>Original attachments: {conv.savedRequest.images?.length ?? 0}</p></>}
+            {!conv.missingRootRecovery && <button type="button" onClick={() => void conv.handleSend()} disabled={!conv.canSend}>Submit saved request</button>}
+          </section>
+          {!conv.savedSubmissionReady && <span> Finishing recovery storage before leaving.</span>}
+          <button type="button" disabled={!conv.savedSubmissionReady} onClick={conv.backFromSavedSubmission}>Back to ordinary draft</button>
+        </div>
+      )}
+
       {!desktopMode && (
         <header className="new-conv-header-minimal">
           <button className="back-link" onClick={() => navigate('/')}>← Back</button>
@@ -544,7 +555,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         {conv.missingRootRecovery && (
           <section role="status" aria-label="Project restoration recovery">
             <p>{conv.missingRootRecovery.guidance}</p>
-            <p>Retry uses the original saved request, regardless of changes to the controls below. Choose a Project instead to make a fresh draft.</p>
+            <p>Retry uses the original saved request, regardless of changes to the controls below. Choose a Project and workspace to submit the same saved objective and attachments.</p>
             <p>Original objective: {conv.missingRootRecovery.request.objective}</p>
             <p>Original model: {conv.missingRootRecovery.request.model}</p>
             <p>Original attachments: {conv.missingRootRecovery.request.images?.length ?? 0}</p>
@@ -560,11 +571,11 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
           <section role="status" aria-label="Available Project recoveries">
             <p>Saved Project recoveries (choose one; ordinary drafts are left untouched):</p>
             {conv.freshProjectRecoveries.map((recovery) => {
-              const originalId = recovery.kind === 'uncertain' ? recovery.recoveryOriginalRequestId : recovery.request.request_id;
+              const originalId = recovery.kind === 'uncertain' ? recovery.recoveryOriginalRequestId ?? recovery.request.request_id : recovery.request.request_id;
               const successorId = recovery.kind === 'recovery-ready' ? recovery.successorRequestId : recovery.request.request_id;
               return (
                 <button key={successorId} type="button" onClick={() => conv.selectFreshProjectRecovery(recovery)}>
-                  Recover “{recovery.request.objective || 'Untitled Project request'}” · original {originalId}
+                  {recovery.kind === 'managed-accepted' ? 'Observe' : 'Recover'} “{recovery.request.objective || 'Untitled Project request'}” · original {originalId}
                 </button>
               );
             })}
@@ -573,7 +584,6 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         {conv.recoverySelectionRequired && (
           <div role="alert">
             The original Project selection is not restored. Select a Project above before sending.
-            {readManagedRecoveryDraft()?.launchedProductId && <> Another tab launched the original conversation {readManagedRecoveryDraft()?.launchedRoute ? <a href={readManagedRecoveryDraft()?.launchedRoute}>({readManagedRecoveryDraft()?.launchedProductId})</a> : <>({readManagedRecoveryDraft()?.launchedProductId})</>}. Original attachments belong to that conversation and are not included in this new draft.</>}
           </div>
         )}
         {/* Desktop: workbench card */}
@@ -622,9 +632,9 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
 
           {/* Main input — hidden until an LLM is configured */}
           {llmReady && (
-            <>
+            <div hidden={conv.savedSubmissionReadOnly}>
               {conv.isDragOver && <div className="input-drop-affordance">Drop files to attach</div>}
-              <ImageAttachments images={conv.images} onRemove={conv.removeImage} disabled={!!conv.missingRootRecovery} />
+              <ImageAttachments images={conv.images} onRemove={conv.removeImage} disabled={!!conv.missingRootRecovery || conv.savedSubmissionReadOnly} />
               <div className="iac-container">{ir.dropdown}</div>
               {ir.skillArgumentHint && !ir.expansionError && (
                 <div className="input-skill-hint" aria-live="polite">
@@ -657,18 +667,18 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
                 onPaste={handlePaste}
                 onSelect={ir.onSelectionChange}
                 onFocus={(e) => { inlineRefTextarea.current = e.currentTarget; }}
-                disabled={conv.creating || !!conv.missingRootRecovery}
+                disabled={conv.creating || !!conv.missingRootRecovery || conv.savedSubmissionReadOnly}
               />
 
               {!mobileComposer && voice.bar}
               <div className="new-conv-actions">
                 <div className="new-conv-send-group">
-                  <button className="icon-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" disabled={conv.creating || !!conv.missingRootRecovery}>+</button>
+                  <button className="icon-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" disabled={conv.creating || !!conv.missingRootRecovery || conv.savedSubmissionReadOnly}>+</button>
                   {voice.button}
                   <button className="new-conv-send" onClick={handleSend} disabled={voice.active || !conv.canSend || !!ir.expansionError}>Send</button>
                 </div>
               </div>
-            </>
+            </div>
           )}
         </div>
 
@@ -782,8 +792,8 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
 
       {/* Mobile: bottom-anchored input — hidden until an LLM is configured */}
       {llmReady && (
-        <div className="new-conv-bottom-input mobile-only">
-          <ImageAttachments images={conv.images} onRemove={conv.removeImage} disabled={!!conv.missingRootRecovery} />
+        <div className="new-conv-bottom-input mobile-only" hidden={conv.savedSubmissionReadOnly}>
+          <ImageAttachments images={conv.images} onRemove={conv.removeImage} disabled={!!conv.missingRootRecovery || conv.savedSubmissionReadOnly} />
           <div className="iac-container">{ir.dropdown}</div>
           {ir.skillArgumentHint && !ir.expansionError && (
             <div className="input-skill-hint" aria-live="polite">
@@ -816,12 +826,12 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             onPaste={handlePaste}
             onSelect={ir.onSelectionChange}
             onFocus={(e) => { inlineRefTextarea.current = e.currentTarget; }}
-            disabled={conv.creating || !!conv.missingRootRecovery}
+            disabled={conv.creating || !!conv.missingRootRecovery || conv.savedSubmissionReadOnly}
           />
           {mobileComposer && voice.bar}
           <div className="new-conv-input-row">
             <div className="new-conv-input-left">
-              <button className="icon-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" disabled={conv.creating || !!conv.missingRootRecovery}>+</button>
+              <button className="icon-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" disabled={conv.creating || !!conv.missingRootRecovery || conv.savedSubmissionReadOnly}>+</button>
               {voice.button}
             </div>
             <button className="new-conv-send" onClick={handleSend} disabled={voice.active || !conv.canSend || !!ir.expansionError}>Send</button>

@@ -69,6 +69,7 @@ async function competingUiSelectionRace() {
     assert.equal(decision.kind, 'successor');
     assert.equal(decision.request_id, original.creation.request_id);
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
+    await page.getByRole('button', { name: 'Submit saved request' }).waitFor({ state: 'visible' });
     await page.close();
 
     const tabs = await Promise.all([context.newPage(), context.newPage()]);
@@ -78,6 +79,13 @@ async function competingUiSelectionRace() {
     await tabs[0].locator('textarea.new-conv-textarea:visible').fill(ordinaryDraft);
     await tabs[0].waitForFunction(value => localStorage.getItem('phoenix-new-conversation-draft') === value, ordinaryDraft);
     await Promise.all(tabs.map(tab => selectSavedRecovery(tab, original.creation.request_id)));
+    const savedSummary = tabs[0].getByRole('region', { name: 'Saved Project submission' });
+    assert.match(await savedSummary.innerText(), new RegExp(original.creation.objective));
+    assert.equal(await tabs[0].evaluate(() => localStorage.getItem('phoenix-new-conversation-draft')), ordinaryDraft);
+    await tabs[0].getByRole('button', { name: 'Back to ordinary draft' }).click();
+    await tabs[0].waitForFunction(value => [...document.querySelectorAll('textarea.new-conv-textarea')].some(input => input.getClientRects().length && input.value === value), ordinaryDraft);
+    await selectSavedRecovery(tabs[0], original.creation.request_id);
+    assert.match(await savedSummary.innerText(), new RegExp(original.creation.objective));
     await Promise.all(tabs.map((tab, index) => tab.getByRole('region', { name: 'Managed Projects' })
       .getByRole('combobox').selectOption(index === 0 ? project.id : otherProject.id)));
     assert.equal(await tabs[0].evaluate(() => localStorage.getItem('phoenix-new-conversation-draft')), ordinaryDraft);
@@ -94,7 +102,7 @@ async function competingUiSelectionRace() {
       await gate;
       await route.continue();
     });
-    await Promise.all(tabs.map(tab => tab.locator('button.new-conv-send:visible').click()));
+    await Promise.all(tabs.map(tab => tab.getByRole('button', { name: 'Submit saved request' }).click()));
     const winner = await held;
     assert.equal(winner.body.creation.request_id, decision.successor_request_id);
     const winnerIndex = winner.path === `/api/managed-projects/${project.id}/members` ? 0 : 1;
@@ -120,7 +128,7 @@ async function competingUiSelectionRace() {
     assert.equal(await loser.evaluate(() => localStorage.getItem('phoenix-new-conversation-draft')), ordinaryDraft);
     await loser.reload();
     await loser.waitForFunction(() => sessionStorage.getItem('phoenix-managed-recovery-draft') === null);
-    assert.equal(await loser.locator('textarea.new-conv-textarea:visible').inputValue(), ordinaryDraft);
+    await loser.waitForFunction(value => [...document.querySelectorAll('textarea.new-conv-textarea')].some(input => input.getClientRects().length && input.value === value), ordinaryDraft);
     assert.equal(await loser.getByText('The original Project selection is not restored. Select a Project above before sending.').count(), 0);
     await loser.locator('textarea.new-conv-textarea:visible').fill(`${ordinaryDraft} edited`);
     assert.equal(await loser.locator('textarea.new-conv-textarea:visible').inputValue(), `${ordinaryDraft} edited`);
@@ -161,12 +169,13 @@ async function delayedOriginalPostRace() {
     assert.equal(decision.request_id, original.creation.request_id);
     assert.notEqual(decision.successor_request_id, decision.request_id);
     await other.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
+    await other.getByRole('button', { name: 'Submit saved request' }).waitFor({ state: 'visible' });
     release();
     const late = await lateResponse;
     assert.equal(late.status(), 400, await late.text());
     assert.equal((await late.json()).error_type, 'managed_request_settled');
-    const observation = await context.request.get(`/api/product-conversations/creation/${encodeURIComponent(original.creation.request_id)}`);
-    assert.equal(observation.status(), 404, 'settled original must not create a product conversation');
+    const observation = await page.evaluate(async id => (await fetch(`/api/product-conversations/creation/${encodeURIComponent(id)}`)).status, original.creation.request_id);
+    assert.equal(observation, 404, 'settled original must not create a product conversation');
     console.log(JSON.stringify({ phase: 'delayed-original-post-race', held_before_receipt: true, settlement_before_release: true, delayed_post_rejected: true, no_original_creation: true }));
   } finally { await context.close(); }
 }
@@ -181,6 +190,7 @@ async function repeatedPauseJourney(workspace) {
     const decision = await (await settlement).json();
     assert.equal(decision.kind, 'successor');
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
+    await page.getByRole('button', { name: 'Submit saved request' }).waitFor({ state: 'visible' });
     await page.getByRole('region', { name: 'Managed Projects' }).getByRole('combobox').selectOption(project.id);
     if (workspace === 'use_this_checkout') await page.getByRole('radio', { name: /use these checkouts/i }).check();
     let posts = 0;
@@ -188,7 +198,7 @@ async function repeatedPauseJourney(workspace) {
     const responsePromise = page.waitForResponse(r => new URL(r.url()).pathname === memberPath && r.request().method() === 'POST');
     renameSync(source, `${source}.unavailable`);
     try {
-      await page.locator('button.new-conv-send:visible').click();
+      await page.getByRole('button', { name: 'Submit saved request' }).click();
       const response = await responsePromise;
       assert.equal(response.status(), 400, await response.text());
       assert.equal((await response.json()).error_type, 'managed_root_unavailable');
@@ -238,7 +248,8 @@ async function changedRecipeJourney(workspace, mutation) {
     const decision = await (await settled).json();
     assert.equal(decision.kind, 'successor');
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
-    assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), original.creation.objective);
+    await page.getByRole('button', { name: 'Submit saved request' }).waitFor({ state: 'visible' });
+    assert.match(await page.getByRole('region', { name: 'Saved Project submission' }).innerText(), new RegExp(original.creation.objective));
     console.log(JSON.stringify({ phase: 'changed-recipe', workspace, mutation, exact_retry: true, explicit_reselection: true, objective_preserved: true }));
   } finally { await context.close(); }
 }
@@ -258,12 +269,13 @@ async function ambiguousSelectionJourney(workspace) {
     assert.equal((await response.json()).kind, 'successor');
     await page.reload();
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
+    await page.getByRole('button', { name: 'Submit saved request' }).waitFor({ state: 'visible' });
     const picker = page.getByRole('region', { name: 'Managed Projects' }).getByRole('combobox');
     assert.equal(await picker.inputValue(), '');
     assert.equal(await picker.locator(`option[value="${project.id}"]`).count(), 1);
     assert.equal(await picker.locator(`option[value="${duplicate.id}"]`).count(), 1);
     assert.equal(posts, 0, 'ambiguous Projects must not be automatically submitted');
-    assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), original.creation.objective);
+    assert.match(await page.getByRole('region', { name: 'Saved Project submission' }).innerText(), new RegExp(original.creation.objective));
     await picker.selectOption(duplicate.id);
     assert.equal(await picker.inputValue(), duplicate.id);
     assert.equal(posts, 0, 'selection alone must not send');
@@ -311,8 +323,8 @@ async function restoredSymlinkCollisionJourney(workspace) {
     assert.match(await rejected.text(), /same final folder name after following links/i);
     assert.deepEqual(rejected.request().postDataJSON(), original);
     await page.getByRole('button', { name: 'Choose a Project instead' }).waitFor();
-    const lookup = await context.request.get(`/api/product-conversations/creation/${encodeURIComponent(original.creation.request_id)}`);
-    assert.equal(lookup.status(), 404, 'ambiguous retry must not create a job');
+    const lookup = await page.evaluate(async id => (await fetch(`/api/product-conversations/creation/${encodeURIComponent(id)}`)).status, original.creation.request_id);
+    assert.equal(lookup, 404, 'ambiguous retry must not create a job');
     const settle = page.waitForResponse(r => new URL(r.url()).pathname === `${memberPath}/settle` && r.request().method() === 'POST');
     await page.getByRole('button', { name: 'Choose a Project instead' }).click();
     const settled = await settle;
@@ -321,12 +333,13 @@ async function restoredSymlinkCollisionJourney(workspace) {
     assert.equal(decision.kind, 'successor');
     assert.equal(decision.request_id, original.creation.request_id);
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
-    assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), objective);
+    await page.getByRole('button', { name: 'Submit saved request' }).waitFor({ state: 'visible' });
+    assert.match(await page.getByRole('region', { name: 'Saved Project submission' }).innerText(), new RegExp(objective));
     const picker = page.getByRole('region', { name: 'Managed Projects' }).getByRole('combobox');
     await picker.selectOption(freshProject.id);
     assert.equal(await picker.inputValue(), freshProject.id);
-    assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), objective);
-    assert.equal(await page.locator('button.new-conv-send:visible').isEnabled(), true);
+    assert.match(await page.getByRole('region', { name: 'Saved Project submission' }).innerText(), new RegExp(objective));
+    assert.equal(await page.getByRole('button', { name: 'Submit saved request' }).isEnabled(), true);
     const late = await write(context, memberPath, original);
     assert.equal(late.status(), 400, await late.text());
     assert.equal((await late.json()).error_type, 'managed_request_settled');
@@ -338,7 +351,7 @@ async function restoredSymlinkCollisionJourney(workspace) {
       return body.kind === 'published' && body.request_id === decision.successor_request_id;
     }, { timeout: 120000 });
     const acceptedPromise = page.waitForResponse(r => new URL(r.url()).pathname === freshPath && r.request().method() === 'POST');
-    await page.locator('button.new-conv-send:visible').click();
+    await page.getByRole('button', { name: 'Submit saved request' }).click();
     const accepted = await acceptedPromise;
     assert.equal(accepted.status(), 202, await accepted.text());
     const next = accepted.request().postDataJSON();
@@ -403,7 +416,25 @@ async function retryWinnerJourney(workspace) {
     await loser.goto('/new');
     await selectSavedRecovery(loser, original.creation.request_id);
     await loser.getByRole('button', { name: 'Retry original request' }).waitFor();
-    await loser.goto('/about');
+    let releaseObservation;
+    let observationStarted;
+    const observed = new Promise(resolve => { observationStarted = resolve; });
+    const observationGate = new Promise(resolve => { releaseObservation = resolve; });
+    await loser.route('**/api/product-conversations/creation/**', async route => {
+      observationStarted();
+      await observationGate;
+      await route.continue();
+    }, { times: 1 });
+    await loser.reload();
+    await observed;
+    await loser.getByRole('region', { name: 'Saved Project submission' }).waitFor();
+    for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+      await loser.setViewportSize(viewport);
+      assert.equal(await loser.locator('textarea.new-conv-textarea:visible').count(), 0);
+      assert.equal(await loser.locator('button.new-conv-send:visible').count(), 0);
+      assert.equal(await loser.locator('.new-conv-bottom-input').isVisible(), false);
+    }
+    await loser.setViewportSize({ width: 1280, height: 800 });
     renameSync(`${missing}.unavailable`, missing);
     const retried = recoveryTab.waitForResponse(r => new URL(r.url()).pathname === memberPath && r.request().method() === 'POST');
     const publication = recoveryTab.waitForResponse(async r => {
@@ -421,27 +452,11 @@ async function retryWinnerJourney(workspace) {
     assert.equal(await recoveryTab.locator('textarea.new-conv-textarea:visible').inputValue(), ordinary);
     assert.equal(await recoveryTab.evaluate(() => sessionStorage.getItem('phoenix-managed-recovery-draft')), null);
     assert.equal(await recoveryTab.getByText('The original Project selection is not restored. Select a Project above before sending.').count(), 0);
-    let releaseObservation;
-    let observationStarted;
-    const observed = new Promise(resolve => { observationStarted = resolve; });
-    const observationGate = new Promise(resolve => { releaseObservation = resolve; });
-    await loser.route('**/api/product-conversations/creation/**', async route => {
-      observationStarted();
-      await observationGate;
-      await route.continue();
-    }, { times: 1 });
-    await loser.goto('/new');
-    await observed;
-    const edited = `${ordinary} edited while observing`;
-    await loser.locator('textarea.new-conv-textarea:visible').fill(edited);
     releaseObservation();
-    await loser.waitForFunction(value => JSON.parse(sessionStorage.getItem('phoenix-managed-recovery-draft') ?? '{}').startOverObjective === value, edited);
-    assert.equal(await loser.evaluate(() => localStorage.getItem('phoenix-new-conversation-draft')), ordinary);
-    assert.equal(await loser.locator('textarea.new-conv-textarea:visible').inputValue(), edited);
-    await loser.getByText(/Another tab launched the original conversation/).waitFor();
-    await loser.getByText(/Original attachments belong to that conversation/).waitFor();
-    assert.equal(await loser.locator('button.new-conv-send:visible').isDisabled(), true);
-    console.log(JSON.stringify({ phase: 'paused-retry-winner', workspace, exact_retry: true, publication: true, ordinary_draft_after_winner: true, loser_inflight_edit: true }));
+    await loser.waitForURL(new URL(published.canonical_route, baseURL).href, { timeout: 120000 });
+    await loser.goto('/new');
+    assert.equal(await loser.locator('textarea.new-conv-textarea:visible').inputValue(), ordinary);
+    console.log(JSON.stringify({ phase: 'paused-retry-winner', workspace, exact_retry: true, publication: true, ordinary_draft_after_winner: true, saved_submission_read_only: true, desktop_composer_unavailable: true, mobile_composer_unavailable: true }));
   } finally {
     if (existsSync(`${missing}.unavailable`)) renameSync(`${missing}.unavailable`, missing);
     await context.close();
@@ -541,6 +556,7 @@ async function successorJourney(workspace) {
     assert.notEqual(decision.successor_request_id, original.creation.request_id);
     assert.match(decision.successor_request_id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
+    await page.getByRole('button', { name: 'Submit saved request' }).waitFor({ state: 'visible' });
     assert.equal(posts.length, 2, 'settlement must not submit a replacement');
 
     const replay = await write(context, settlePath, original);
@@ -584,10 +600,11 @@ async function successorJourney(workspace) {
 
     await page.reload();
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
+    await page.getByRole('button', { name: 'Submit saved request' }).waitFor({ state: 'visible' });
     assert.equal(posts.length, 2, 'reload must not submit the successor');
     await page.getByRole('region', { name: 'Managed Projects' }).getByRole('combobox').selectOption(project.id);
     if (workspace === 'use_this_checkout') await page.getByRole('radio', { name: /use these checkouts/i }).check();
-    await page.locator('textarea.new-conv-textarea:visible').fill(`Reviewed settlement proof ${workspace}`);
+        assert.match(await page.getByRole('region', { name: 'Saved Project submission' }).innerText(), new RegExp(original.creation.objective));
     let resolveWinner;
     let rejectWinner;
     const winner = new Promise((resolve, reject) => { resolveWinner = resolve; rejectWinner = reject; });
@@ -606,11 +623,12 @@ async function successorJourney(workspace) {
       const body = await response.json();
       return body.kind === 'published' && body.request_id === decision.successor_request_id;
     }, { timeout: 120000 });
-    await page.locator('button.new-conv-send:visible').click();
+    await page.getByRole('button', { name: 'Submit saved request' }).click();
     const accepted = await winner;
     assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
     const next = accepted.next;
     assert.equal(next.creation.request_id, decision.successor_request_id);
+    assert.equal(next.creation.objective, original.creation.objective, 'settlement preserves the saved objective');
     assert.equal(next.creation.workspace ?? 'managed_worktree', workspace);
     assert.deepEqual(next.creation.images, original.creation.images, 'fresh Project selection must retain attachments');
     assert.equal(posts.length, 3);

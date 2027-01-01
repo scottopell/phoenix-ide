@@ -173,7 +173,9 @@ async fn paused_project_settlement_real_browser() {
                     "exact_retry",
                     "publication",
                     "ordinary_draft_after_winner",
-                    "loser_inflight_edit",
+                    "saved_submission_read_only",
+                    "desktop_composer_unavailable",
+                    "mobile_composer_unavailable",
                 ][..],
             ),
             (

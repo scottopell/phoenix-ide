@@ -1,4 +1,3 @@
-import { readManagedRecoveryDraft, writeRecoveryDraft } from './newConversationDraft';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   activeProductCreationRequestId,
@@ -130,6 +129,14 @@ describe('product creation recovery records', () => {
     expect(await listFreshProjectRecoveries()).toEqual([ready]);
   });
 
+  it('discovers a managed uncertain original without requiring a successor', async () => {
+    const uncertain = { version: 3 as const, kind: 'uncertain' as const,
+      request: { request_id: 'original', cwd: '/repo', objective: 'Saved', model: 'model-1' },
+      managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/repo']] as [string, string][] };
+    await storeProductCreationRequest(uncertain);
+    expect(await listFreshProjectRecoveries()).toEqual([uncertain]);
+  });
+
   it('does not rediscover the settled original after its bound successor pauses again', async () => {
     const original = { version: 3 as const, kind: 'paused' as const,
       request: { request_id: 'original', cwd: '/repo', objective: 'Original', model: 'model-1' },
@@ -256,9 +263,7 @@ describe('product creation recovery records', () => {
       guidance: 'Restore', successorRequestId: 'successor' };
     await storeProductCreationRequest({ ...ready, kind: 'paused' });
     await saveFreshProjectRecovery(ready);
-    writeRecoveryDraft('Edited recovery objective', 'original', 'successor', false, true);
     expect(await readProductCreationRequest('successor')).toMatchObject({ kind: 'recovery-ready', request: ready.request });
-    expect(readManagedRecoveryDraft()?.editObjective).toBe('Edited recovery objective');
     expect(localStorage.getItem('phoenix-new-conversation-draft')).toBeNull();
   });
 
