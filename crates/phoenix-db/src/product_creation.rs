@@ -124,6 +124,34 @@ impl ManagedProjectPlan {
     }
 }
 
+fn validate_project_checkout_names(
+    capture: &crate::project_root_observation::ValidatedProjectCapture,
+) -> DbResult<()> {
+    let roots = capture.roots();
+    for (index, (kind, _, resolved, _, _)) in roots.iter().enumerate() {
+        if kind != "git_checkout" {
+            continue;
+        }
+        let name = std::path::Path::new(resolved).file_name();
+        if let Some((other_index, (other_kind, _, _, _, _))) =
+            roots
+                .iter()
+                .enumerate()
+                .find(|(other_index, (_, _, other, _, _))| {
+                    *other_index != index && std::path::Path::new(other).file_name() == name
+                })
+        {
+            let conflict = if other_kind == "directory" {
+                "shared folder".to_owned()
+            } else {
+                format!("checkout {}", other_index + 1)
+            };
+            return Err(DbError::ProductCreationIntentInvalid(format!("Project checkout {} and {conflict} have the same final folder name after following links. Edit the Project to use distinct final folder names, including after following links.", index + 1)));
+        }
+    }
+    Ok(())
+}
+
 pub struct ProductCreationAdmittedCleanupEvidence {
     pub source: Option<(String, crate::project_root_observation::CheckoutIdentity)>,
     pub target: Option<crate::project_root_observation::CheckoutIdentity>,
@@ -2005,6 +2033,7 @@ impl Database {
             if !active || saved != expected_roots || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
                 return Err(DbError::ManagedProjectRecipeChanged);
             }
+            validate_project_checkout_names(capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?)?;
             #[cfg(target_os = "macos")]
             self.prepare_mac_managed_project_parent(capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?)?;
             let product_id = ProductConversationId::new();
@@ -10835,6 +10864,133 @@ mod product_creation_tests {
             .unwrap(),
             ProductCreationAcceptOutcome::Conflict
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn new_project_acceptance_rejects_ambiguous_resolved_checkout_names_but_replays() {
+        use std::os::unix::fs::symlink;
+        let db = Database::open_in_memory().await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("a/build");
+        let second = temp.path().join("second");
+        let distinct_shared = temp.path().join("shared");
+        let ambiguous_shared = temp.path().join("b/build");
+        let alias = temp.path().join("assets");
+        for path in [&first, &second, &distinct_shared, &ambiguous_shared] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        for path in [&first, &second] {
+            assert!(phoenix_core::git::test_command(&[])
+                .args(["init", "-q"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success());
+        }
+        symlink(&distinct_shared, &alias).unwrap();
+        #[cfg(target_os = "macos")]
+        let db = {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = temp.path().canonicalize().unwrap().join("parent");
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut db = db;
+            db.external_composition_parent =
+                Some(workspace_preparation::ExternalCompositionParent::observe(&parent).unwrap());
+            db
+        };
+        sqlx::query(
+            "INSERT INTO named_projects (id, name, created_at_us) VALUES ('p', 'Project', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        for (ordinal, kind, path) in [
+            (0, "git_checkout", &first),
+            (1, "git_checkout", &second),
+            (2, "directory", &alias),
+        ] {
+            sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('p', ?1, ?2, ?3)")
+                .bind(ordinal).bind(kind).bind(path.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        }
+        let project = db.get_project_blueprint("p").await.unwrap().unwrap();
+        let expected: Vec<(String, String)> = [
+            ("git_checkout", &first),
+            ("git_checkout", &second),
+            ("directory", &alias),
+        ]
+        .into_iter()
+        .map(|(kind, path)| (kind.to_string(), path.to_str().unwrap().to_string()))
+        .collect();
+        let valid = crate::project_root_observation::validate_project_capture(&project).unwrap();
+        let mut direct = intent("project", "inspect");
+        direct.workspace = ProductCreationWorkspace::UseThisCheckout;
+        let managed = intent("project", "inspect");
+        for (id, request) in [("existing-managed", &managed), ("existing-direct", &direct)] {
+            assert!(matches!(
+                db.accept_managed_project_member_classified(
+                    id,
+                    "p",
+                    &expected,
+                    Some(&valid),
+                    |_| Ok(request.clone())
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProductCreationAcceptOutcome::Accepted(_)
+            ));
+        }
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&ambiguous_shared, &alias).unwrap();
+        let ambiguous =
+            crate::project_root_observation::validate_project_capture(&project).unwrap();
+        for (id, request) in [("existing-managed", &managed), ("existing-direct", &direct)] {
+            assert!(matches!(
+                db.accept_managed_project_member_classified(id, "p", &expected, None, |_| Ok(
+                    request.clone()
+                ))
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProductCreationAcceptOutcome::Replayed(_)
+            ));
+        }
+        for (id, request) in [("new-managed", &managed), ("new-direct", &direct)] {
+            let error = db
+                .accept_managed_project_member_classified(
+                    id,
+                    "p",
+                    &expected,
+                    Some(&ambiguous),
+                    |_| Ok(request.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap_err();
+            let DbError::ProductCreationIntentInvalid(message) = error else {
+                panic!("unexpected rejection: {error:?}")
+            };
+            assert_eq!(message, "Project checkout 1 and shared folder have the same final folder name after following links. Edit the Project to use distinct final folder names, including after following links.");
+            for path in [&first, &second, &alias, &ambiguous_shared] {
+                assert!(!message.contains(path.to_str().unwrap()));
+            }
+            assert!(db.load_product_creation_job(id).await.unwrap().is_none());
+        }
+        assert_eq!(
+            db.get_project_blueprint("p").await.unwrap().unwrap().roots,
+            project.roots
+        );
+        let captured: String = sqlx::query_scalar("SELECT resolved_path FROM product_creation_project_roots WHERE request_id = 'existing-direct' AND ordinal = 2").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            std::path::Path::new(&captured),
+            distinct_shared.canonicalize().unwrap()
+        );
     }
 
     #[tokio::test]
