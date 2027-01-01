@@ -28,7 +28,7 @@ async function pausedRaceSetup(context, name, workspace = 'managed_worktree') {
   const page = await context.newPage();
   page.setDefaultTimeout(120000);
   await page.goto('/new');
-  await page.getByRole('region', { name: 'Managed Projects' }).getByLabel('Project', { exact: true }).selectOption(project.id);
+  await page.getByRole('region', { name: 'Managed Projects' }).getByRole('combobox').selectOption(project.id);
   if (workspace === 'use_this_checkout') await page.getByRole('radio', { name: /use these checkouts/i }).check();
   await page.locator('textarea.new-conv-textarea:visible').fill(name);
   const memberPath = `/api/managed-projects/${project.id}/members`;
@@ -79,7 +79,7 @@ async function competingUiSelectionRace() {
     await tabs[0].waitForFunction(value => localStorage.getItem('phoenix-new-conversation-draft') === value, ordinaryDraft);
     await Promise.all(tabs.map(tab => selectSavedRecovery(tab, original.creation.request_id)));
     await Promise.all(tabs.map((tab, index) => tab.getByRole('region', { name: 'Managed Projects' })
-      .getByLabel('Project', { exact: true }).selectOption(index === 0 ? project.id : otherProject.id)));
+      .getByRole('combobox').selectOption(index === 0 ? project.id : otherProject.id)));
     assert.equal(await tabs[0].evaluate(() => localStorage.getItem('phoenix-new-conversation-draft')), ordinaryDraft);
     let release;
     let captured;
@@ -181,7 +181,7 @@ async function repeatedPauseJourney(workspace) {
     const decision = await (await settlement).json();
     assert.equal(decision.kind, 'successor');
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
-    await page.getByRole('region', { name: 'Managed Projects' }).getByLabel('Project', { exact: true }).selectOption(project.id);
+    await page.getByRole('region', { name: 'Managed Projects' }).getByRole('combobox').selectOption(project.id);
     if (workspace === 'use_this_checkout') await page.getByRole('radio', { name: /use these checkouts/i }).check();
     let posts = 0;
     page.on('request', r => { if (new URL(r.url()).pathname === memberPath && r.method() === 'POST') posts++; });
@@ -258,7 +258,7 @@ async function ambiguousSelectionJourney(workspace) {
     assert.equal((await response.json()).kind, 'successor');
     await page.reload();
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
-    const picker = page.getByRole('region', { name: 'Managed Projects' }).getByLabel('Project', { exact: true });
+    const picker = page.getByRole('region', { name: 'Managed Projects' }).getByRole('combobox');
     assert.equal(await picker.inputValue(), '');
     assert.equal(await picker.locator(`option[value="${project.id}"]`).count(), 1);
     assert.equal(await picker.locator(`option[value="${duplicate.id}"]`).count(), 1);
@@ -290,7 +290,7 @@ async function restoredSymlinkCollisionJourney(workspace) {
     const page = await context.newPage();
     page.setDefaultTimeout(120000);
     await page.goto('/new');
-    await page.getByRole('region', { name: 'Managed Projects' }).getByLabel('Project', { exact: true }).selectOption(project.id);
+    await page.getByRole('region', { name: 'Managed Projects' }).getByRole('combobox').selectOption(project.id);
     if (workspace === 'use_this_checkout') await page.getByRole('radio', { name: /use these checkouts/i }).check();
     const objective = `Preserve collision objective ${workspace}`;
     await page.locator('textarea.new-conv-textarea:visible').fill(objective);
@@ -322,7 +322,7 @@ async function restoredSymlinkCollisionJourney(workspace) {
     assert.equal(decision.request_id, original.creation.request_id);
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
     assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), objective);
-    const picker = page.getByRole('region', { name: 'Managed Projects' }).getByLabel('Project', { exact: true });
+    const picker = page.getByRole('region', { name: 'Managed Projects' }).getByRole('combobox');
     await picker.selectOption(freshProject.id);
     assert.equal(await picker.inputValue(), freshProject.id);
     assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), objective);
@@ -435,10 +435,12 @@ async function retryWinnerJourney(workspace) {
     const edited = `${ordinary} edited while observing`;
     await loser.locator('textarea.new-conv-textarea:visible').fill(edited);
     releaseObservation();
-    await loser.waitForFunction(() => sessionStorage.getItem('phoenix-managed-recovery-draft') === null);
-    await loser.waitForFunction(value => localStorage.getItem('phoenix-new-conversation-draft') === value, edited);
+    await loser.waitForFunction(value => JSON.parse(sessionStorage.getItem('phoenix-managed-recovery-draft') ?? '{}').startOverObjective === value, edited);
+    assert.equal(await loser.evaluate(() => localStorage.getItem('phoenix-new-conversation-draft')), ordinary);
     assert.equal(await loser.locator('textarea.new-conv-textarea:visible').inputValue(), edited);
-    await loser.waitForFunction(() => [...document.querySelectorAll('button.new-conv-send')].some(button => button.getClientRects().length && !button.disabled));
+    await loser.getByText(/Another tab launched the original conversation/).waitFor();
+    await loser.getByText(/Original attachments belong to that conversation/).waitFor();
+    assert.equal(await loser.locator('button.new-conv-send:visible').isDisabled(), true);
     console.log(JSON.stringify({ phase: 'paused-retry-winner', workspace, exact_retry: true, publication: true, ordinary_draft_after_winner: true, loser_inflight_edit: true }));
   } finally {
     if (existsSync(`${missing}.unavailable`)) renameSync(`${missing}.unavailable`, missing);
@@ -583,7 +585,7 @@ async function successorJourney(workspace) {
     await page.reload();
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
     assert.equal(posts.length, 2, 'reload must not submit the successor');
-    await page.getByRole('region', { name: 'Managed Projects' }).getByLabel('Project', { exact: true }).selectOption(project.id);
+    await page.getByRole('region', { name: 'Managed Projects' }).getByRole('combobox').selectOption(project.id);
     if (workspace === 'use_this_checkout') await page.getByRole('radio', { name: /use these checkouts/i }).check();
     await page.locator('textarea.new-conv-textarea:visible').fill(`Reviewed settlement proof ${workspace}`);
     let resolveWinner;

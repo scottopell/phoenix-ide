@@ -1,3 +1,4 @@
+import { readManagedRecoveryDraft, writeRecoveryDraft } from './newConversationDraft';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   activeProductCreationRequestId,
@@ -6,7 +7,6 @@ import {
   clearProductCreationRequest,
   listFreshProjectRecoveries,
   saveFreshProjectRecovery,
-  saveFreshProjectRecoveryDraft,
   bindFreshProjectIntent,
   parsePendingCreationRequest,
   pauseProductCreationRequest,
@@ -232,17 +232,33 @@ describe('product creation recovery records', () => {
     expect(records.get('successor')).toMatchObject({ ...intent, recoveryOriginalRequestId: 'original', recoveryOriginalRequest: ready.request });
   });
 
-  it('persists recovery edits separately from the original request and ordinary draft', async () => {
+  it('refuses changed or missing original images before binding a successor', async () => {
+    const image = { media_type: 'image/png', data: 'original' };
+    const ready = { version: 3 as const, kind: 'recovery-ready' as const,
+      request: { request_id: 'original', cwd: '/old', objective: 'Original', model: 'model-1', images: [image] },
+      managedProjectId: 'project', expectedRoots: [['git_checkout', '/old']] as [string, string][],
+      guidance: 'Restore', successorRequestId: 'successor' };
+    await storeProductCreationRequest({ ...ready, kind: 'paused' });
+    await saveFreshProjectRecovery(ready);
+    const intent = { version: 3 as const, kind: 'uncertain' as const,
+      request: { ...ready.request, request_id: 'successor', images: [] },
+      managedProjectId: 'project', expectedRoots: ready.expectedRoots };
+    await expect(bindFreshProjectIntent('successor', intent)).rejects.toThrow('different intent');
+    expect(await readProductCreationRequest('successor')).toMatchObject(ready);
+    await bindFreshProjectIntent('successor', { ...intent, request: { ...intent.request, images: [image] } });
+    expect(await readProductCreationRequest('successor')).toMatchObject({ request: { images: [image] } });
+  });
+
+  it('keeps immutable recovery data separate from tab-local edits and the ordinary draft', async () => {
     const ready = { version: 3 as const, kind: 'recovery-ready' as const,
       request: { request_id: 'original', cwd: '/old', objective: 'Original objective', model: 'model-1' },
       managedProjectId: 'original-project', expectedRoots: [['git_checkout', '/old']] as [string, string][],
       guidance: 'Restore', successorRequestId: 'successor' };
     await storeProductCreationRequest({ ...ready, kind: 'paused' });
     await saveFreshProjectRecovery(ready);
-    await saveFreshProjectRecoveryDraft('successor', 'Edited recovery objective', 0);
-    expect(await readProductCreationRequest('successor')).toMatchObject({
-      kind: 'recovery-ready', request: ready.request, recoveryDraftObjective: 'Edited recovery objective',
-    });
+    writeRecoveryDraft('Edited recovery objective', 'original', 'successor', false, true);
+    expect(await readProductCreationRequest('successor')).toMatchObject({ kind: 'recovery-ready', request: ready.request });
+    expect(readManagedRecoveryDraft()?.editObjective).toBe('Edited recovery objective');
     expect(localStorage.getItem('phoenix-new-conversation-draft')).toBeNull();
   });
 

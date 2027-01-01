@@ -17,6 +17,8 @@ pub(crate) mod workspace_preparation;
 pub(crate) use initial_execution::record_initial_execution_receipt_tx;
 pub use initial_execution::ProductCreationInitialExecution;
 
+const PROJECT_CREATION_ID_FENCED_SQL: &str = "SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE request_id=?1 AND successor_request_id IS NOT NULL) OR EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1) OR EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)";
+
 const PRODUCT_CREATION_MAX_ATTEMPTS: i64 = 4;
 const PRODUCT_CREATION_RETRY_DELAYS_SECONDS: [i64; 3] = [2, 10, 30];
 pub const PRODUCT_CREATION_MAX_DELIVERY_ATTEMPTS: i64 = 4;
@@ -1875,6 +1877,7 @@ impl Database {
                 if outcome == "successor" {
                     return Ok(PausedProjectSettlement::Successor(successor.clone().ok_or_else(|| DbError::Serialization("successor settlement omitted its request ID".to_string()))?));
                 }
+                if outcome != "accepted" { return Err(DbError::Serialization("invalid settlement outcome".to_string())); }
             }
             let job = Self::get_product_creation_job_on(&mut tx, request_id).await?;
             let deleted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1)")
@@ -1882,20 +1885,23 @@ impl Database {
             let reserved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
                 .bind(request_id).fetch_one(&mut *tx).await?;
             if job.is_none() && deleted { return Ok(PausedProjectSettlement::Conflict); }
-            if reserved {
-                sqlx::query("INSERT OR IGNORE INTO project_successor_submissions(request_id,intent_fingerprint) VALUES (?1,?2)")
-                    .bind(request_id).bind(&fingerprint).execute(&mut *tx).await?;
-                let saved: String = sqlx::query_scalar("SELECT intent_fingerprint FROM project_successor_submissions WHERE request_id=?1")
-                    .bind(request_id).fetch_one(&mut *tx).await?;
-                if saved != fingerprint { return Ok(PausedProjectSettlement::Conflict); }
+            if let Some(published) = job.as_ref().and_then(|job| job.published_product_id.as_ref()) {
+                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_conversations WHERE id=?1)")
+                    .bind(published.as_str()).fetch_one(&mut *tx).await?;
+                if !exists { return Ok(PausedProjectSettlement::Conflict); }
             }
-            if let Some((outcome, _, accepted, saved)) = &receipt {
-                if outcome == "accepted" && saved == &fingerprint {
-                    let product = accepted.as_ref().ok_or_else(|| DbError::Serialization("accepted settlement omitted its product ID".to_string()))?;
-                    return if job.as_ref().is_some_and(|job| job.product_conversation_id.as_str() == product) {
-                        Ok(PausedProjectSettlement::Accepted(product.clone()))
-                    } else { Ok(PausedProjectSettlement::Conflict) };
-                }
+            if reserved {
+                sqlx::query("UPDATE project_paused_settlements SET successor_submission_fingerprint=COALESCE(successor_submission_fingerprint,?2) WHERE successor_request_id=?1")
+                    .bind(request_id).bind(&fingerprint).execute(&mut *tx).await?;
+                let saved: Option<String> = sqlx::query_scalar("SELECT successor_submission_fingerprint FROM project_paused_settlements WHERE successor_request_id=?1")
+                    .bind(request_id).fetch_one(&mut *tx).await?;
+                if saved.as_deref() != Some(fingerprint.as_str()) { return Ok(PausedProjectSettlement::Conflict); }
+            }
+            if let Some((_, _, accepted, _)) = &receipt {
+                let product = accepted.as_ref().ok_or_else(|| DbError::Serialization("accepted settlement omitted its product ID".to_string()))?;
+                return if job.as_ref().is_some_and(|job| job.product_conversation_id.as_str() == product) {
+                    Ok(PausedProjectSettlement::Accepted(product.clone()))
+                } else { Ok(PausedProjectSettlement::Conflict) };
             }
             let mut matched = None;
             let job_exists = job.is_some();
@@ -1917,13 +1923,10 @@ impl Database {
                     matched = Some(job.product_conversation_id.to_string());
                 }
             }
-            if (job_exists && matched.is_none()) || (receipt.is_some() && matched.is_none()) {
+            if job_exists && matched.is_none() {
                 return Ok(PausedProjectSettlement::Conflict);
             }
             if let Some(accepted) = matched {
-                if let Some((_, _, saved, _)) = &receipt {
-                    return if saved.as_deref() == Some(accepted.as_str()) { Ok(PausedProjectSettlement::Accepted(accepted)) } else { Ok(PausedProjectSettlement::Conflict) };
-                }
                 sqlx::query("INSERT INTO project_paused_settlements(request_id,outcome,accepted_product_conversation_id,intent_fingerprint) VALUES (?1,'accepted',?2,?3)")
                     .bind(request_id).bind(&accepted).bind(&fingerprint).execute(&mut *tx).await?;
                 Ok(PausedProjectSettlement::Accepted(accepted))
@@ -1967,9 +1970,9 @@ impl Database {
             Err(error) => return DurableFactEstablished(Err(error.into())),
         };
         let decision: DbResult<ProjectSubmissionBinding> = async {
-            let bound: Option<String> = sqlx::query_scalar("SELECT intent_fingerprint FROM project_successor_submissions WHERE request_id=?1")
+            let bound: Option<Option<String>> = sqlx::query_scalar("SELECT successor_submission_fingerprint FROM project_paused_settlements WHERE successor_request_id=?1")
                 .bind(request_id).fetch_optional(&mut *tx).await?;
-            if bound.as_ref().is_some_and(|saved| saved != &fingerprint) { return Ok(ProjectSubmissionBinding::Conflict); }
+            if bound.as_ref().and_then(Option::as_ref).is_some_and(|saved| saved != &fingerprint) { return Ok(ProjectSubmissionBinding::Conflict); }
             let receipt: Option<(String, String)> = sqlx::query_as("SELECT outcome,intent_fingerprint FROM project_paused_settlements WHERE request_id=?1")
                 .bind(request_id).fetch_optional(&mut *tx).await?;
             if let Some((outcome, saved)) = receipt {
@@ -1979,11 +1982,9 @@ impl Database {
             let deleted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1)")
                 .bind(request_id).fetch_one(&mut *tx).await?;
             if deleted { return Ok(ProjectSubmissionBinding::Conflict); }
-            let reserved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
-                .bind(request_id).fetch_one(&mut *tx).await?;
-            if !reserved { return Ok(ProjectSubmissionBinding::Proceed); }
-            if bound.is_none() {
-                sqlx::query("INSERT INTO project_successor_submissions(request_id,intent_fingerprint) VALUES (?1,?2)")
+            if bound.is_none() { return Ok(ProjectSubmissionBinding::Proceed); }
+            if bound == Some(None) {
+                sqlx::query("UPDATE project_paused_settlements SET successor_submission_fingerprint=?2 WHERE successor_request_id=?1 AND successor_submission_fingerprint IS NULL")
                     .bind(request_id).bind(&fingerprint).execute(&mut *tx).await?;
             }
             Ok(ProjectSubmissionBinding::Proceed)
@@ -2071,8 +2072,10 @@ impl Database {
                 },
             );
         }
-        let fenced: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE request_id=?1 AND successor_request_id IS NOT NULL) OR EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1) OR EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
-            .bind(request_id).fetch_one(&mut *tx).await?;
+        let fenced: bool = sqlx::query_scalar(PROJECT_CREATION_ID_FENCED_SQL)
+            .bind(request_id)
+            .fetch_one(&mut *tx)
+            .await?;
         if fenced {
             tx.rollback().await?;
             return Ok(ProductCreationAcceptOutcome::Conflict);
@@ -2191,7 +2194,7 @@ impl Database {
                     && job.intent.matches_retry(&intent)
                 { ProductCreationAcceptOutcome::Replayed(job) } else { ProductCreationAcceptOutcome::Conflict }));
             }
-            let fenced: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE request_id=?1 AND successor_request_id IS NOT NULL) OR EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1) OR EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
+            let fenced: bool = sqlx::query_scalar(PROJECT_CREATION_ID_FENCED_SQL)
                 .bind(request_id).fetch_one(&mut *tx).await?;
             if fenced { return Ok(Some(ProductCreationAcceptOutcome::Conflict)); }
 
@@ -2317,8 +2320,8 @@ impl Database {
             let reserved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
                 .bind(request_id).fetch_one(&mut *tx).await?;
             if reserved {
-                let saved: Option<String> = sqlx::query_scalar("SELECT intent_fingerprint FROM project_successor_submissions WHERE request_id=?1")
-                    .bind(request_id).fetch_optional(&mut *tx).await?;
+                let saved: Option<String> = sqlx::query_scalar("SELECT successor_submission_fingerprint FROM project_paused_settlements WHERE successor_request_id=?1")
+                    .bind(request_id).fetch_one(&mut *tx).await?;
                 let supplied = submitted.map(|value| paused_project_intent_fingerprint(project_id, expected_roots, value));
                 if saved.is_none() || saved != supplied { return Ok(Some(ProductCreationAcceptOutcome::Conflict)); }
             }
@@ -2510,8 +2513,13 @@ impl Database {
                 },
             ));
         }
-        let fenced: bool = rollback_try!(tx, sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE request_id=?1 AND successor_request_id IS NOT NULL) OR EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1) OR EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
-            .bind(request_id).fetch_one(&mut *tx).await);
+        let fenced: bool = rollback_try!(
+            tx,
+            sqlx::query_scalar(PROJECT_CREATION_ID_FENCED_SQL)
+                .bind(request_id)
+                .fetch_one(&mut *tx)
+                .await
+        );
         if fenced {
             if tx.rollback().await.is_err() {
                 return LocalAuthorityResult::DurableFactUnclassified;
@@ -2624,8 +2632,13 @@ impl Database {
                 },
             ));
         }
-        let fenced: bool = rollback_try!(tx, sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE request_id=?1 AND successor_request_id IS NOT NULL) OR EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1) OR EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
-            .bind(request_id).fetch_one(&mut *tx).await);
+        let fenced: bool = rollback_try!(
+            tx,
+            sqlx::query_scalar(PROJECT_CREATION_ID_FENCED_SQL)
+                .bind(request_id)
+                .fetch_one(&mut *tx)
+                .await
+        );
         if fenced {
             if tx.rollback().await.is_err() {
                 return LocalAuthorityResult::DurableFactUnclassified;
@@ -11579,6 +11592,16 @@ mod product_creation_tests {
                 .unwrap(),
                 ProjectSubmissionBinding::Proceed
             );
+            let expected_binding =
+                paused_project_intent_fingerprint("p", &expected, &first_binding);
+            let saved_binding: Option<String> = sqlx::query_scalar(
+                "SELECT successor_submission_fingerprint FROM project_paused_settlements WHERE successor_request_id=?1",
+            )
+            .bind(&successor)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(saved_binding.as_deref(), Some(expected_binding.as_str()));
             let mut explicit = paused_intent(&submitted);
             explicit.model = Some("an-explicit-default");
             assert_eq!(
@@ -12068,9 +12091,20 @@ mod product_creation_tests {
             .fetch_one(db.pool()).await.unwrap();
         assert_eq!(counts, (1, 0, 2));
         for _ in 0..2 {
-            assert!(matches!(db.settle_managed_project_request_classified(
-                "retired-first", "p", &expected, &paused_intent(&intent), |_| Ok(intent.clone()),
-            ).await.established().unwrap().unwrap(), PausedProjectSettlement::Accepted(id) if id == retired_product));
+            assert!(matches!(
+                db.settle_managed_project_request_classified(
+                    "retired-first",
+                    "p",
+                    &expected,
+                    &paused_intent(&intent),
+                    |_| Ok(intent.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                PausedProjectSettlement::Conflict
+            ));
         }
         let mut reordered_retired = intent.clone();
         reordered_retired.images.reverse();
@@ -12116,9 +12150,10 @@ mod product_creation_tests {
             .established()
             .unwrap()
             .unwrap();
-        assert!(
-            matches!(retired_image_replay, PausedProjectSettlement::Accepted(id) if id == product)
-        );
+        assert!(matches!(
+            retired_image_replay,
+            PausedProjectSettlement::Conflict
+        ));
         let mut changed_image = intent.clone();
         changed_image.images[0].data.push_str("-changed");
         assert!(matches!(

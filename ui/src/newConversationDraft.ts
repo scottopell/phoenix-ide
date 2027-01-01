@@ -2,7 +2,7 @@ const DRAFT_KEY = 'phoenix-new-conversation-draft';
 export const LAST_CWD_KEY = 'phoenix-last-cwd';
 const MANAGED_RECOVERY_KEY = 'phoenix-managed-recovery-draft';
 
-type ManagedRecoveryDraft = { requestId: string; successor?: string; startOverObjective?: string };
+type ManagedRecoveryDraft = { requestId: string; successor?: string; startOverObjective?: string; editObjective?: string; launchedProductId?: string };
 
 export function readManagedRecoveryDraft(): ManagedRecoveryDraft | null {
   try {
@@ -11,18 +11,20 @@ export function readManagedRecoveryDraft(): ManagedRecoveryDraft | null {
     const data: unknown = JSON.parse(value);
     if (data && typeof data === 'object' && 'requestId' in data && typeof data.requestId === 'string'
       && (!('successor' in data) || typeof data.successor === 'string')
-      && (!('startOverObjective' in data) || typeof data.startOverObjective === 'string')) {
-      const marker: ManagedRecoveryDraft = { requestId: data.requestId, ...('successor' in data && typeof data.successor === 'string' ? { successor: data.successor } : {}), ...('startOverObjective' in data && typeof data.startOverObjective === 'string' ? { startOverObjective: data.startOverObjective } : {}) };
-      if (JSON.stringify(data) !== JSON.stringify(marker)) sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify(marker));
+      && (!('startOverObjective' in data) || typeof data.startOverObjective === 'string')
+      && (!('editObjective' in data) || typeof data.editObjective === 'string')
+      && (!('launchedProductId' in data) || typeof data.launchedProductId === 'string')) {
+      const legacyText = 'text' in data && typeof data.text === 'string' ? data.text : undefined;
+      const marker: ManagedRecoveryDraft = { requestId: data.requestId, ...('launchedProductId' in data && typeof data.launchedProductId === 'string' ? { launchedProductId: data.launchedProductId } : {}), ...('successor' in data && typeof data.successor === 'string' ? { successor: data.successor } : {}), ...('startOverObjective' in data && typeof data.startOverObjective === 'string' ? { startOverObjective: data.startOverObjective } : {}), ...('editObjective' in data && typeof data.editObjective === 'string' ? { editObjective: data.editObjective } : legacyText !== undefined ? { editObjective: legacyText } : {}) };
       return marker;
     }
   } catch { /* unavailable or malformed storage must not become ordinary */ }
   return { requestId: '' };
 }
 
-export function writeRecoveryDraft(text: string, requestId: string | null, successor?: string, startOver = false): void {
+export function writeRecoveryDraft(text: string, requestId: string | null, successor?: string, startOver = false, saveEdit = false, launchedProductId?: string): void {
   if (requestId === null) localStorage.setItem(DRAFT_KEY, text);
-  else sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify({ requestId, ...(successor ? { successor } : {}), ...(startOver ? { startOverObjective: text } : {}) }));
+  else sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify({ requestId, ...(launchedProductId ? { launchedProductId } : {}), ...(successor ? { successor } : {}), ...(startOver ? { startOverObjective: text } : saveEdit ? { editObjective: text } : {}) }));
 }
 
 export function readNewConversationDraft(): string {

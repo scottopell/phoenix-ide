@@ -1,3 +1,4 @@
+import { readManagedRecoveryDraft } from '../newConversationDraft';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, KeyboardEvent, ClipboardEvent, ChangeEvent, DragEvent } from 'react';
 import { ManagedProjectRecoveryReview, ManagedProjects } from '../components/Projects/ManagedProjects';
 import { useNavigate } from 'react-router-dom';
@@ -572,6 +573,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         {conv.recoverySelectionRequired && (
           <div role="alert">
             The original Project selection is not restored. Select a Project above before sending.
+            {readManagedRecoveryDraft()?.launchedProductId && <> Another tab launched the original conversation ({readManagedRecoveryDraft()?.launchedProductId}). Original attachments belong to that conversation and are not included in this new draft.</>}
           </div>
         )}
         {/* Desktop: workbench card */}

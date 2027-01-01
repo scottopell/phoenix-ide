@@ -198,26 +198,6 @@ export async function listFreshProjectRecoveries(): Promise<FreshProjectRecovery
     || item?.kind === 'recovery-ready' || (item?.kind === 'uncertain' && item.recoveryOriginalRequestId !== undefined));
 }
 
-export async function saveFreshProjectRecoveryDraft(successorRequestId: string, objective: string, expectedRevision: number): Promise<number> {
-  const database = await openDatabase();
-  const transaction = database.transaction(REQUEST_STORE, 'readwrite');
-  const store = transaction.objectStore(REQUEST_STORE);
-  let saved = false;
-  const existing = store.get(successorRequestId);
-  existing.onsuccess = () => {
-    const previous = parsePendingCreationRequest(existing.result);
-    if ((previous?.kind === 'recovery-ready' || (previous?.kind === 'uncertain' && previous.recoveryOriginalRequestId))
-      && (previous.recoveryDraftRevision ?? 0) === expectedRevision) {
-      store.put({ ...previous, recoveryDraftObjective: objective, recoveryDraftRevision: expectedRevision + 1 }, successorRequestId);
-      saved = true;
-    }
-  };
-  await transactionComplete(transaction);
-  if (!saved) throw new Error('Project recovery draft changed in another tab or the recovery is no longer editable. Reload the recovery before editing further.');
-  return expectedRevision + 1;
-}
-
-
 export async function saveFreshProjectRecovery(pending: Extract<PendingCreationRequest, { kind: 'recovery-ready' }>): Promise<void> {
   const database = await openDatabase();
   const transaction = database.transaction(REQUEST_STORE, 'readwrite');
@@ -261,7 +241,9 @@ export async function bindFreshProjectIntent(
     const previous = parsePendingCreationRequest(existing.result);
     if (!previous || pending.request.request_id !== successorRequestId) return;
     if (previous.kind === 'recovery-ready'
-      && previous.successorRequestId === successorRequestId) {
+      && previous.successorRequestId === successorRequestId
+      && JSON.stringify((previous.request.images ?? []).map(image => [image.media_type, image.data]))
+        === JSON.stringify((pending.request.images ?? []).map(image => [image.media_type, image.data]))) {
       store.put({ ...pending, recoveryOriginalRequestId: previous.request.request_id, recoveryOriginalRequest: previous.request, ...(previous.recoveryDraftObjective !== undefined ? { recoveryDraftObjective: previous.recoveryDraftObjective } : {}), ...(previous.recoveryDraftRevision !== undefined ? { recoveryDraftRevision: previous.recoveryDraftRevision } : {}) }, successorRequestId);
       allowed = true;
     } else if ((previous.kind === 'uncertain' || previous.kind === 'paused')

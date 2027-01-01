@@ -165,6 +165,57 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
 
+  it('preserves a legacy tab-local recovery edit on read', () => {
+    sessionStorage.setItem('phoenix-managed-recovery-draft', JSON.stringify({ requestId: 'legacy', text: 'Edited before reload' }));
+    expect(readManagedRecoveryDraft()).toEqual({ requestId: 'legacy', editObjective: 'Edited before reload' });
+    expect(readManagedRecoveryDraft()?.editObjective).toBe('Edited before reload');
+  });
+
+  it('restores immutable attachments even when the tab edits during a delayed restore', async () => {
+    const pendingRead = deferred<unknown>();
+    const request = { request_id: 'original', cwd: '/checkout', objective: 'Original', model: 'model-1', images: [{ media_type: 'image/png', data: 'original-image' }] };
+    const ready = { version: 3, kind: 'recovery-ready', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing', successorRequestId: 'successor' };
+    recoveryDraft.writeRecoveryDraft('Original', 'original', 'successor');
+    creationStoreMock.readProductCreationRequest.mockImplementation(async (id: string) => id === 'original' ? pendingRead.promise : ready);
+    const hook = mountCreation();
+    act(() => { hook.result.current.setDraft('My in-flight edit'); });
+    await act(async () => { pendingRead.resolve(null); await pendingRead.promise; await Promise.resolve(); await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('My in-flight edit');
+    expect(hook.result.current.images).toEqual(request.images);
+    expect(readManagedRecoveryDraft()?.editObjective).toBe('My in-flight edit');
+    act(() => { hook.result.current.removeImage(0); });
+    expect(hook.result.current.images).toEqual(request.images);
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
+  it.each(['missing', 'accepted'] as const)('preserves a losing tab edit after %s publication', async (state) => {
+    localStorage.setItem('phoenix-new-conversation-draft', 'ordinary draft');
+    recoveryDraft.writeRecoveryDraft('My unsent edit', 'original', 'successor', false, true);
+    if (state === 'accepted') creationStoreState.records.set('successor', { version: 3, kind: 'accepted', requestId: 'successor', productConversationId: 'product-1' });
+    apiMock.getProductConversationCreation.mockResolvedValue({ kind: 'published', request_id: 'successor', product_conversation_id: 'product-1', transcript_row_id: 'transcript-1' });
+    const hook = mountCreation();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('My unsent edit');
+    expect(readManagedRecoveryDraft()).toMatchObject({ requestId: 'original', startOverObjective: 'My unsent edit', launchedProductId: 'product-1' });
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('ordinary draft');
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
+  it('does not let a stale recovery choice replace an open recovery edit', async () => {
+    const request = { request_id: 'original', cwd: '/checkout', objective: 'Original', model: 'model-1' };
+    const ready = { version: 3, kind: 'recovery-ready', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing', successorRequestId: 'successor' };
+    const other = { version: 3, kind: 'recovery-ready', request: { ...request, request_id: 'other', objective: 'Other' }, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing', successorRequestId: 'other-successor' };
+    const hook = mountCreation();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => { hook.result.current.selectFreshProjectRecovery(ready as never); });
+    act(() => { hook.result.current.setDraft('Edited objective'); });
+    act(() => { hook.result.current.selectFreshProjectRecovery(other as never); });
+    expect(hook.result.current.draft).toBe('Edited objective');
+    expect(readManagedRecoveryDraft()).toMatchObject({ requestId: 'original', successor: 'successor', editObjective: 'Edited objective' });
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
   it.each(['managed_worktree', 'use_this_checkout'] as const)('settles a paused %s request before requiring a fresh Project choice', async (workspace) => {
     const request = { request_id: 'original', cwd: '/checkout', objective: 'Keep this objective', model: 'model-1', effort: 'high' as const, images: [{ media_type: 'image/png', data: 'encoded-image' }], workspace };
     const paused = { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing' };
@@ -179,8 +230,7 @@ describe('exact-request creation observation', () => {
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
     expect(hook.result.current.draft).toBe('Keep this objective');
     expect(creationStoreState.records.has('original')).toBe(false);
-    expect(recoveryDraft.readManagedRecoveryDraft()).toEqual({ requestId: 'original', successor: 'successor' });
-    expect(sessionStorage.getItem('phoenix-managed-recovery-draft')).not.toContain('Keep this objective');
+    expect(recoveryDraft.readManagedRecoveryDraft()).toMatchObject({ requestId: 'original', successor: 'successor' });
     expect(sessionStorage.getItem('phoenix-managed-recovery-draft')).not.toContain('encoded-image');
     expect(creationStoreState.records.get('successor')).toMatchObject({ kind: 'recovery-ready', request, successorRequestId: 'successor' });
   });
@@ -319,17 +369,13 @@ describe('exact-request creation observation', () => {
       expect(hook.result.current.canSend).toBe(false);
       act(() => hook.result.current.updateDraft('Edited ordinary draft'));
       await act(async () => { observation.resolve(published); for (let i = 0; i < 16; i++) await Promise.resolve(); });
-      expect(readManagedRecoveryDraft()).toBeNull();
+      expect(readManagedRecoveryDraft()).toMatchObject({ startOverObjective: 'Edited ordinary draft', launchedProductId: 'product-1' });
       expect(hook.result.current.draft).toBe('Edited ordinary draft');
-      expect(hook.result.current.canSend).toBe(true);
-      expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Edited ordinary draft');
+      expect(hook.result.current.canSend).toBe(false);
+      expect(hook.result.current.recoverySelectionRequired).toBe(true);
+      expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Ordinary draft');
       expect(apiMock.createProductConversation).not.toHaveBeenCalled();
       expect(hook.navigate).not.toHaveBeenCalled();
-      apiMock.getProductConversationCreation.mockResolvedValue(pending);
-      await act(async () => { await hook.result.current.handleSend(); });
-      expect(apiMock.createProductConversation).toHaveBeenCalledWith(
-        expect.objectContaining({ request_id: 'fresh-request', objective: 'Edited ordinary draft' }),
-      );
     },
   );
 
@@ -1253,7 +1299,6 @@ describe('exact-request creation observation', () => {
     if (status === 400) expect(hook.result.current.error).toBe(guidance);
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
     expect(readManagedRecoveryDraft()).toMatchObject({ requestId: 'request-2' });
-    expect(sessionStorage.getItem('phoenix-managed-recovery-draft')).not.toContain('Edited recovery objective');
     hook.unmount();
     const reloaded = mountCreation();
     await act(async () => { await apiMock.getEnv.mock.results.at(-1)?.value; });

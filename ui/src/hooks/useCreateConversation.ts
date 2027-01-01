@@ -13,7 +13,6 @@ import {
   bindFreshProjectIntent,
   listFreshProjectRecoveries,
   saveFreshProjectRecovery,
-  saveFreshProjectRecoveryDraft,
   creationRequestId,
   pauseProductCreationRequest,
   readProductCreationRequest,
@@ -109,18 +108,6 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [recoverySelectionVersion, setRecoverySelectionVersion] = useState(0);
   const [freshProjectRecoveries, setFreshProjectRecoveries] = useState<FreshProjectRecovery[]>([]);
   const selectedRecoveryId = useRef<string | null>(null);
-  useEffect(() => {
-    const onStorage = () => {
-      const marker = readManagedRecoveryDraft();
-      if (marker && marker.requestId !== selectedRecoveryId.current) {
-        setRecoverySelectionRequired(true);
-        setManagedProject(null);
-        setSelectedWorkspace('managed_worktree');
-      }
-    };
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, []);
   const selectManagedProject = (project: ManagedProject | null) => {
     const marker = readManagedRecoveryDraft();
     selectedRecoveryId.current = project && marker?.requestId ? marker.requestId : null;
@@ -153,13 +140,15 @@ export function useCreateConversation(navigate: (path: string) => void) {
   selectedAccessPlanRef.current = selectedAccessPlan;
   const [showAllModels, setShowAllModels] = useState(false);
   const [draft, writeDraft] = useState(readNewConversationDraft);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const draftRevision = useRef(0);
-  const recoveryDraftRevision = useRef(0);
-  const recoveryDraftWriteQueue = useRef(Promise.resolve());
   const recoveryDraftRestoreReady = useRef(false);
+  const recoveryDraftEdited = useRef(false);
   const suppressEmptyDraftWrite = useRef(false);
   const setDraft = useCallback((next: string) => {
     draftRevision.current += 1;
+    recoveryDraftEdited.current = true;
     writeDraft(next);
   }, []);
   const [images, setImages] = useState<ImageData[]>(() => []);
@@ -191,6 +180,18 @@ export function useCreateConversation(navigate: (path: string) => void) {
     setSelectedEffort(effort);
   }, []);
 
+  const hydrateRecovery = useCallback((request: CreateProductConversationRequest, objective: string | undefined) => {
+    if (objective !== undefined) writeDraft(objective);
+    setCwd(request.cwd);
+    setSelectedLlmLanguage(request.llm_language ?? 'phoenix-native');
+    setSelectedWorkspace(request.workspace ?? 'managed_worktree');
+    selectModel(request.model);
+    selectEffort(request.effort ?? null);
+    selectedAccessPlanRef.current = request.access_plan ?? null;
+    setSelectedAccessPlan(request.access_plan ?? null);
+    setImages(request.images ?? []);
+  }, [selectEffort, selectModel]);
+
   useEffect(() => {
     selectedModelRef.current = selectedModel;
   }, [selectedModel]);
@@ -218,15 +219,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
           replayIntentRef.current = immutableCreationIntent(pending.request);
         }
         if (pending.kind === 'paused') {
-          setDraft(pending.request.objective);
-          setCwd(pending.request.cwd);
-          setSelectedLlmLanguage(pending.request.llm_language ?? 'phoenix-native');
-          setSelectedWorkspace(pending.request.workspace ?? 'managed_worktree');
-          selectModel(pending.request.model);
-          selectEffort(pending.request.effort ?? null);
-          selectedAccessPlanRef.current = pending.request.access_plan ?? null;
-          setSelectedAccessPlan(pending.request.access_plan ?? null);
-          setImages(pending.request.images ?? []);
+          hydrateRecovery(pending.request, draftRevision.current === 0 ? pending.request.objective : undefined);
           setError(pending.guidance);
           setCreating(false);
           setObservedRequest(pending);
@@ -252,6 +245,11 @@ export function useCreateConversation(navigate: (path: string) => void) {
   }, [creating, selectEffort, selectModel, setDraft]);
 
   const selectFreshProjectRecovery = useCallback((recovery: FreshProjectRecovery) => {
+    if (readManagedRecoveryDraft() || activeRequestRef.current || submissionInFlightRef.current) {
+      setError('Another creation recovery is open. Resolve it before opening another.');
+      return;
+    }
+    recoveryDraftEdited.current = false;
     if (recovery.kind === 'paused') {
       try {
         activateProductCreationRequest(recovery.request.request_id);
@@ -265,15 +263,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       setRequestId(recovery.request.request_id);
       setManagedProject(null);
       setRecoverySelectionRequired(true);
-      setDraft(recovery.request.objective);
-      setCwd(recovery.request.cwd);
-      setSelectedLlmLanguage(recovery.request.llm_language ?? 'phoenix-native');
-      setSelectedWorkspace(recovery.request.workspace ?? 'managed_worktree');
-      selectModel(recovery.request.model);
-      selectEffort(recovery.request.effort ?? null);
-      selectedAccessPlanRef.current = recovery.request.access_plan ?? null;
-      setSelectedAccessPlan(recovery.request.access_plan ?? null);
-      setImages(recovery.request.images ?? []);
+      hydrateRecovery(recovery.request, recovery.request.objective);
       setFreshProjectRecoveries([]);
       setError(recovery.guidance);
       return;
@@ -296,21 +286,12 @@ export function useCreateConversation(navigate: (path: string) => void) {
       setError(`Unable to open the Project recovery draft. ${storageError instanceof Error ? storageError.message : ''}`);
       return;
     }
-    recoveryDraftRevision.current = recovery.recoveryDraftRevision ?? 0;
     recoveryDraftRestoreReady.current = true;
     selectedRecoveryId.current = originalRequestId;
     setRecoverySelectionRequired(true);
     setRequestId(successorRequestId);
-    setDraft(recovery.recoveryDraftObjective ?? recovery.request.objective);
-    setCwd(recovery.request.cwd);
-    setSelectedLlmLanguage(recovery.request.llm_language ?? 'phoenix-native');
-    setSelectedWorkspace(recovery.request.workspace ?? 'managed_worktree');
-    selectModel(recovery.request.model);
-    selectEffort(recovery.request.effort ?? null);
-    selectedAccessPlanRef.current = recovery.request.access_plan ?? null;
-    setSelectedAccessPlan(recovery.request.access_plan ?? null);
-    setImages(recovery.request.images ?? []);
-    setFreshProjectRecoveries((items) => items.filter((item) => item !== recovery));
+    hydrateRecovery(recovery.request, recovery.recoveryDraftObjective ?? recovery.request.objective);
+    setFreshProjectRecoveries([]);
     setError(null);
   }, [selectEffort, selectModel, setDraft]);
 
@@ -332,38 +313,35 @@ export function useCreateConversation(navigate: (path: string) => void) {
         : recovery?.kind === 'recovery-ready' || recovery?.kind === 'paused' ? recovery.request
         : recovery?.kind === 'uncertain' ? recovery.recoveryOriginalRequest : undefined;
       const accepted = recovery?.kind === 'managed-accepted' || recovery?.kind === 'accepted';
-      if ((!request || accepted) && marker.startOverObjective === undefined) {
+      if (accepted || (!request && (marker.successor !== undefined || (marker.startOverObjective === undefined && marker.editObjective === undefined)))) {
         const observedId = marker.successor ?? marker.requestId;
         const observation = await api.getProductConversationCreation(observedId);
         if (!active || !matchesMarker()) return;
-        if ((observation.kind !== 'published' && observation.kind !== 'historical_published') || observation.request_id !== observedId) throw new Error('The saved Project recovery is unavailable.');
-        clearPublishedManagedRecoveryDraft(observedId);
-        if (readManagedRecoveryDraft() !== null) throw new Error('Unable to clear the completed Project recovery marker.');
+        if ((observation.kind !== 'published' && observation.kind !== 'historical_published') || observation.request_id !== observedId) throw new Error('The saved Project recovery is not yet published. Reopen it to check again.');
+        const unsentEdit = draftRevision.current !== 0 ? draftRef.current : marker.editObjective;
+        if (unsentEdit !== undefined) {
+          writeRecoveryDraft(unsentEdit, marker.requestId, undefined, true, false, observation.product_conversation_id);
+        } else {
+          clearPublishedManagedRecoveryDraft(observedId);
+          if (readManagedRecoveryDraft() !== null) throw new Error('Unable to clear the completed Project recovery marker.');
+        }
         recoveryDraftRestoreReady.current = true;
-        setRecoverySelectionRequired(false);
+        setRecoverySelectionRequired(unsentEdit !== undefined);
         setRecoverySelectionVersion(version => version + 1);
         setRequestId(generateUUID());
-        if (draftRevision.current === 0) setDraft(readNewConversationDraft());
+        if (draftRevision.current === 0) writeDraft(unsentEdit ?? readNewConversationDraft());
         return;
       }
       if (!request) {
-        if (marker.startOverObjective !== undefined && draftRevision.current === 0) setDraft(marker.startOverObjective);
+        if ((marker.startOverObjective !== undefined || marker.editObjective !== undefined) && draftRevision.current === 0) writeDraft(marker.startOverObjective ?? marker.editObjective ?? '');
         recoveryDraftRestoreReady.current = true;
+        setRecoverySelectionVersion(version => version + 1);
         return;
       }
-      if (draftRevision.current !== 0) return;
       const recoveryDraft = recovery && (recovery.kind === 'recovery-ready' || recovery.kind === 'uncertain') ? recovery.recoveryDraftObjective : undefined;
-      recoveryDraftRevision.current = recovery && (recovery.kind === 'recovery-ready' || recovery.kind === 'uncertain') ? recovery.recoveryDraftRevision ?? 0 : 0;
-      if (draftRevision.current === 0) setDraft(recoveryDraft ?? request.objective);
-      setCwd(request.cwd);
-      setSelectedLlmLanguage(request.llm_language ?? 'phoenix-native');
-      setSelectedWorkspace(request.workspace ?? 'managed_worktree');
-      selectModel(request.model);
-      selectEffort(request.effort ?? null);
-      selectedAccessPlanRef.current = request.access_plan ?? null;
-      setSelectedAccessPlan(request.access_plan ?? null);
-      setImages(request.images ?? []);
+      hydrateRecovery(request, draftRevision.current === 0 ? marker.editObjective ?? marker.startOverObjective ?? recoveryDraft ?? request.objective : undefined);
       recoveryDraftRestoreReady.current = true;
+      setRecoverySelectionVersion(version => version + 1);
     }).catch((error: unknown) => {
       if (active && matchesMarker()) setError(`Unable to restore the original Project request. ${error instanceof Error ? error.message : ''}`);
     });
@@ -416,17 +394,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
     const recoveryMarker = readManagedRecoveryDraft();
     if (recoveryMarker) {
       if (!recoveryDraftRestoreReady.current) return;
-      if (recoveryMarker.successor) {
-        const savedDraft = draft;
-        recoveryDraftWriteQueue.current = recoveryDraftWriteQueue.current.then(async () => {
-          const expectedRevision = recoveryDraftRevision.current;
-          const nextRevision = await saveFreshProjectRecoveryDraft(recoveryMarker.successor!, savedDraft, expectedRevision);
-          recoveryDraftRevision.current = nextRevision;
-        }).catch((storageError: unknown) => {
-          if (mountedRef.current) setError(`Unable to save the Project recovery edit. ${storageError instanceof Error ? storageError.message : ''}`);
-        });
-      } else if (recoveryMarker.startOverObjective !== undefined) {
-        try { writeRecoveryDraft(draft, recoveryMarker.requestId, undefined, true); }
+      if (recoveryDraftEdited.current && (recoveryMarker.successor || recoveryMarker.startOverObjective !== undefined || recoveryMarker.editObjective !== undefined)) {
+        try { writeRecoveryDraft(draft, recoveryMarker.requestId, recoveryMarker.successor, !recoveryMarker.successor, true, recoveryMarker.launchedProductId); }
         catch (storageError) { setError(`Unable to save the Project recovery edit. ${storageError instanceof Error ? storageError.message : ''}`); }
       }
       return;
@@ -580,7 +549,15 @@ export function useCreateConversation(navigate: (path: string) => void) {
             return;
           }
           if (!isCurrent()) return;
-          clearPublishedManagedRecoveryDraft(observedRequestId);
+          const marker = readManagedRecoveryDraft();
+          if (marker && (marker.successor ?? marker.requestId) === observedRequestId && marker.editObjective !== undefined) {
+            writeRecoveryDraft(marker.editObjective, marker.requestId, undefined, true, false, result.product_conversation_id);
+            setRecoverySelectionRequired(true);
+            selectedRecoveryId.current = null;
+            setManagedProject(null);
+          } else {
+            clearPublishedManagedRecoveryDraft(observedRequestId);
+          }
           const publishedRequest = activeRequestRef.current;
           const managed = publishedRequest !== null && publishedRequest.kind !== 'accepted'
             && !!publishedRequest.managedProjectId;
@@ -599,7 +576,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
           try {
             localStorage.removeItem(DRAFT_LLM_LANGUAGE_KEY);
           } catch { /* publication is already durable */ }
-          navigateRef.current(result.canonical_route);
+          if (!readManagedRecoveryDraft()?.launchedProductId) navigateRef.current(result.canonical_route);
           return;
         }
         if (result.kind === 'historical_published') {
@@ -719,14 +696,17 @@ export function useCreateConversation(navigate: (path: string) => void) {
     && (!managedProject || draft.trim().length > 0)
     && !managedSelectionStale
     && !recoverySelectionRequired
+    && (!readManagedRecoveryDraft() || recoveryDraftRestoreReady.current)
     && activeRequestRef.current === null
     && observedRequest === null
     && !creating
     && (managedProject !== null || (dirStatus !== 'invalid' && dirStatus !== 'checking'));
 
   const addImages = async (files: File[]) => {
+    if (readManagedRecoveryDraft()?.successor) { setError('Original recovery attachments cannot be changed.'); return; }
     try {
       const newImages = await processImageFiles(files);
+      if (readManagedRecoveryDraft()?.successor) { setError('Original recovery attachments cannot be changed.'); return; }
       setImages(prev => [...prev, ...newImages]);
     } catch (err) {
       console.error('Error processing images:', err);
@@ -734,10 +714,12 @@ export function useCreateConversation(navigate: (path: string) => void) {
   };
 
   const removeImage = (index: number) => {
+    if (readManagedRecoveryDraft()?.successor) { setError('Original recovery attachments cannot be changed.'); return; }
     setImages(prev => prev.filter((_, idx) => idx !== index));
   };
 
   const addFiles = async (dropped: File[]) => {
+    if (readManagedRecoveryDraft()?.successor) { setError('Original recovery attachments cannot be changed.'); return; }
     const unsupportedImage = dropped.find(file => file.type.startsWith('image/') && !SUPPORTED_IMAGE_TYPES.includes(file.type));
     if (unsupportedImage) {
       setError(`${unsupportedImage.name} is not a supported image attachment type.`);
@@ -767,6 +749,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     }
     const recovery = readManagedRecoveryDraft();
     if (activeRequestRef.current || submissionInFlightRef.current || creating
+      || (recovery !== null && !recoveryDraftRestoreReady.current)
       || managedSelectionStale || recoverySelectionRequired || (recovery !== null && (!managedProject || !recovery.requestId || recovery.requestId !== selectedRecoveryId.current))
       || (!managedProject && (dirStatus === 'invalid' || dirStatus === 'checking'))) return;
 
@@ -905,7 +888,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
       selectedRecoveryId.current = null;
       setRecoverySelectionRequired(true);
       setRecoverySelectionVersion(version => version + 1);
-      setDraft(active.request.objective);
+      recoveryDraftEdited.current = false;
+      writeDraft(active.request.objective);
       setSelectedWorkspace(active.request.workspace ?? 'managed_worktree');
       setImages(active.request.images ?? []);
       setSelectedLlmLanguage(active.request.llm_language ?? 'phoenix-native');
