@@ -69,6 +69,49 @@ pub struct CheckoutIdentity {
     pub common_dir: String,
 }
 
+#[cfg(unix)]
+fn git_dir(path: &Path, flag: &str) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut command = phoenix_core::git::command();
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(key);
+        }
+    }
+    let output = command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["rev-parse", "--path-format=absolute", flag])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("cannot inspect Git directory".into());
+    }
+    let mut value = output.stdout;
+    if value.pop() != Some(b'\n') {
+        return Err("Git directory output is not newline terminated".into());
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(value)))
+}
+
+/// Resolve the administrative directories of an already verified checkout.
+///
+/// # Errors
+/// Returns an error if either Git administrative directory cannot be resolved.
+#[cfg(unix)]
+pub fn checkout_metadata_paths(path: &Path) -> Result<[PathBuf; 2], String> {
+    let canonical =
+        |flag| std::fs::canonicalize(git_dir(path, flag)?).map_err(|error| error.to_string());
+    Ok([
+        canonical("--absolute-git-dir")?,
+        canonical("--git-common-dir")?,
+    ])
+}
+
 /// Observe an existing checkout without modifying it.
 ///
 /// # Errors
@@ -83,33 +126,6 @@ pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
                 return Err("identity target is not a directory".into());
             }
             Ok(format!("{}:{}", m.dev(), m.ino()))
-        }
-        fn git_dir(path: &Path, flag: &str) -> Result<PathBuf, String> {
-            use std::os::unix::ffi::OsStringExt;
-
-            let mut command = phoenix_core::git::command();
-            for (key, _) in std::env::vars_os() {
-                if key.as_encoded_bytes().starts_with(b"GIT_") {
-                    command.env_remove(key);
-                }
-            }
-            let output = command
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .args(["rev-parse", "--path-format=absolute", flag])
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .current_dir(path)
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !output.status.success() {
-                return Err("cannot inspect Git directory".into());
-            }
-            let mut value = output.stdout;
-            if value.pop() != Some(b'\n') {
-                return Err("Git directory output is not newline terminated".into());
-            }
-            Ok(PathBuf::from(std::ffi::OsString::from_vec(value)))
         }
         if std::fs::canonicalize(path).map_err(|e| e.to_string())? != path {
             return Err("captured checkout path changed".into());

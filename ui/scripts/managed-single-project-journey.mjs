@@ -3,6 +3,7 @@ import { renameSync, readFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
 import { randomUUID } from 'node:crypto';
+import { verifyProjectFiles } from './project-files-witness.mjs';
 
 const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password, PHOENIX_PROJECT_GIT_ROOT: source, PHOENIX_PROJECT_ALTERNATE_ROOT: alternate } = process.env;
 const waitForHarness = () => new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
@@ -102,6 +103,10 @@ try {
   console.log(JSON.stringify({ phase: 'single-created', identicalRetry: true, twoLaunches: true, first: firstBody, second: secondBody }));
   const { firstCheckout, secondCheckout } = JSON.parse((await waitForHarness()).toString());
   assert.notEqual(firstCheckout, secondCheckout);
+  await verifyProjectFiles(page, {
+    checkouts: [{ path: secondCheckout, name: 'original', text: 'original content' }],
+    ordinaryPath: secondCheckout,
+  });
   await page.reload();
   await page.locator('#message-input').fill('Read and create in the available checkout.');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
