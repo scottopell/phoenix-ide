@@ -13472,7 +13472,7 @@ async fn supplied_project_browser_journey(two: bool) {
         effort: None,
         access_plan: None,
         workspace: phoenix_db::ProductCreationWorkspace::UseThisCheckout,
-        llm_language: phoenix_core::domain::llm_types::LlmLanguage::Caveman,
+        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
         images: Vec::new(),
     };
     db.accept_managed_project_member_classified(
