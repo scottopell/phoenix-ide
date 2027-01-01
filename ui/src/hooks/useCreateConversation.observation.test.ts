@@ -12,6 +12,7 @@ const { apiMock, generateUUIDMock, creationStoreMock, creationStoreState } = vi.
     getEnv: vi.fn().mockResolvedValue({ home_dir: '/home/user' }),
     creationRecoveryDestination: vi.fn<() => Promise<'ordinary' | 'managed' | 'unsupported_project'>>(),
     listRecentManagementRootSuggestions: vi.fn().mockResolvedValue({ suggestions: [] }),
+    settlePausedProject: vi.fn(),
     createProductConversation: vi.fn<(request: CreateProductConversationRequest, projectId?: string, expectedRoots?: [string, string][]) => Promise<CreateProductConversationResponse>>(),
     getProductConversationCreation: vi.fn<(requestId: string, signal?: AbortSignal) => Promise<ProductConversationCreationObservation>>(),
   },
@@ -19,6 +20,10 @@ const { apiMock, generateUUIDMock, creationStoreMock, creationStoreState } = vi.
   creationStoreMock: {
     activeProductCreationRequestId: vi.fn<() => string | null>(),
     activateProductCreationRequest: vi.fn(),
+    clearActiveProductCreationRequestId: vi.fn(),
+    bindFreshProjectIntent: vi.fn(),
+    listFreshProjectRecoveries: vi.fn(),
+    saveFreshProjectRecovery: vi.fn(),
     readProductCreationRequest: vi.fn(),
     storeProductCreationRequest: vi.fn(),
     clearProductCreationRequest: vi.fn(),
@@ -120,6 +125,11 @@ describe('exact-request creation observation', () => {
     creationStoreMock.activateProductCreationRequest.mockReset().mockImplementation((requestId: string) => {
       creationStoreState.activeRequestId = requestId;
     });
+    creationStoreMock.clearActiveProductCreationRequestId.mockReset().mockImplementation((id: string) => { if (creationStoreState.activeRequestId === id) creationStoreState.activeRequestId = null; });
+    creationStoreMock.listFreshProjectRecoveries.mockReset().mockImplementation(async () => [...creationStoreState.records.values()].filter((item: any) => item.kind === 'paused' || item.kind === 'recovery-ready' || (item.kind === 'uncertain' && item.recoveryOriginalRequestId)));
+    creationStoreMock.saveFreshProjectRecovery.mockReset().mockImplementation(async (stored: { successorRequestId: string; request: { request_id: string } }) => { creationStoreState.records.delete(stored.request.request_id); creationStoreState.records.set(stored.successorRequestId, stored); });
+    creationStoreMock.bindFreshProjectIntent.mockReset().mockImplementation(async (id: string, stored: unknown) => { creationStoreState.records.set(id, stored); });
+    apiMock.settlePausedProject.mockReset();
     creationStoreMock.readProductCreationRequest.mockReset().mockImplementation(async (requestId: string) =>
       creationStoreState.records.get(requestId) ?? null);
     creationStoreMock.storeProductCreationRequest.mockReset().mockImplementation(async (stored: { kind: string; request?: { request_id: string }; requestId?: string }) => {
@@ -135,6 +145,103 @@ describe('exact-request creation observation', () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+  });
+
+  it('discovers a paused Project without replacing an unrelated ordinary draft or resending', async () => {
+    const paused = { version: 3, kind: 'paused', request: { request_id: 'saved', cwd: '/checkout', objective: 'Saved objective', model: 'model-1' },
+      managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Restore' };
+    creationStoreState.records.set('saved', paused);
+    const hook = mountCreation();
+    await act(async () => { hook.result.current.setDraft('Unrelated draft'); await Promise.resolve(); await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('Unrelated draft');
+    expect(hook.result.current.freshProjectRecoveries).toContainEqual(paused);
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    await act(async () => { hook.result.current.selectFreshProjectRecovery(paused as never); });
+    expect(hook.result.current.missingRootRecovery).toEqual(paused);
+    expect(hook.result.current.draft).toBe('Saved objective');
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
+  it.each(['managed_worktree', 'use_this_checkout'] as const)('settles a paused %s request before requiring a fresh Project choice', async (workspace) => {
+    const request = { request_id: 'original', cwd: '/checkout', objective: 'Keep this objective', model: 'model-1', effort: 'high' as const, images: [{ media_type: 'image/png', data: 'encoded-image' }], workspace };
+    const paused = { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing' };
+    creationStoreState.activeRequestId = 'original';
+    creationStoreState.records.set('original', paused);
+    apiMock.settlePausedProject.mockResolvedValue({ kind: 'successor', request_id: 'original', successor_request_id: 'successor' });
+    const hook = mountCreation();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { await hook.result.current.settlePausedCreation(); });
+    expect(apiMock.settlePausedProject).toHaveBeenCalledWith(request, 'project-1', paused.expectedRoots);
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+    expect(hook.result.current.draft).toBe('Keep this objective');
+    expect(creationStoreState.records.has('original')).toBe(false);
+    expect(recoveryDraft.readManagedRecoveryDraft()).toEqual({ requestId: 'original', successor: 'successor' });
+    expect(sessionStorage.getItem('phoenix-managed-recovery-draft')).not.toContain('Keep this objective');
+    expect(sessionStorage.getItem('phoenix-managed-recovery-draft')).not.toContain('encoded-image');
+    expect(creationStoreState.records.get('successor')).toMatchObject({ kind: 'recovery-ready', request, successorRequestId: 'successor' });
+  });
+
+  it('restores a settled recovery from its successor after reload without resending', async () => {
+    const request = { request_id: 'original', cwd: '/checkout', objective: 'Preserved', model: 'model-1', images: [{ media_type: 'image/png', data: 'image' }] };
+    const ready = { version: 3, kind: 'recovery-ready', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing', successorRequestId: 'successor' };
+    creationStoreState.records.set('successor', ready);
+    recoveryDraft.writeRecoveryDraft(request.objective, 'original', 'successor');
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('Preserved');
+    expect(hook.result.current.images).toEqual(request.images);
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
+  it('keeps the paused request active when saving settlement recovery fails', async () => {
+    const request = { request_id: 'original', cwd: '/checkout', objective: 'Preserved', model: 'model-1' };
+    const paused = { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing' };
+    creationStoreState.activeRequestId = 'original';
+    creationStoreState.records.set('original', paused);
+    creationStoreMock.saveFreshProjectRecovery.mockRejectedValueOnce(new Error('transaction aborted'));
+    apiMock.settlePausedProject.mockResolvedValue({ kind: 'successor', request_id: 'original', successor_request_id: 'successor' });
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+    await act(async () => { await hook.result.current.settlePausedCreation(); });
+    expect(creationStoreState.records.get('original')).toEqual(paused);
+    expect(hook.result.current.missingRootRecovery).toEqual(paused);
+    expect(hook.result.current.error).toContain('transaction aborted');
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { original: 'request-1', successor: undefined },
+    { original: 'older-request', successor: 'request-1' },
+  ])('clears only the matching published recovery marker and restores the ordinary draft', async ({ original, successor }) => {
+    localStorage.setItem('phoenix-new-conversation-draft', 'Unrelated ordinary draft');
+    recoveryDraft.writeRecoveryDraft('Managed objective', original, successor);
+    seedStoredCreation('request-1', { version: 3, kind: 'managed-accepted',
+      request: { request_id: 'request-1', cwd: '/checkout', objective: 'Managed objective', model: 'model-1' },
+      managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], productConversationId: 'product-1' });
+    apiMock.getProductConversationCreation.mockResolvedValue(published);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); });
+    expect(hook.navigate).toHaveBeenCalledWith(published.canonical_route);
+    expect(readManagedRecoveryDraft()).toBeNull();
+    hook.unmount();
+    const next = mountCreation();
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    expect(next.result.current.draft).toBe('Unrelated ordinary draft');
+    expect(next.result.current.recoverySelectionRequired).toBe(false);
+  });
+
+  it('does not clear an unrelated or still-pending successor marker on publication', async () => {
+    recoveryDraft.writeRecoveryDraft('Other managed objective', 'request-1', 'different-successor');
+    seedStoredCreation('request-1', { version: 3, kind: 'managed-accepted',
+      request: { request_id: 'request-1', cwd: '/checkout', objective: 'Managed objective', model: 'model-1' },
+      managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], productConversationId: 'product-1' });
+    apiMock.getProductConversationCreation.mockResolvedValue(published);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); });
+    expect(hook.navigate).toHaveBeenCalledWith(published.canonical_route);
+    expect(readManagedRecoveryDraft()).toEqual({ requestId: 'request-1', successor: 'different-successor' });
   });
 
   it('settles submit on acceptance, observes pending/retry serially, and navigates only on exact publication', async () => {
@@ -1001,7 +1108,8 @@ describe('exact-request creation observation', () => {
     expect(hook.result.current.draft).toBe('Edited recovery objective');
     if (status === 400) expect(hook.result.current.error).toBe(guidance);
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
-    expect(readManagedRecoveryDraft()?.text).toBe('Edited recovery objective');
+    expect(readManagedRecoveryDraft()).toMatchObject({ requestId: 'request-1' });
+    expect(sessionStorage.getItem('phoenix-managed-recovery-draft')).not.toContain('Edited recovery objective');
     hook.unmount();
     const reloaded = mountCreation();
     await act(async () => { await apiMock.getEnv.mock.results.at(-1)?.value; });

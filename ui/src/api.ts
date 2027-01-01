@@ -1870,6 +1870,18 @@ export const api = {
     return (await resp.json()).conversations;
   },
 
+  async settlePausedProject(request: CreateProductConversationRequest, projectId: string, expectedRoots: [string, string][]): Promise<{ kind: 'accepted'; request_id: string; product_conversation_id: string } | { kind: 'successor'; request_id: string; successor_request_id: string }> {
+    const response = await fetch(`/api/managed-projects/${encodeURIComponent(projectId)}/members/settle`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ creation: request, expected_roots: expectedRoots }),
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({})) as { error?: string; error_type?: string };
+      throw new ApiResponseError(error.error || 'Unable to settle the original request', response.status, error.error_type);
+    }
+    return response.json();
+  },
+
   async createProductConversation(
     request: CreateProductConversationRequest,
     managedProjectId?: string,

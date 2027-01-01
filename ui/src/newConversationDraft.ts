@@ -2,7 +2,7 @@ const DRAFT_KEY = 'phoenix-new-conversation-draft';
 export const LAST_CWD_KEY = 'phoenix-last-cwd';
 const MANAGED_RECOVERY_KEY = 'phoenix-managed-recovery-draft';
 
-type ManagedRecoveryDraft = { requestId: string; text: string };
+type ManagedRecoveryDraft = { requestId: string; successor?: string };
 
 export function readManagedRecoveryDraft(): ManagedRecoveryDraft | null {
   try {
@@ -10,19 +10,23 @@ export function readManagedRecoveryDraft(): ManagedRecoveryDraft | null {
     if (value === null) return null;
     const data: unknown = JSON.parse(value);
     if (data && typeof data === 'object' && 'requestId' in data && typeof data.requestId === 'string'
-      && 'text' in data && typeof data.text === 'string') return { requestId: data.requestId, text: data.text };
+      && (!('successor' in data) || typeof data.successor === 'string')) {
+      const marker: ManagedRecoveryDraft = { requestId: data.requestId, ...('successor' in data && typeof data.successor === 'string' ? { successor: data.successor } : {}) };
+      if (JSON.stringify(data) !== JSON.stringify(marker)) sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify(marker));
+      return marker;
+    }
   } catch { /* unavailable or malformed storage must not become ordinary */ }
-  return { requestId: '', text: '' };
+  return { requestId: '' };
 }
 
-export function writeRecoveryDraft(text: string, requestId: string | null): void {
+export function writeRecoveryDraft(text: string, requestId: string | null, successor?: string): void {
   if (requestId === null) localStorage.setItem(DRAFT_KEY, text);
-  else sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify({ requestId, text }));
+  else sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify({ requestId, ...(successor ? { successor } : {}) }));
 }
 
 export function readNewConversationDraft(): string {
   try {
-    return readManagedRecoveryDraft()?.text ?? localStorage.getItem(DRAFT_KEY) ?? '';
+    return localStorage.getItem(DRAFT_KEY) ?? '';
   } catch (error) {
     console.warn('Error reading new conversation draft from storage:', error);
     return '';
@@ -31,9 +35,7 @@ export function readNewConversationDraft(): string {
 
 export function writeNewConversationDraft(value: string): void {
   try {
-    const managed = readManagedRecoveryDraft();
-    if (managed) sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify({ ...managed, text: value }));
-    else if (value) localStorage.setItem(DRAFT_KEY, value);
+    if (value) localStorage.setItem(DRAFT_KEY, value);
     else localStorage.removeItem(DRAFT_KEY);
   } catch (error) {
     console.warn('Error saving new conversation draft to storage:', error);
@@ -41,14 +43,19 @@ export function writeNewConversationDraft(value: string): void {
 }
 
 export function clearNewConversationDraft(): void {
-  if (!readManagedRecoveryDraft()) writeNewConversationDraft('');
+  writeNewConversationDraft('');
 }
 
-export function clearManagedRecoveryDraft(requestId: string, text: string): void {
+export function clearManagedRecoveryDraft(requestId: string): void {
   const managed = readManagedRecoveryDraft();
   try {
-    if (managed?.requestId === requestId && managed.text === text) sessionStorage.removeItem(MANAGED_RECOVERY_KEY);
+    if (managed?.requestId === requestId) sessionStorage.removeItem(MANAGED_RECOVERY_KEY);
   } catch { /* retaining the marker is safe */ }
+}
+
+export function clearPublishedManagedRecoveryDraft(requestId: string): void {
+  const marker = readManagedRecoveryDraft();
+  if (marker && (marker.successor ?? marker.requestId) === requestId) clearManagedRecoveryDraft(marker.requestId);
 }
 
 const WORKTREE_MARKER = '/.phoenix/worktrees/';
@@ -78,9 +85,7 @@ export async function repositoryDirectory(
 export function prefillNewConversation(draft: string, cwd: string): boolean {
   const previous = readNewConversationDraft();
   try {
-    const managed = readManagedRecoveryDraft();
-    if (managed) sessionStorage.setItem(MANAGED_RECOVERY_KEY, JSON.stringify({ ...managed, text: draft }));
-    else localStorage.setItem(DRAFT_KEY, draft);
+    localStorage.setItem(DRAFT_KEY, draft);
     localStorage.setItem(LAST_CWD_KEY, cwd);
     return true;
   } catch (error) {

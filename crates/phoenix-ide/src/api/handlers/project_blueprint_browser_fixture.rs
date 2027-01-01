@@ -13514,3 +13514,7 @@ async fn supplied_project_browser_journey(two: bool) {
     state.runtime.external_effect_shutdown().cancel();
     server.abort();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "project_paused_settlement_browser.rs"]
+mod project_paused_settlement_browser;

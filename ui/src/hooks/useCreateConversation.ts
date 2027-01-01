@@ -9,17 +9,22 @@ import {
   activeProductCreationRequestId,
   activateProductCreationRequest,
   clearProductCreationRequest,
+  clearActiveProductCreationRequestId,
+  bindFreshProjectIntent,
+  listFreshProjectRecoveries,
+  saveFreshProjectRecovery,
+  saveFreshProjectRecoveryDraft,
   creationRequestId,
   pauseProductCreationRequest,
   readProductCreationRequest,
   storeProductCreationRequest,
 } from '../productCreationStore';
-import type { PendingCreationRequest } from '../productCreationStore';
+import type { FreshProjectRecovery, PendingCreationRequest } from '../productCreationStore';
 import { SUPPORTED_IMAGE_TYPES, processImageFiles } from '../utils/images';
 
 import { generateUUID } from '../utils/uuid';
 import { createAccessPlanOverride, findModel, resolvePlanRoute } from '../accessPlans';
-import { LAST_CWD_KEY, clearNewConversationDraft, clearManagedRecoveryDraft, readManagedRecoveryDraft, readNewConversationDraft, writeNewConversationDraft, writeRecoveryDraft } from '../newConversationDraft';
+import { LAST_CWD_KEY, clearNewConversationDraft, clearManagedRecoveryDraft, clearPublishedManagedRecoveryDraft, readManagedRecoveryDraft, readNewConversationDraft, writeNewConversationDraft, writeRecoveryDraft } from '../newConversationDraft';
 
 const LAST_MODEL_KEY = 'phoenix-last-model';
 const DRAFT_LLM_LANGUAGE_KEY = 'phoenix-create-llm-language';
@@ -91,7 +96,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     return () => { mountedRef.current = false; };
   }, []);
   const [initialActiveRequestId] = useState(activeProductCreationRequestId);
-  const [requestId, setRequestId] = useState(() => initialActiveRequestId ?? generateUUID());
+  const [requestId, setRequestId] = useState(() => initialActiveRequestId ?? readManagedRecoveryDraft()?.successor ?? generateUUID());
   const [selectedLlmLanguage, setSelectedLlmLanguage] = useState<string>(() => {
     try { return localStorage.getItem(DRAFT_LLM_LANGUAGE_KEY) ?? 'phoenix-native'; } catch { return 'phoenix-native'; }
   });
@@ -102,6 +107,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [managedSelectionStale, setManagedSelectionStale] = useState(false);
   const [recoverySelectionRequired, setRecoverySelectionRequired] = useState(() => readManagedRecoveryDraft() !== null);
   const [recoverySelectionVersion, setRecoverySelectionVersion] = useState(0);
+  const [freshProjectRecoveries, setFreshProjectRecoveries] = useState<FreshProjectRecovery[]>([]);
   const selectedRecoveryId = useRef<string | null>(null);
   useEffect(() => {
     const onStorage = () => {
@@ -135,25 +141,28 @@ export function useCreateConversation(navigate: (path: string) => void) {
     localStorage.getItem(LAST_CWD_KEY) ? 'exists' : 'checking'
   );
   const [isGitDir, setIsGitDir] = useState<boolean | null>(null);
-  const [selectedWorkspace, setSelectedWorkspace] = useState<ProductCreationWorkspace>('managed_worktree');
+  const [selectedWorkspace, setSelectedWorkspace] = useState<ProductCreationWorkspace>(() => 'managed_worktree');
   // Sharing a checkout only means something for a directory known to be one.
   const workspace: ProductCreationWorkspace = managedProject || isGitDir === true ? selectedWorkspace : 'managed_worktree';
   const [models, setModels] = useState<ModelsResponse | null>(null);
   const [selectedModel, setSelectedModel] = useState<string | null>(() => localStorage.getItem(LAST_MODEL_KEY));
-  const [selectedEffort, setSelectedEffort] = useState<ModelEffort | null>(null);
+  const [selectedEffort, setSelectedEffort] = useState<ModelEffort | null>(() => null);
   // null = the selected model's routing default plan.
-  const [selectedAccessPlan, setSelectedAccessPlan] = useState<string | null>(null);
+  const [selectedAccessPlan, setSelectedAccessPlan] = useState<string | null>(() => null);
   const selectedAccessPlanRef = useRef<string | null>(selectedAccessPlan);
   selectedAccessPlanRef.current = selectedAccessPlan;
   const [showAllModels, setShowAllModels] = useState(false);
   const [draft, writeDraft] = useState(readNewConversationDraft);
   const draftRevision = useRef(0);
+  const recoveryDraftRevision = useRef(0);
+  const recoveryDraftWriteQueue = useRef(Promise.resolve());
+  const recoveryDraftRestoreReady = useRef(false);
   const suppressEmptyDraftWrite = useRef(false);
   const setDraft = useCallback((next: string) => {
     draftRevision.current += 1;
     writeDraft(next);
   }, []);
-  const [images, setImages] = useState<ImageData[]>([]);
+  const [images, setImages] = useState<ImageData[]>(() => []);
   const [files, setFiles] = useState<File[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -196,7 +205,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       .then(async (pending) => {
         if (!active) return;
         if (!pending) {
-          await clearProductCreationRequest(initialActiveRequestId);
+          clearActiveProductCreationRequestId(initialActiveRequestId);
           if (!active) return;
           setRequestId(generateUUID());
           setCreating(false);
@@ -210,6 +219,14 @@ export function useCreateConversation(navigate: (path: string) => void) {
         }
         if (pending.kind === 'paused') {
           setDraft(pending.request.objective);
+          setCwd(pending.request.cwd);
+          setSelectedLlmLanguage(pending.request.llm_language ?? 'phoenix-native');
+          setSelectedWorkspace(pending.request.workspace ?? 'managed_worktree');
+          selectModel(pending.request.model);
+          selectEffort(pending.request.effort ?? null);
+          selectedAccessPlanRef.current = pending.request.access_plan ?? null;
+          setSelectedAccessPlan(pending.request.access_plan ?? null);
+          setImages(pending.request.images ?? []);
           setError(pending.guidance);
           setCreating(false);
           setObservedRequest(pending);
@@ -220,7 +237,132 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setError(`Unable to restore this tab's creation request; no new request will be sent. ${storageError instanceof Error ? storageError.message : ''}`);
       });
     return () => { active = false; };
-  }, [initialActiveRequestId, setDraft]);
+  }, [initialActiveRequestId, selectEffort, selectModel, setDraft]);
+
+  useEffect(() => {
+    let active = true;
+    void listFreshProjectRecoveries().then((recoveries) => {
+      if (!active || activeRequestRef.current || creating || readManagedRecoveryDraft()) return;
+      setFreshProjectRecoveries(recoveries);
+      if (recoveries.length > 0) setError('A Project recovery is available. Choose it explicitly to continue; your ordinary draft is unchanged.');
+    }).catch((error: unknown) => {
+      if (active) setError(`Unable to find saved Project recovery. No request was sent. ${error instanceof Error ? error.message : ''}`);
+    });
+    return () => { active = false; };
+  }, [creating, selectEffort, selectModel, setDraft]);
+
+  const selectFreshProjectRecovery = useCallback((recovery: FreshProjectRecovery) => {
+    if (recovery.kind === 'paused') {
+      try {
+        activateProductCreationRequest(recovery.request.request_id);
+        writeRecoveryDraft(recovery.request.objective, recovery.request.request_id);
+      } catch (storageError) {
+        setError(`Unable to open the paused Project request. No request was sent. ${storageError instanceof Error ? storageError.message : ''}`);
+        return;
+      }
+      activeRequestRef.current = recovery;
+      setObservedRequest(recovery);
+      setRequestId(recovery.request.request_id);
+      setManagedProject(null);
+      setRecoverySelectionRequired(true);
+      setDraft(recovery.request.objective);
+      setCwd(recovery.request.cwd);
+      setSelectedLlmLanguage(recovery.request.llm_language ?? 'phoenix-native');
+      setSelectedWorkspace(recovery.request.workspace ?? 'managed_worktree');
+      selectModel(recovery.request.model);
+      selectEffort(recovery.request.effort ?? null);
+      selectedAccessPlanRef.current = recovery.request.access_plan ?? null;
+      setSelectedAccessPlan(recovery.request.access_plan ?? null);
+      setImages(recovery.request.images ?? []);
+      setFreshProjectRecoveries([]);
+      setError(recovery.guidance);
+      return;
+    }
+    if (recovery.kind === 'uncertain') {
+      try { activateProductCreationRequest(recovery.request.request_id); }
+      catch (storageError) { setError(`Unable to open this request. No request was sent. ${storageError instanceof Error ? storageError.message : ''}`); return; }
+      activeRequestRef.current = recovery;
+      setObservedRequest(recovery);
+      setRequestId(recovery.request.request_id);
+      setCreating(true);
+      setFreshProjectRecoveries([]);
+      return;
+    }
+    const originalRequestId = recovery.request.request_id;
+    const successorRequestId = recovery.successorRequestId;
+    try {
+      writeRecoveryDraft(recovery.request.objective, originalRequestId, successorRequestId);
+    } catch (storageError) {
+      setError(`Unable to open the Project recovery draft. ${storageError instanceof Error ? storageError.message : ''}`);
+      return;
+    }
+    recoveryDraftRevision.current = recovery.recoveryDraftRevision ?? 0;
+    recoveryDraftRestoreReady.current = true;
+    selectedRecoveryId.current = originalRequestId;
+    setRecoverySelectionRequired(true);
+    setRequestId(successorRequestId);
+    setDraft(recovery.recoveryDraftObjective ?? recovery.request.objective);
+    setCwd(recovery.request.cwd);
+    setSelectedLlmLanguage(recovery.request.llm_language ?? 'phoenix-native');
+    setSelectedWorkspace(recovery.request.workspace ?? 'managed_worktree');
+    selectModel(recovery.request.model);
+    selectEffort(recovery.request.effort ?? null);
+    selectedAccessPlanRef.current = recovery.request.access_plan ?? null;
+    setSelectedAccessPlan(recovery.request.access_plan ?? null);
+    setImages(recovery.request.images ?? []);
+    setFreshProjectRecoveries((items) => items.filter((item) => item !== recovery));
+    setError(null);
+  }, [selectEffort, selectModel, setDraft]);
+
+  useEffect(() => {
+    const marker = readManagedRecoveryDraft();
+    if (!marker) { recoveryDraftRestoreReady.current = true; return; }
+    recoveryDraftRestoreReady.current = false;
+    let active = true;
+    void readProductCreationRequest(marker.requestId).then(async (pending) => {
+      const latestMarker = readManagedRecoveryDraft();
+      if (!active || latestMarker?.requestId !== marker.requestId || latestMarker.successor !== marker.successor
+        || draftRevision.current !== 0) return;
+      const recovery = marker.successor ? await readProductCreationRequest(marker.successor) : null;
+      if (!active || readManagedRecoveryDraft()?.requestId !== marker.requestId) return;
+      if (recovery?.kind === 'managed-accepted' || recovery?.kind === 'accepted') {
+        recoveryDraftRestoreReady.current = true;
+        return;
+      }
+      const request = pending && pending.kind !== 'accepted' ? pending.request
+        : recovery?.kind === 'recovery-ready' || recovery?.kind === 'paused' ? recovery.request
+        : recovery?.kind === 'uncertain' ? recovery.recoveryOriginalRequest : undefined;
+      if (!request) {
+        if (!marker.successor) { recoveryDraftRestoreReady.current = true; return; }
+        const observation = await api.getProductConversationCreation(marker.successor);
+        const current = readManagedRecoveryDraft();
+        if (!active || current?.requestId !== marker.requestId || current.successor !== marker.successor) return;
+        if (observation.kind !== 'published' || observation.request_id !== marker.successor) throw new Error('The saved Project recovery is unavailable.');
+        clearPublishedManagedRecoveryDraft(marker.successor);
+        if (readManagedRecoveryDraft() !== null) throw new Error('Unable to clear the completed Project recovery marker.');
+        recoveryDraftRestoreReady.current = true;
+        setRecoverySelectionRequired(false);
+        setRecoverySelectionVersion(version => version + 1);
+        setDraft(readNewConversationDraft());
+        return;
+      }
+      const recoveryDraft = recovery && (recovery.kind === 'recovery-ready' || recovery.kind === 'uncertain') ? recovery.recoveryDraftObjective : undefined;
+      recoveryDraftRevision.current = recovery && (recovery.kind === 'recovery-ready' || recovery.kind === 'uncertain') ? recovery.recoveryDraftRevision ?? 0 : 0;
+      if (draftRevision.current === 0) setDraft(recoveryDraft ?? request.objective);
+      setCwd(request.cwd);
+      setSelectedLlmLanguage(request.llm_language ?? 'phoenix-native');
+      setSelectedWorkspace(request.workspace ?? 'managed_worktree');
+      selectModel(request.model);
+      selectEffort(request.effort ?? null);
+      selectedAccessPlanRef.current = request.access_plan ?? null;
+      setSelectedAccessPlan(request.access_plan ?? null);
+      setImages(request.images ?? []);
+      recoveryDraftRestoreReady.current = true;
+    }).catch((error: unknown) => {
+      if (active) setError(`Unable to restore the original Project request. ${error instanceof Error ? error.message : ''}`);
+    });
+    return () => { active = false; };
+  }, [selectEffort, selectModel, setDraft]);
 
   useEffect(() => {
     const unsub = subscribeModels(modelsData => {
@@ -249,12 +391,12 @@ export function useCreateConversation(navigate: (path: string) => void) {
   useEffect(() => { localStorage.setItem(LAST_CWD_KEY, cwd); }, [cwd]);
   useEffect(() => { if (selectedModel) localStorage.setItem(LAST_MODEL_KEY, selectedModel); }, [selectedModel]);
   useEffect(() => {
-    if (!effortSupportedByModel(models, selectedModel, selectedEffort, selectedAccessPlan)) {
+    if (models && !effortSupportedByModel(models, selectedModel, selectedEffort, selectedAccessPlan)) {
       selectEffort(null);
     }
   }, [models, selectedEffort, selectedModel, selectEffort, selectedAccessPlan]);
   useEffect(() => {
-    if (selectedAccessPlan === null) return;
+    if (!models || selectedAccessPlan === null) return;
     const model = findModel(models, selectedModel);
     if (!model?.access_plans?.some((route) => route.plan === selectedAccessPlan)) setSelectedAccessPlan(null);
   }, [models, selectedModel, selectedAccessPlan]);
@@ -265,6 +407,21 @@ export function useCreateConversation(navigate: (path: string) => void) {
     }
     suppressEmptyDraftWrite.current = false;
     const active = activeRequestRef.current;
+    const recoveryMarker = readManagedRecoveryDraft();
+    if (recoveryMarker) {
+      if (!recoveryDraftRestoreReady.current) return;
+      if (recoveryMarker.successor) {
+        const savedDraft = draft;
+        recoveryDraftWriteQueue.current = recoveryDraftWriteQueue.current.then(async () => {
+          const expectedRevision = recoveryDraftRevision.current;
+          const nextRevision = await saveFreshProjectRecoveryDraft(recoveryMarker.successor!, savedDraft, expectedRevision);
+          recoveryDraftRevision.current = nextRevision;
+        }).catch((storageError: unknown) => {
+          if (mountedRef.current) setError(`Unable to save the Project recovery edit. ${storageError instanceof Error ? storageError.message : ''}`);
+        });
+      }
+      return;
+    }
     if (active && active.kind !== 'accepted' && active.managedProjectId) return;
     writeNewConversationDraft(draft);
   }, [draft]);
@@ -331,19 +488,34 @@ export function useCreateConversation(navigate: (path: string) => void) {
       }
       if (isDefiniteCreationRejection(err)) {
         if (uncertain.managedProjectId) {
+          const paused: Extract<PendingCreationRequest, { kind: 'paused' }> = {
+            ...uncertain,
+            kind: 'paused',
+            managedProjectId: uncertain.managedProjectId,
+            expectedRoots: uncertain.expectedRoots ?? [],
+            guidance: err instanceof Error ? err.message : 'Conversation creation was rejected.',
+          };
           try {
+            if (paused.expectedRoots.length === 0) throw new Error('The saved Project root recipe is missing.');
+            await pauseProductCreationRequest(paused);
+            if (!isCurrent()) return;
             writeRecoveryDraft(uncertain.request.objective, uncertain.request.request_id);
+            activeRequestRef.current = paused;
+            setObservedRequest(paused);
+            selectedRecoveryId.current = null;
+            setManagedProject(null);
+            setRecoverySelectionRequired(true);
+            setRecoverySelectionVersion((version) => version + 1);
+            setDraft(uncertain.request.objective);
+            setCreating(false);
+            setError(paused.guidance);
           } catch (storageError) {
+            if (!isCurrent()) return;
             setObservedRequest(uncertain);
             setCreating(true);
-            setError(`Unable to restore the Project recovery draft; this exact request remains active. ${storageError instanceof Error ? storageError.message : ''}`);
-            return;
+            setError(`Unable to preserve the rejected Project request for reload; this exact request remains active. ${storageError instanceof Error ? storageError.message : ''}`);
           }
-          selectedRecoveryId.current = null;
-          setManagedProject(null);
-          setRecoverySelectionRequired(true);
-          setRecoverySelectionVersion((version) => version + 1);
-          setDraft(uncertain.request.objective);
+          return;
         }
         const conflict = err instanceof ApiResponseError && err.status === 409;
         const released = await releaseCreation(conflict
@@ -399,6 +571,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
             return;
           }
           if (!isCurrent()) return;
+          clearPublishedManagedRecoveryDraft(observedRequestId);
           const publishedRequest = activeRequestRef.current;
           const managed = publishedRequest !== null && publishedRequest.kind !== 'accepted'
             && !!publishedRequest.managedProjectId;
@@ -534,6 +707,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const genericFilesEnabled = false;
   const hasMessageContent = draft.trim().length > 0 || images.length > 0 || files.length > 0;
   const canSend = hasMessageContent
+    && (!managedProject || draft.trim().length > 0)
     && !managedSelectionStale
     && !recoverySelectionRequired
     && activeRequestRef.current === null
@@ -576,7 +750,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
 
   const handleSend = async () => {
     const trimmed = draft.trim();
-    if (!trimmed && images.length === 0 && files.length === 0) return;
+    if (!trimmed && (managedProject || (images.length === 0 && files.length === 0))) return;
     const recovery = readManagedRecoveryDraft();
     if (activeRequestRef.current || submissionInFlightRef.current || creating
       || managedSelectionStale || recoverySelectionRequired || (recovery !== null && (!managedProject || !recovery.requestId || recovery.requestId !== selectedRecoveryId.current))
@@ -626,8 +800,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
         llm_language: selectedLlmLanguage,
         images,
       })]);
-      let activeRequestId = requestId;
-      if (replayIntentRef.current !== null && replayIntentRef.current !== immutableIntent) {
+      let activeRequestId = recovery?.successor ?? requestId;
+      if (!recovery?.successor && replayIntentRef.current !== null && replayIntentRef.current !== immutableIntent) {
         activeRequestId = generateUUID();
         setRequestId(activeRequestId);
       }
@@ -647,9 +821,12 @@ export function useCreateConversation(navigate: (path: string) => void) {
       const durable: PendingCreationRequest = managedProjectId && expectedRoots
         ? { version: 3, kind: 'paused', request: createRequest, managedProjectId, expectedRoots, guidance: 'The original Project request may have been accepted. Observe it or explicitly retry the same request.' }
         : uncertain;
-      await storeProductCreationRequest(durable);
+      if (recovery?.successor && durable.kind === 'paused') {
+        const intent: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: createRequest, managedProjectId: durable.managedProjectId, expectedRoots: durable.expectedRoots };
+        await bindFreshProjectIntent(recovery.successor, intent);
+      } else await storeProductCreationRequest(durable);
       if (!mountedRef.current) {
-        try { await clearProductCreationRequest(activeRequestId); } catch { /* no request was submitted */ }
+        if (!recovery?.successor) try { await clearProductCreationRequest(activeRequestId); } catch { /* no request was submitted */ }
         return;
       }
       activateProductCreationRequest(activeRequestId);
@@ -661,11 +838,11 @@ export function useCreateConversation(navigate: (path: string) => void) {
         // The exact managed request is now durable; its objective must not become a standalone draft.
         suppressEmptyDraftWrite.current = true;
         setDraft('');
-        clearManagedRecoveryDraft(recovery.requestId, recovery.text);
+        clearManagedRecoveryDraft(recovery.requestId);
         selectedRecoveryId.current = null;
         setRecoverySelectionRequired(false);
       }
-      await submitCreationRequest(uncertain, true);
+      await submitCreationRequest(uncertain, true, recovery?.successor && durable.kind === 'paused' ? durable : undefined);
     } catch (err) {
       if (!mountedRef.current) return;
       if (err instanceof ExpansionError) throw err;
@@ -675,6 +852,61 @@ export function useCreateConversation(navigate: (path: string) => void) {
       submissionInFlightRef.current = false;
     }
   };
+
+  const settlePausedCreation = useCallback(async () => {
+    const active = activeRequestRef.current;
+    if (!active || active.kind !== 'paused' || submissionInFlightRef.current || creating) return;
+    submissionInFlightRef.current = true;
+    setCreating(true);
+    try {
+      const result = await api.settlePausedProject(active.request, active.managedProjectId, active.expectedRoots);
+      if (!mountedRef.current || activeRequestRef.current !== active) return;
+      if (result.request_id !== active.request.request_id) throw new Error('Settlement did not match the original request.');
+      if (result.kind === 'accepted') {
+        const accepted = acceptedCreation(active, result.product_conversation_id);
+        await storeProductCreationRequest(accepted);
+        if (!mountedRef.current || activeRequestRef.current !== active) return;
+        activeRequestRef.current = accepted;
+        setObservedRequest(accepted);
+        setObservationVersion(version => version + 1);
+        return;
+      }
+      if (!result.successor_request_id || result.successor_request_id === result.request_id) throw new Error('Invalid settlement response.');
+      const previous = readManagedRecoveryDraft();
+      if (previous && previous.requestId !== result.request_id) throw new Error('Another Project recovery draft is present.');
+      const recoveryReady: Extract<PendingCreationRequest, { kind: 'recovery-ready' }> = {
+        version: 3, kind: 'recovery-ready', request: active.request,
+        managedProjectId: active.managedProjectId, expectedRoots: active.expectedRoots,
+        guidance: active.guidance, successorRequestId: result.successor_request_id,
+      };
+      await saveFreshProjectRecovery(recoveryReady);
+      writeRecoveryDraft(active.request.objective, result.request_id, result.successor_request_id);
+      clearActiveProductCreationRequestId(result.request_id);
+      activeRequestRef.current = null;
+      setObservedRequest(null);
+      setCreationObservation(null);
+      setRequestId(result.successor_request_id);
+      replayIntentRef.current = null;
+      setManagedProject(null);
+      selectedRecoveryId.current = null;
+      setRecoverySelectionRequired(true);
+      setRecoverySelectionVersion(version => version + 1);
+      setDraft(active.request.objective);
+      setSelectedWorkspace(active.request.workspace ?? 'managed_worktree');
+      setImages(active.request.images ?? []);
+      setSelectedLlmLanguage(active.request.llm_language ?? 'phoenix-native');
+      selectModel(active.request.model);
+      selectEffort(active.request.effort ?? null);
+      selectedAccessPlanRef.current = active.request.access_plan ?? null;
+      setSelectedAccessPlan(active.request.access_plan ?? null);
+      setError(null);
+    } catch (error) {
+      if (mountedRef.current) setError(`Original request remains in recovery. ${error instanceof Error ? error.message : ''}`);
+    } finally {
+      submissionInFlightRef.current = false;
+      if (mountedRef.current) setCreating(false);
+    }
+  }, [creating, selectEffort, selectModel, setDraft]);
 
   const startOverFromCreation = useCallback((rowRequestId: string, creation: {
     cwd: string;
@@ -697,7 +929,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
         if (destination === 'unsupported_project') throw new Error('This Project recovery cannot be started over here. The original recovery remains available; retry or manage it from the recovery list.');
         const existing = readManagedRecoveryDraft();
         if (existing && existing.requestId !== rowRequestId) throw new Error('Another Project recovery draft is present. Resolve it before starting over.');
-        writeRecoveryDraft(creation.objective, destination === 'managed' ? rowRequestId : null);
+        const recoveryObjective = existing?.successor ? draft : creation.objective;
+        writeRecoveryDraft(recoveryObjective, destination === 'managed' ? rowRequestId : null);
         await clearProductCreationRequest(rowRequestId);
         if (!mountedRef.current || activeRequestRef.current !== active) return;
         selectedRecoveryId.current = null;
@@ -713,7 +946,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setRecoverySelectionVersion((version) => version + 1);
         setCwd(creation.cwd);
         setSelectedWorkspace('managed_worktree');
-        setDraft(creation.objective);
+        setDraft(recoveryObjective);
         setImages(creation.images ?? []);
         setFiles([]);
         setSelectedLlmLanguage(creation.llm_language ?? 'phoenix-native');
@@ -734,7 +967,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         if (mountedRef.current) { setCreating(false); setError(`Start over was not applied. ${storageError instanceof Error ? storageError.message : ''}`); }
       })
       .finally(() => { submissionInFlightRef.current = false; });
-  }, [creating, selectEffort, selectModel, setDraft]);
+  }, [creating, draft, selectEffort, selectModel, setDraft]);
 
   return {
     homeDir,
@@ -747,6 +980,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
     invalidateManagedProject: () => setManagedSelectionStale(true),
     recoverySelectionRequired,
     recoverySelectionVersion,
+    freshProjectRecoveries,
+    selectFreshProjectRecovery,
     setSelectedLlmLanguage: (language: string) => {
       setSelectedLlmLanguage(language);
       try { localStorage.setItem(DRAFT_LLM_LANGUAGE_KEY, language); } catch { /* selection remains in memory */ }
@@ -780,6 +1015,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     canSend,
     missingRootRecovery: activeRequestRef.current?.kind === 'paused' ? activeRequestRef.current : null,
     retryMissingRoot,
+    settlePausedCreation,
     genericFilesEnabled,
     addImages,
     removeImage,

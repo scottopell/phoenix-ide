@@ -4,6 +4,10 @@ import {
   activateProductCreationRequest,
   clearActiveProductCreationRequestId,
   clearProductCreationRequest,
+  listFreshProjectRecoveries,
+  saveFreshProjectRecovery,
+  saveFreshProjectRecoveryDraft,
+  bindFreshProjectIntent,
   parsePendingCreationRequest,
   pauseProductCreationRequest,
   readProductCreationRequest,
@@ -13,6 +17,7 @@ import {
 const activeRequestKey = 'phoenix-active-product-create-request';
 const records = new Map<IDBValidKey, unknown>();
 let priorIndexedDb: IDBFactory;
+let abortNextAdd = false;
 
 function fakeRequest(): Record<string, unknown> {
   return { result: undefined, error: null, onsuccess: null, onerror: null };
@@ -24,6 +29,7 @@ function installIndexedDb(): void {
     close: vi.fn(),
     onversionchange: null,
     transaction: () => {
+      let aborted = false;
       const transaction = {
         error: null,
         oncomplete: null as (() => void) | null,
@@ -33,6 +39,26 @@ function installIndexedDb(): void {
           put: (value: unknown, key: IDBValidKey) => {
             records.set(key, value);
             queueMicrotask(() => transaction.oncomplete?.());
+          },
+          add: (value: unknown, key: IDBValidKey) => {
+            if (abortNextAdd) {
+              abortNextAdd = false;
+              aborted = true;
+              queueMicrotask(() => transaction.onabort?.());
+              return;
+            }
+            if (records.has(key)) throw new Error('ConstraintError');
+            records.set(key, value);
+            queueMicrotask(() => transaction.oncomplete?.());
+          },
+          getAll: () => {
+            const request = fakeRequest();
+            queueMicrotask(() => {
+              request['result'] = [...records.values()];
+              (request['onsuccess'] as (() => void) | null)?.();
+              queueMicrotask(() => transaction.oncomplete?.());
+            });
+            return request;
           },
           get: (key: IDBValidKey) => {
             const request = fakeRequest();
@@ -44,6 +70,7 @@ function installIndexedDb(): void {
             return request;
           },
           delete: (key: IDBValidKey) => {
+            if (aborted) return;
             records.delete(key);
             queueMicrotask(() => transaction.oncomplete?.());
           },
@@ -85,11 +112,139 @@ describe('product creation recovery records', () => {
 
   beforeEach(() => {
     records.clear();
+    abortNextAdd = false;
     localStorage.clear();
     sessionStorage.clear();
   });
 
   afterEach(() => vi.restoreAllMocks());
+
+  it('discovers a paused request without exposing a superseded original twice', async () => {
+    const paused = { version: 3 as const, kind: 'paused' as const,
+      request: { request_id: 'original', cwd: '/repo', objective: 'Preserved', model: 'model-1' },
+      managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/repo']] as [string, string][], guidance: 'Restore' };
+    await storeProductCreationRequest(paused);
+    expect(await listFreshProjectRecoveries()).toEqual([paused]);
+    const ready = { ...paused, kind: 'recovery-ready' as const, successorRequestId: 'successor' };
+    await saveFreshProjectRecovery(ready);
+    expect(await listFreshProjectRecoveries()).toEqual([ready]);
+  });
+
+  it('does not rediscover the settled original after its bound successor pauses again', async () => {
+    const original = { version: 3 as const, kind: 'paused' as const,
+      request: { request_id: 'original', cwd: '/repo', objective: 'Original', model: 'model-1' },
+      managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/repo']] as [string, string][], guidance: 'Restore' };
+    await storeProductCreationRequest(original);
+    await saveFreshProjectRecovery({ ...original, kind: 'recovery-ready', successorRequestId: 'successor' });
+    const intent = { version: 3 as const, kind: 'uncertain' as const,
+      request: { ...original.request, request_id: 'successor' },
+      managedProjectId: 'project-2', expectedRoots: [['git_checkout', '/other']] as [string, string][] };
+    await bindFreshProjectIntent('successor', intent);
+    await pauseProductCreationRequest({ ...intent, kind: 'paused', guidance: 'Restore the new Project' });
+    const recoveries = await listFreshProjectRecoveries();
+    expect(recoveries.map(item => item.request.request_id)).toEqual(['successor']);
+  });
+
+  it('retires each ancestor atomically and never revives it after the final accepted request is cleared', async () => {
+    const roots: [string, string][] = [['git_checkout', '/repo']];
+    const request = { request_id: 'first', cwd: '/repo', objective: 'Keep', model: 'model-1', images: [{ media_type: 'image/png', data: 'image' }] };
+    const first = { version: 3 as const, kind: 'paused' as const, request, managedProjectId: 'project-1', expectedRoots: roots, guidance: 'Restore' };
+    await storeProductCreationRequest(first);
+    const firstReady = { ...first, kind: 'recovery-ready' as const, successorRequestId: 'second' };
+    await saveFreshProjectRecovery(firstReady);
+    expect(await readProductCreationRequest('first')).toBeNull();
+    const second = { version: 3 as const, kind: 'uncertain' as const, request: { ...request, request_id: 'second' }, managedProjectId: 'project-2', expectedRoots: roots };
+    await bindFreshProjectIntent('second', second);
+    const secondPaused = { ...second, kind: 'paused' as const, guidance: 'Restore again' };
+    await pauseProductCreationRequest(secondPaused);
+    expect((await listFreshProjectRecoveries()).map(item => item.request.request_id)).toEqual(['second']);
+    const secondReady = { ...secondPaused, kind: 'recovery-ready' as const, successorRequestId: 'third' };
+    await saveFreshProjectRecovery(secondReady);
+    expect(await readProductCreationRequest('second')).toBeNull();
+    expect((await listFreshProjectRecoveries()).map(item => item.request.request_id)).toEqual(['second']);
+    const third = { ...second, request: { ...request, request_id: 'third' } };
+    await bindFreshProjectIntent('third', third);
+    await storeProductCreationRequest({ ...third, kind: 'managed-accepted', productConversationId: 'product' });
+    await clearProductCreationRequest('third');
+    await expect(pauseProductCreationRequest(secondPaused)).rejects.toThrow('recovery state changed');
+    await expect(saveFreshProjectRecovery(firstReady)).rejects.toThrow('Another tab');
+    await expect(saveFreshProjectRecovery(secondReady)).rejects.toThrow('Another tab');
+    expect(await listFreshProjectRecoveries()).toEqual([]);
+  });
+
+  it('retains the original when the settlement transaction aborts', async () => {
+    const paused = { version: 3 as const, kind: 'paused' as const,
+      request: { request_id: 'original', cwd: '/repo', objective: 'Keep', model: 'model-1' },
+      managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/repo']] as [string, string][], guidance: 'Restore' };
+    await storeProductCreationRequest(paused);
+    abortNextAdd = true;
+    await expect(saveFreshProjectRecovery({ ...paused, kind: 'recovery-ready', successorRequestId: 'successor' })).rejects.toThrow('aborted');
+    expect(await readProductCreationRequest('original')).toEqual(paused);
+    expect(await readProductCreationRequest('successor')).toBeNull();
+    expect(await listFreshProjectRecoveries()).toEqual([paused]);
+  });
+
+  it('does not retire the original for a mismatched or missing settlement', async () => {
+    const paused = { version: 3 as const, kind: 'paused' as const,
+      request: { request_id: 'original', cwd: '/repo', objective: 'Keep', model: 'model-1' },
+      managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/repo']] as [string, string][], guidance: 'Restore' };
+    await storeProductCreationRequest(paused);
+    const ready = { ...paused, kind: 'recovery-ready' as const, successorRequestId: 'successor' };
+    await expect(saveFreshProjectRecovery({ ...ready, managedProjectId: 'other' })).rejects.toThrow('Another tab');
+    expect(await readProductCreationRequest('original')).toEqual(paused);
+    expect(await readProductCreationRequest('successor')).toBeNull();
+  });
+
+  it('stores a durable unbound recovery and atomically binds only the first chosen successor intent', async () => {
+    const ready = { version: 3 as const, kind: 'recovery-ready' as const,
+      request: { request_id: 'original', cwd: '/repo', objective: 'Original', model: 'model-1' },
+      managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/repo']] as [string, string][],
+      guidance: 'Restore', successorRequestId: 'successor' };
+    await storeProductCreationRequest({ ...ready, kind: 'paused' });
+    await saveFreshProjectRecovery(ready);
+    expect(await listFreshProjectRecoveries()).toEqual([ready]);
+    const intent = { version: 3 as const, kind: 'uncertain' as const,
+      request: { request_id: 'successor', cwd: '/other', objective: 'Fresh choice', model: 'model-2' },
+      managedProjectId: 'another-project', expectedRoots: [['git_checkout', '/elsewhere']] as [string, string][] };
+    await bindFreshProjectIntent('successor', intent);
+    expect(records.get('successor')).toMatchObject({ ...intent, recoveryOriginalRequestId: 'original', recoveryOriginalRequest: ready.request });
+    expect(await listFreshProjectRecoveries()).toMatchObject([{ ...intent, recoveryOriginalRequestId: 'original', recoveryOriginalRequest: ready.request }]);
+    await expect(bindFreshProjectIntent('successor', { ...intent, request: { ...intent.request, objective: 'Other tab choice' } }))
+      .rejects.toThrow('different intent');
+    expect(records.get('successor')).toMatchObject({ ...intent, recoveryOriginalRequestId: 'original' });
+  });
+
+  it('rejects successor binding when the Project identity or ordered roots changed', async () => {
+    const ready = { version: 3 as const, kind: 'recovery-ready' as const,
+      request: { request_id: 'original', cwd: '/repo', objective: 'Original', model: 'model-1' },
+      managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/repo']] as [string, string][],
+      guidance: 'Restore', successorRequestId: 'successor' };
+    await storeProductCreationRequest({ ...ready, kind: 'paused' });
+    await saveFreshProjectRecovery(ready);
+    const intent = { version: 3 as const, kind: 'uncertain' as const,
+      request: { request_id: 'successor', cwd: '/other', objective: 'Fresh choice', model: 'model-2' },
+      managedProjectId: 'project-1', expectedRoots: ready.expectedRoots };
+    await bindFreshProjectIntent('successor', intent);
+    await expect(bindFreshProjectIntent('successor', { ...intent, managedProjectId: 'project-2' }))
+      .rejects.toThrow('different intent');
+    await expect(bindFreshProjectIntent('successor', { ...intent, expectedRoots: [['git_checkout', '/changed']] }))
+      .rejects.toThrow('different intent');
+    expect(records.get('successor')).toMatchObject({ ...intent, recoveryOriginalRequestId: 'original', recoveryOriginalRequest: ready.request });
+  });
+
+  it('persists recovery edits separately from the original request and ordinary draft', async () => {
+    const ready = { version: 3 as const, kind: 'recovery-ready' as const,
+      request: { request_id: 'original', cwd: '/old', objective: 'Original objective', model: 'model-1' },
+      managedProjectId: 'original-project', expectedRoots: [['git_checkout', '/old']] as [string, string][],
+      guidance: 'Restore', successorRequestId: 'successor' };
+    await storeProductCreationRequest({ ...ready, kind: 'paused' });
+    await saveFreshProjectRecovery(ready);
+    await saveFreshProjectRecoveryDraft('successor', 'Edited recovery objective', 0);
+    expect(await readProductCreationRequest('successor')).toMatchObject({
+      kind: 'recovery-ready', request: ready.request, recoveryDraftObjective: 'Edited recovery objective',
+    });
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBeNull();
+  });
 
   it('persists a complete image request outside localStorage', async () => {
     const image = { data: 'a'.repeat(5_500_000), media_type: 'image/png' };

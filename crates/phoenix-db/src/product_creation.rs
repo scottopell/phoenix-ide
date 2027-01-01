@@ -655,6 +655,75 @@ pub struct ProductCreationRecoveryJobRecord {
     pub last_error: Option<String>,
 }
 
+pub struct PausedProjectIntent<'a> {
+    pub cwd: &'a str,
+    pub objective: &'a str,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub llm_language: Option<&'a str>,
+    pub access_plan: Option<&'a str>,
+    pub workspace: &'a str,
+    pub images: &'a [ProductCreationImage],
+}
+
+fn paused_project_intent_fingerprint(
+    project_id: &str,
+    expected_roots: &[(String, String)],
+    intent: &PausedProjectIntent<'_>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    fn field(hasher: &mut Sha256, value: Option<&str>) {
+        if let Some(value) = value {
+            hasher.update([1]);
+            hasher.update((value.len() as u64).to_be_bytes());
+            hasher.update(value.as_bytes());
+        } else {
+            hasher.update([0]);
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    field(&mut hasher, Some(project_id));
+    field(&mut hasher, Some(intent.cwd));
+    field(&mut hasher, Some(intent.objective));
+    field(&mut hasher, intent.model);
+    field(&mut hasher, intent.effort);
+    field(&mut hasher, intent.llm_language);
+    field(&mut hasher, intent.access_plan);
+    field(&mut hasher, Some(intent.workspace));
+    hasher.update((expected_roots.len() as u64).to_be_bytes());
+    for (kind, location) in expected_roots {
+        field(&mut hasher, Some(kind));
+        field(&mut hasher, Some(location));
+    }
+    hasher.update((intent.images.len() as u64).to_be_bytes());
+    for image in intent.images {
+        field(&mut hasher, Some(&image.media_type));
+        field(&mut hasher, Some(&image.data));
+    }
+    let mut fingerprint = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        write!(&mut fingerprint, "{byte:02X}").expect("writing to String cannot fail");
+    }
+    fingerprint
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectSubmissionBinding {
+    Proceed,
+    Settled,
+    Conflict,
+}
+
+#[derive(Debug)]
+pub enum PausedProjectSettlement {
+    Accepted(String),
+    Successor(String),
+    Conflict,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProductCreationAcceptOutcome {
     Accepted(ProductCreationJobRecord),
@@ -1719,6 +1788,158 @@ impl Database {
         Ok(inserted)
     }
 
+    /// Settle an ambiguous managed Project request under the same SQLite writer
+    /// lock used by admission. The resolver must apply the normal replay rules.
+    #[cfg(unix)]
+    pub async fn settle_managed_project_request_classified<F>(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        expected_roots: &[(String, String)],
+        submitted: &PausedProjectIntent<'_>,
+        resolve: F,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<PausedProjectSettlement>>
+    where
+        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+    {
+        use crate::workflow::LocalAuthorityResult::{
+            DurableFactEstablished, DurableFactUnclassified,
+        };
+        let fingerprint = paused_project_intent_fingerprint(project_id, expected_roots, submitted);
+        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => return DurableFactEstablished(Err(error.into())),
+        };
+        let decision: DbResult<PausedProjectSettlement> = async {
+            let receipt: Option<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+                "SELECT outcome, successor_request_id, accepted_product_conversation_id, intent_fingerprint FROM project_paused_settlements WHERE request_id=?1",
+            ).bind(request_id).fetch_optional(&mut *tx).await?;
+            if let Some((outcome, successor, _, stored_fingerprint)) = &receipt {
+                if outcome == "successor" {
+                    return if stored_fingerprint == &fingerprint {
+                        Ok(PausedProjectSettlement::Successor(successor.clone().ok_or_else(|| DbError::Serialization("successor settlement omitted its request ID".to_string()))?))
+                    } else { Ok(PausedProjectSettlement::Conflict) };
+                }
+            }
+            let job = Self::get_product_creation_job_on(&mut tx, request_id).await?;
+            let deleted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1)")
+                .bind(request_id).fetch_one(&mut *tx).await?;
+            let reserved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
+                .bind(request_id).fetch_one(&mut *tx).await?;
+            if job.is_none() && deleted { return Ok(PausedProjectSettlement::Conflict); }
+            if reserved {
+                if receipt.as_ref().is_some_and(|(_, _, _, saved)| saved != &fingerprint) {
+                    return Ok(PausedProjectSettlement::Conflict);
+                }
+                sqlx::query("INSERT OR IGNORE INTO project_successor_submissions(request_id,intent_fingerprint) VALUES (?1,?2)")
+                    .bind(request_id).bind(&fingerprint).execute(&mut *tx).await?;
+                let saved: String = sqlx::query_scalar("SELECT intent_fingerprint FROM project_successor_submissions WHERE request_id=?1")
+                    .bind(request_id).fetch_one(&mut *tx).await?;
+                if saved != fingerprint { return Ok(PausedProjectSettlement::Conflict); }
+            }
+            let mut matched = None;
+            let job_exists = job.is_some();
+            if let Some(job) = job {
+                let owner: Option<(String, String)> = sqlx::query_as(
+                    "SELECT p.project_id, p.git_policy FROM product_creation_projects p JOIN managed_project_members m ON m.request_id=p.request_id WHERE p.request_id=?1",
+                ).bind(request_id).fetch_optional(&mut *tx).await?;
+                let roots: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal",
+                ).bind(request_id).fetch_all(&mut *tx).await?;
+                let intent = resolve(ProductCreationResolution::Existing(&job))?;
+                let policy = match intent.workspace {
+                    ProductCreationWorkspace::ManagedWorktree => "managed",
+                    ProductCreationWorkspace::UseThisCheckout => "direct",
+                };
+                if roots == expected_roots && owner.as_ref().is_some_and(|(owner, saved_policy)| owner == project_id && saved_policy == policy)
+                    && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
+                    && job.intent.matches_retry(&intent) {
+                    matched = Some(job.product_conversation_id.to_string());
+                }
+            }
+            if (job_exists && matched.is_none()) || (receipt.is_some() && matched.is_none()) {
+                return Ok(PausedProjectSettlement::Conflict);
+            }
+            if let Some(accepted) = matched {
+                if let Some((_, _, saved, _)) = &receipt {
+                    return if saved.as_deref() == Some(accepted.as_str()) { Ok(PausedProjectSettlement::Accepted(accepted)) } else { Ok(PausedProjectSettlement::Conflict) };
+                }
+                sqlx::query("INSERT INTO project_paused_settlements(request_id,outcome,accepted_product_conversation_id,intent_fingerprint) VALUES (?1,'accepted',?2,?3)")
+                    .bind(request_id).bind(&accepted).bind(&fingerprint).execute(&mut *tx).await?;
+                Ok(PausedProjectSettlement::Accepted(accepted))
+            } else {
+                let successor = loop {
+                    let candidate = uuid::Uuid::new_v4().to_string();
+                    let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id=?1 UNION ALL SELECT 1 FROM project_paused_settlements WHERE request_id=?1 OR successor_request_id=?1 UNION ALL SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1)")
+                        .bind(&candidate).fetch_one(&mut *tx).await?;
+                    if candidate != request_id && !occupied { break candidate; }
+                };
+                sqlx::query("INSERT INTO project_paused_settlements(request_id,outcome,successor_request_id,intent_fingerprint) VALUES (?1,'successor',?2,?3)")
+                    .bind(request_id).bind(&successor).bind(&fingerprint).execute(&mut *tx).await?;
+                Ok(PausedProjectSettlement::Successor(successor))
+            }
+        }.await;
+        match decision {
+            Ok(outcome) => match tx.commit().await {
+                Ok(()) => DurableFactEstablished(Ok(outcome)),
+                Err(_) => DurableFactUnclassified,
+            },
+            Err(error) => match tx.rollback().await {
+                Ok(()) => DurableFactEstablished(Err(error)),
+                Err(_) => DurableFactUnclassified,
+            },
+        }
+    }
+
+    pub async fn bind_project_successor_submission_classified(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        expected_roots: &[(String, String)],
+        submitted: &PausedProjectIntent<'_>,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProjectSubmissionBinding>> {
+        use crate::workflow::LocalAuthorityResult::{
+            DurableFactEstablished, DurableFactUnclassified,
+        };
+        let fingerprint = paused_project_intent_fingerprint(project_id, expected_roots, submitted);
+        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => return DurableFactEstablished(Err(error.into())),
+        };
+        let decision: DbResult<ProjectSubmissionBinding> = async {
+            let bound: Option<String> = sqlx::query_scalar("SELECT intent_fingerprint FROM project_successor_submissions WHERE request_id=?1")
+                .bind(request_id).fetch_optional(&mut *tx).await?;
+            if bound.as_ref().is_some_and(|saved| saved != &fingerprint) { return Ok(ProjectSubmissionBinding::Conflict); }
+            let receipt: Option<(String, String)> = sqlx::query_as("SELECT outcome,intent_fingerprint FROM project_paused_settlements WHERE request_id=?1")
+                .bind(request_id).fetch_optional(&mut *tx).await?;
+            if let Some((outcome, saved)) = receipt {
+                if outcome == "successor" { return Ok(if saved == fingerprint { ProjectSubmissionBinding::Settled } else { ProjectSubmissionBinding::Conflict }); }
+                return Ok(if Self::get_product_creation_job_on(&mut tx, request_id).await?.is_some() { ProjectSubmissionBinding::Proceed } else { ProjectSubmissionBinding::Conflict });
+            }
+            let deleted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1)")
+                .bind(request_id).fetch_one(&mut *tx).await?;
+            if deleted { return Ok(ProjectSubmissionBinding::Conflict); }
+            let reserved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
+                .bind(request_id).fetch_one(&mut *tx).await?;
+            if !reserved { return Ok(ProjectSubmissionBinding::Proceed); }
+            sqlx::query("INSERT OR IGNORE INTO project_successor_submissions(request_id,intent_fingerprint) VALUES (?1,?2)")
+                .bind(request_id).bind(&fingerprint).execute(&mut *tx).await?;
+            let saved: String = sqlx::query_scalar("SELECT intent_fingerprint FROM project_successor_submissions WHERE request_id=?1")
+                .bind(request_id).fetch_one(&mut *tx).await?;
+            Ok(if saved == fingerprint { ProjectSubmissionBinding::Proceed } else { ProjectSubmissionBinding::Conflict })
+        }.await;
+        match decision {
+            Ok(outcome) => match tx.commit().await {
+                Ok(()) => DurableFactEstablished(Ok(outcome)),
+                Err(_) => DurableFactUnclassified,
+            },
+            Err(error) => match tx.rollback().await {
+                Ok(()) => DurableFactEstablished(Err(error)),
+                Err(_) => DurableFactUnclassified,
+            },
+        }
+    }
+
     /// Accepts an inert Project request and its observed roots in one write transaction.
     /// A replay uses the original capture and never re-observes the blueprint.
     ///
@@ -1770,7 +1991,7 @@ impl Database {
         .await?;
         if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
             let owner: Option<(String, String)> = sqlx::query_as(
-                "SELECT project_id, git_policy FROM product_creation_projects WHERE request_id = ?1",
+                "SELECT project_id, git_policy FROM product_creation_projects WHERE request_id = ?1 AND NOT EXISTS (SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
             )
             .bind(request_id)
             .fetch_optional(&mut *tx)
@@ -1790,6 +2011,13 @@ impl Database {
                 },
             );
         }
+        let fenced: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE request_id=?1 AND successor_request_id IS NOT NULL) OR EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1) OR EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
+            .bind(request_id).fetch_one(&mut *tx).await?;
+        if fenced {
+            tx.rollback().await?;
+            return Ok(ProductCreationAcceptOutcome::Conflict);
+        }
+
         if custody.map_err(DbError::Serialization)? {
             return Err(DbError::Serialization(
                 "Project input is reserved for unpublished creation".into(),
@@ -1895,7 +2123,7 @@ impl Database {
         let decision: DbResult<Option<ProductCreationAcceptOutcome>> = async {
             if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
                 let owner: Option<(String, String)> = sqlx::query_as(
-                    "SELECT project_id, git_policy FROM product_creation_projects WHERE request_id = ?1",
+                    "SELECT project_id, git_policy FROM product_creation_projects WHERE request_id = ?1 AND NOT EXISTS (SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
                 ).bind(request_id).fetch_optional(&mut *tx).await?;
                 let intent = resolve(ProductCreationResolution::Existing(&job))?;
                 return Ok(Some(if owner.as_ref().is_some_and(|(owner, policy)| owner == project_id && policy == "direct")
@@ -1903,6 +2131,10 @@ impl Database {
                     && job.intent.matches_retry(&intent)
                 { ProductCreationAcceptOutcome::Replayed(job) } else { ProductCreationAcceptOutcome::Conflict }));
             }
+            let fenced: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE request_id=?1 AND successor_request_id IS NOT NULL) OR EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1) OR EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
+                .bind(request_id).fetch_one(&mut *tx).await?;
+            if fenced { return Ok(Some(ProductCreationAcceptOutcome::Conflict)); }
+
             if custody.map_err(DbError::Serialization)? {
                 return Err(DbError::Serialization("Project input is reserved for unpublished creation".into()));
             }
@@ -1984,6 +2216,30 @@ impl Database {
     where
         F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
     {
+        self.accept_managed_project_member_with_submission_classified(
+            request_id,
+            project_id,
+            expected_roots,
+            capture,
+            None,
+            resolve,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    pub async fn accept_managed_project_member_with_submission_classified<F>(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        expected_roots: &[(String, String)],
+        capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
+        submitted: Option<&PausedProjectIntent<'_>>,
+        resolve: F,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
+    where
+        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+    {
         use crate::workflow::LocalAuthorityResult::{
             DurableFactEstablished, DurableFactUnclassified,
         };
@@ -1997,6 +2253,14 @@ impl Database {
                 Err(error) => return DurableFactEstablished(Err(error)),
             };
         let decision: DbResult<Option<ProductCreationAcceptOutcome>> = async {
+            let reserved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
+                .bind(request_id).fetch_one(&mut *tx).await?;
+            if reserved {
+                let saved: Option<String> = sqlx::query_scalar("SELECT intent_fingerprint FROM project_successor_submissions WHERE request_id=?1")
+                    .bind(request_id).fetch_optional(&mut *tx).await?;
+                let supplied = submitted.map(|value| paused_project_intent_fingerprint(project_id, expected_roots, value));
+                if saved.is_none() || saved != supplied { return Ok(Some(ProductCreationAcceptOutcome::Conflict)); }
+            }
             if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
                 let owner: Option<(String, String)> = sqlx::query_as(
                     "SELECT p.project_id, p.git_policy FROM product_creation_projects p JOIN managed_project_members m ON m.request_id = p.request_id WHERE p.request_id = ?1",
@@ -2008,6 +2272,10 @@ impl Database {
                     && job.intent.matches_retry(&intent)
                 { ProductCreationAcceptOutcome::Replayed(job) } else { ProductCreationAcceptOutcome::Conflict }));
             }
+            let fenced: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE request_id=?1 AND successor_request_id IS NOT NULL) OR EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1)")
+                .bind(request_id).fetch_one(&mut *tx).await?;
+            if fenced { return Ok(Some(ProductCreationAcceptOutcome::Conflict)); }
+
             if custody.map_err(DbError::Serialization)? {
                 return Err(DbError::Serialization("Project input is reserved for unpublished creation".into()));
             }
@@ -2181,6 +2449,16 @@ impl Database {
                 },
             ));
         }
+        let fenced: bool = rollback_try!(tx, sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE request_id=?1 AND successor_request_id IS NOT NULL) OR EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1) OR EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
+            .bind(request_id).fetch_one(&mut *tx).await);
+        if fenced {
+            if tx.rollback().await.is_err() {
+                return LocalAuthorityResult::DurableFactUnclassified;
+            }
+            return LocalAuthorityResult::DurableFactEstablished(Ok(
+                ProductCreationAcceptOutcome::Conflict,
+            ));
+        }
         let language: Option<String> = rollback_try!(
             tx,
             sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'default_llm_language'")
@@ -2283,6 +2561,16 @@ impl Database {
                 } else {
                     ProductCreationAcceptOutcome::Conflict
                 },
+            ));
+        }
+        let fenced: bool = rollback_try!(tx, sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_paused_settlements WHERE request_id=?1 AND successor_request_id IS NOT NULL) OR EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id=?1) OR EXISTS(SELECT 1 FROM project_paused_settlements WHERE successor_request_id=?1)")
+            .bind(request_id).fetch_one(&mut *tx).await);
+        if fenced {
+            if tx.rollback().await.is_err() {
+                return LocalAuthorityResult::DurableFactUnclassified;
+            }
+            return LocalAuthorityResult::DurableFactEstablished(Ok(
+                ProductCreationAcceptOutcome::Conflict,
             ));
         }
         if current_language != language {
@@ -10692,6 +10980,201 @@ mod product_creation_tests {
     }
 
     #[cfg(unix)]
+    fn paused_intent(intent: &ProductCreationIntent) -> PausedProjectIntent<'_> {
+        PausedProjectIntent {
+            cwd: &intent.cwd,
+            objective: &intent.objective,
+            model: intent.model.as_deref(),
+            effort: intent.effort.map(ModelEffort::as_wire_name),
+            llm_language: Some(intent.llm_language.as_str()),
+            access_plan: intent.access_plan.as_deref(),
+            workspace: intent.workspace.as_str(),
+            images: &intent.images,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paused_settlement_reserves_successor_and_fences_late_admission() {
+        let db = Database::open_in_memory().await.unwrap();
+        let roots = vec![
+            ("git_checkout".to_string(), "/tmp/a".to_string()),
+            ("git_checkout".to_string(), "/tmp/b".to_string()),
+        ];
+        let mut requested = intent("/tmp/a", "objective");
+        requested.images = vec![
+            ProductCreationImage {
+                media_type: "image/png".into(),
+                data: "Zmlyc3Q=".into(),
+            },
+            ProductCreationImage {
+                media_type: "image/png".into(),
+                data: "c2Vjb25k".into(),
+            },
+        ];
+        let snapshot = paused_intent(&requested);
+        let settle = || {
+            db.settle_managed_project_request_classified(
+                "old",
+                "project",
+                &roots,
+                &snapshot,
+                |_| Ok(requested.clone()),
+            )
+        };
+        let (first, second) = tokio::join!(settle(), settle());
+        let first = first.established().unwrap().unwrap();
+        let second = second.established().unwrap().unwrap();
+        let (PausedProjectSettlement::Successor(first), PausedProjectSettlement::Successor(second)) =
+            (first, second)
+        else {
+            panic!("expected successor");
+        };
+        assert_eq!(first, second);
+        let (stored_fingerprint,): (String,) = sqlx::query_as(
+            "SELECT intent_fingerprint FROM project_paused_settlements WHERE request_id='old'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(!stored_fingerprint.contains("objective"));
+        assert!(!stored_fingerprint.contains("Zmlyc3Q="));
+        let retained_payload_tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (
+                'project_paused_settlement_intents',
+                'project_paused_settlement_roots',
+                'project_paused_settlement_images'
+            )",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(retained_payload_tables, 0);
+        let replay = db
+            .settle_managed_project_request_classified("old", "project", &roots, &snapshot, |_| {
+                Ok(requested.clone())
+            })
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(replay, PausedProjectSettlement::Successor(id) if id == first));
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
+        let mut different = requested.clone();
+        different.objective.push_str(" modified");
+        let different_snapshot = paused_intent(&different);
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "old",
+                "project",
+                &roots,
+                &different_snapshot,
+                |_| Ok(different.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        let mut reordered_roots = roots.clone();
+        reordered_roots.reverse();
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "old",
+                "project",
+                &reordered_roots,
+                &snapshot,
+                |_| Ok(requested.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        let mut reordered_images = requested.clone();
+        reordered_images.images.reverse();
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "old",
+                "project",
+                &roots,
+                &paused_intent(&reordered_images),
+                |_| Ok(reordered_images.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        let mut different_roots = roots.clone();
+        different_roots[0].1.push_str("-changed");
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "old",
+                "project",
+                &different_roots,
+                &snapshot,
+                |_| Ok(requested.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "old",
+                "another-project",
+                &roots,
+                &snapshot,
+                |_| Ok(requested.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        let mut with_image = requested.clone();
+        with_image.images.push(ProductCreationImage {
+            media_type: "image/png".into(),
+            data: "dGVzdA==".into(),
+        });
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "old",
+                "project",
+                &roots,
+                &paused_intent(&with_image),
+                |_| Ok(with_image.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        assert!(matches!(
+            db.accept_managed_project_member_classified("old", "project", &roots, None, |_| Ok(
+                requested.clone()
+            ),)
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
+        assert!(matches!(
+            db.accept_product_creation("old", &requested).await.unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn managed_member_admission_is_atomic_and_distinct_from_unbound_jobs() {
@@ -10745,7 +11228,498 @@ mod product_creation_tests {
                 )
             })
             .collect();
-        let intent = intent("p", "inspect");
+        let mut intent = intent("p", "inspect");
+        intent.images = vec![
+            ProductCreationImage {
+                media_type: "image/png".into(),
+                data: "YWJj".into(),
+            },
+            ProductCreationImage {
+                media_type: "image/jpeg".into(),
+                data: "ZGVm".into(),
+            },
+        ];
+        for (mode, suffix) in [
+            (ProductCreationWorkspace::ManagedWorktree, "managed-mode"),
+            (ProductCreationWorkspace::UseThisCheckout, "direct-mode"),
+        ] {
+            let mut submitted = intent.clone();
+            submitted.workspace = mode;
+            let lost_original = format!("{suffix}-lost-original");
+            let lost_snapshot = paused_intent(&submitted);
+            let PausedProjectSettlement::Successor(unbound) = db
+                .settle_managed_project_request_classified(
+                    &lost_original,
+                    "p",
+                    &expected,
+                    &lost_snapshot,
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected reserved request")
+            };
+            let PausedProjectSettlement::Successor(replacement) = db
+                .settle_managed_project_request_classified(
+                    &unbound,
+                    "p",
+                    &expected,
+                    &lost_snapshot,
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("unbound settlement must reserve a replacement")
+            };
+            assert!(matches!(db.settle_managed_project_request_classified(
+                &unbound, "p", &expected, &lost_snapshot, |_| Ok(submitted.clone()),
+            ).await.established().unwrap().unwrap(), PausedProjectSettlement::Successor(id) if id == replacement));
+            assert!(matches!(
+                db.accept_managed_project_member_classified(
+                    &unbound,
+                    "p",
+                    &expected,
+                    None,
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProductCreationAcceptOutcome::Conflict
+            ));
+            let competing_old = format!("{suffix}-competing-old");
+            let PausedProjectSettlement::Successor(competing_id) = db
+                .settle_managed_project_request_classified(
+                    &competing_old,
+                    "p",
+                    &expected,
+                    &lost_snapshot,
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected reserved request")
+            };
+            let mut competing_request = submitted.clone();
+            competing_request.objective.push_str(" changed");
+            let competing_snapshot = paused_intent(&competing_request);
+            let (one, two) = tokio::join!(
+                db.bind_project_successor_submission_classified(
+                    &competing_id,
+                    "p",
+                    &expected,
+                    &lost_snapshot
+                ),
+                db.bind_project_successor_submission_classified(
+                    &competing_id,
+                    "p",
+                    &expected,
+                    &competing_snapshot
+                ),
+            );
+            let one = one.established().unwrap().unwrap();
+            let two = two.established().unwrap().unwrap();
+            assert!(matches!(
+                (one, two),
+                (
+                    ProjectSubmissionBinding::Proceed,
+                    ProjectSubmissionBinding::Conflict
+                ) | (
+                    ProjectSubmissionBinding::Conflict,
+                    ProjectSubmissionBinding::Proceed
+                )
+            ));
+            let race_id = format!("{suffix}-concurrent");
+            let snapshot = paused_intent(&submitted);
+            let (admission, settlement) = tokio::join!(
+                db.accept_managed_project_member_classified(
+                    &race_id,
+                    "p",
+                    &expected,
+                    Some(&capture),
+                    |_| Ok(submitted.clone()),
+                ),
+                db.settle_managed_project_request_classified(
+                    &race_id,
+                    "p",
+                    &expected,
+                    &snapshot,
+                    |_| Ok(submitted.clone()),
+                ),
+            );
+            match (
+                admission.established().unwrap().unwrap(),
+                settlement.established().unwrap().unwrap(),
+            ) {
+                (
+                    ProductCreationAcceptOutcome::Accepted(job),
+                    PausedProjectSettlement::Accepted(id),
+                ) => {
+                    assert_eq!(job.product_conversation_id.as_str(), id);
+                }
+                (ProductCreationAcceptOutcome::Conflict, PausedProjectSettlement::Successor(_)) => {
+                    assert!(db
+                        .load_product_creation_job(&race_id)
+                        .await
+                        .unwrap()
+                        .is_none());
+                }
+                outcome => panic!("inconsistent admission and settlement: {outcome:?}"),
+            }
+            let race_original = format!("{suffix}-bound-race-original");
+            let PausedProjectSettlement::Successor(race_successor) = db
+                .settle_managed_project_request_classified(
+                    &race_original,
+                    "p",
+                    &expected,
+                    &snapshot,
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected reserved successor")
+            };
+            assert_eq!(
+                db.bind_project_successor_submission_classified(
+                    &race_successor,
+                    "p",
+                    &expected,
+                    &snapshot
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProjectSubmissionBinding::Proceed
+            );
+            let (admitted, settled) = tokio::join!(
+                db.accept_managed_project_member_with_submission_classified(
+                    &race_successor,
+                    "p",
+                    &expected,
+                    Some(&capture),
+                    Some(&snapshot),
+                    |_| Ok(submitted.clone())
+                ),
+                db.settle_managed_project_request_classified(
+                    &race_successor,
+                    "p",
+                    &expected,
+                    &snapshot,
+                    |_| Ok(submitted.clone())
+                ),
+            );
+            match (
+                admitted.established().unwrap().unwrap(),
+                settled.established().unwrap().unwrap(),
+            ) {
+                (
+                    ProductCreationAcceptOutcome::Accepted(job),
+                    PausedProjectSettlement::Accepted(id),
+                ) => assert_eq!(job.product_conversation_id.as_str(), id),
+                (ProductCreationAcceptOutcome::Conflict, PausedProjectSettlement::Successor(_)) => {
+                    assert!(db
+                        .load_product_creation_job(&race_successor)
+                        .await
+                        .unwrap()
+                        .is_none())
+                }
+                outcome => panic!("inconsistent reserved admission and settlement: {outcome:?}"),
+            }
+            let original = format!("{suffix}-accepted-first");
+            assert!(matches!(
+                db.accept_managed_project_member_classified(
+                    &original,
+                    "p",
+                    &expected,
+                    Some(&capture),
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProductCreationAcceptOutcome::Accepted(_)
+            ));
+            assert!(matches!(
+                db.settle_managed_project_request_classified(
+                    &original,
+                    "p",
+                    &expected,
+                    &paused_intent(&submitted),
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                PausedProjectSettlement::Accepted(_)
+            ));
+            let old = format!("{suffix}-settled-first");
+            let PausedProjectSettlement::Successor(successor) = db
+                .settle_managed_project_request_classified(
+                    &old,
+                    "p",
+                    &expected,
+                    &paused_intent(&submitted),
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected successor")
+            };
+            assert!(matches!(
+                db.accept_managed_project_member_classified(&old, "p", &expected, None, |_| Ok(
+                    submitted.clone()
+                ),)
+                    .await
+                    .established()
+                    .unwrap()
+                    .unwrap(),
+                ProductCreationAcceptOutcome::Conflict
+            ));
+            // The explicit settlement of a lost, unbound POST binds the same raw fields.
+            let mut first_binding = paused_intent(&submitted);
+            first_binding.model = None;
+            first_binding.llm_language = None;
+            first_binding.access_plan = None;
+            assert_eq!(
+                db.bind_project_successor_submission_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    &first_binding,
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProjectSubmissionBinding::Proceed
+            );
+            assert_eq!(
+                db.bind_project_successor_submission_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    &first_binding,
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProjectSubmissionBinding::Proceed
+            );
+            let mut explicit = paused_intent(&submitted);
+            explicit.model = Some("an-explicit-default");
+            assert_eq!(
+                db.bind_project_successor_submission_classified(
+                    &successor, "p", &expected, &explicit,
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProjectSubmissionBinding::Conflict
+            );
+            let successor_fields = first_binding;
+            let further = db
+                .settle_managed_project_request_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    &successor_fields,
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap();
+            let PausedProjectSettlement::Successor(further_id) = further else {
+                panic!("expected further successor")
+            };
+            assert!(matches!(db.settle_managed_project_request_classified(
+                &successor, "p", &expected, &successor_fields, |_| Ok(submitted.clone()),
+            ).await.established().unwrap().unwrap(), PausedProjectSettlement::Successor(id) if id == further_id));
+            let mut wrong = submitted.clone();
+            wrong.objective.push_str(" different");
+            assert!(matches!(
+                db.bind_project_successor_submission_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    &paused_intent(&wrong),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProjectSubmissionBinding::Conflict
+            ));
+            assert!(matches!(
+                db.bind_project_successor_submission_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    &successor_fields,
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProjectSubmissionBinding::Settled
+            ));
+            let successor = further_id;
+            assert_eq!(
+                db.bind_project_successor_submission_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    &successor_fields,
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProjectSubmissionBinding::Proceed
+            );
+            assert!(matches!(
+                db.accept_managed_project_member_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    Some(&capture),
+                    |_| Ok(submitted.clone())
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProductCreationAcceptOutcome::Conflict
+            ));
+            assert!(matches!(
+                db.accept_managed_project_member_with_submission_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    Some(&capture),
+                    Some(&explicit),
+                    |_| Ok(submitted.clone())
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProductCreationAcceptOutcome::Conflict
+            ));
+            assert!(matches!(
+                db.accept_product_creation(&successor, &submitted)
+                    .await
+                    .unwrap(),
+                ProductCreationAcceptOutcome::Conflict
+            ));
+            assert!(matches!(
+                db.accept_managed_project_member_with_submission_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    Some(&capture),
+                    Some(&successor_fields),
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProductCreationAcceptOutcome::Accepted(_)
+            ));
+            assert!(matches!(
+                db.accept_managed_project_member_with_submission_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    None,
+                    Some(&successor_fields),
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProductCreationAcceptOutcome::Replayed(_)
+            ));
+            assert!(matches!(
+                db.settle_managed_project_request_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    &successor_fields,
+                    |_| Ok(submitted.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                PausedProjectSettlement::Accepted(_)
+            ));
+            assert_eq!(
+                db.bind_project_successor_submission_classified(
+                    &successor, "p", &expected, &explicit
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProjectSubmissionBinding::Conflict
+            );
+            assert!(matches!(
+                db.accept_managed_project_member_with_submission_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    None,
+                    Some(&explicit),
+                    |_| Ok(submitted.clone())
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProductCreationAcceptOutcome::Conflict
+            ));
+            let mut competing = submitted.clone();
+            competing.objective.push_str(" different");
+            assert!(matches!(
+                db.accept_managed_project_member_with_submission_classified(
+                    &successor,
+                    "p",
+                    &expected,
+                    None,
+                    Some(&successor_fields),
+                    |_| Ok(competing),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+                ProductCreationAcceptOutcome::Conflict
+            ));
+        }
         sqlx::query("CREATE TRIGGER reject_managed_marker BEFORE INSERT ON managed_project_members BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(db.pool()).await.unwrap();
         let error = db
             .accept_managed_project_member_classified(
@@ -10801,6 +11775,261 @@ mod product_creation_tests {
             .unwrap()
             .unwrap(),
             ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        assert!(matches!(
+            db.accept_managed_project_member_classified(
+                "mismatch",
+                "p",
+                &expected,
+                Some(&capture),
+                |_| Ok(intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        let mut other = intent.clone();
+        other.objective.push_str(" changed");
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "mismatch",
+                "p",
+                &expected,
+                &paused_intent(&other),
+                |_| Ok(other.clone())
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "mismatch",
+                "p",
+                &changed,
+                &paused_intent(&intent),
+                |_| Ok(intent.clone())
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "mismatch",
+                "other-project",
+                &expected,
+                &paused_intent(&intent),
+                |_| Ok(intent.clone())
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        let receipt_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM project_paused_settlements WHERE request_id='mismatch'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(receipt_count, 0);
+        assert!(matches!(
+            db.accept_managed_project_member_classified("mismatch", "p", &expected, None, |_| Ok(
+                intent.clone()
+            ))
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Replayed(_)
+        ));
+        let settled = db
+            .settle_managed_project_request_classified(
+                "managed",
+                "p",
+                &expected,
+                &paused_intent(&intent),
+                |_| Ok(intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        let PausedProjectSettlement::Accepted(product) = settled else {
+            panic!("expected acceptance")
+        };
+        let replay = db
+            .settle_managed_project_request_classified(
+                "managed",
+                "p",
+                &expected,
+                &paused_intent(&intent),
+                |_| Ok(intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(replay, PausedProjectSettlement::Accepted(id) if id == product));
+        sqlx::query("INSERT INTO product_conversations (id, kind, ordinary_lifecycle) VALUES (?1, 'ordinary', 'open')")
+            .bind(&product).execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE product_creation_jobs SET status='delivery_failed', published_product_id=?1, published_conversation_id='managed-fixture-transcript' WHERE request_id='managed'")
+            .bind(&product).execute(db.pool()).await.unwrap();
+        sqlx::query("DELETE FROM product_conversations WHERE id=?1")
+            .bind(&product)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM product_creation_retired_images WHERE request_id='managed'), (SELECT COUNT(*) FROM product_creation_job_images WHERE request_id='managed'), (SELECT COUNT(*) FROM product_creation_image_replay_identity WHERE request_id='managed')")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(counts, (1, 0, 2));
+        assert!(matches!(
+            db.accept_managed_project_member_classified(
+                "corrupt-images",
+                "p",
+                &expected,
+                Some(&capture),
+                |_| Ok(intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        sqlx::query("DELETE FROM product_creation_job_images WHERE request_id='corrupt-images'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db
+            .settle_managed_project_request_classified(
+                "corrupt-images",
+                "p",
+                &expected,
+                &paused_intent(&intent),
+                |_| Ok(intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .is_err());
+        let retired_first = db
+            .accept_managed_project_member_classified(
+                "retired-first",
+                "p",
+                &expected,
+                Some(&capture),
+                |_| Ok(intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        let ProductCreationAcceptOutcome::Accepted(retired_job) = retired_first else {
+            panic!("expected acceptance")
+        };
+        let retired_product = retired_job.product_conversation_id.as_str().to_owned();
+        sqlx::query("INSERT INTO product_conversations (id, kind, ordinary_lifecycle) VALUES (?1, 'ordinary', 'open')")
+            .bind(&retired_product).execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE product_creation_jobs SET status='delivery_failed', published_product_id=?1, published_conversation_id='retired-fixture-transcript' WHERE request_id='retired-first'")
+            .bind(&retired_product).execute(db.pool()).await.unwrap();
+        sqlx::query("DELETE FROM product_conversations WHERE id=?1")
+            .bind(&retired_product)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM product_creation_retired_images WHERE request_id='retired-first'), (SELECT COUNT(*) FROM product_creation_job_images WHERE request_id='retired-first'), (SELECT COUNT(*) FROM product_creation_image_replay_identity WHERE request_id='retired-first')")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(counts, (1, 0, 2));
+        for _ in 0..2 {
+            assert!(matches!(db.settle_managed_project_request_classified(
+                "retired-first", "p", &expected, &paused_intent(&intent), |_| Ok(intent.clone()),
+            ).await.established().unwrap().unwrap(), PausedProjectSettlement::Accepted(id) if id == retired_product));
+        }
+        let mut reordered_retired = intent.clone();
+        reordered_retired.images.reverse();
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "retired-first",
+                "p",
+                &expected,
+                &paused_intent(&reordered_retired),
+                |_| Ok(reordered_retired.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        let mut changed_retired = intent.clone();
+        changed_retired.images[0].data = "Zm9v".into();
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "retired-first",
+                "p",
+                &expected,
+                &paused_intent(&changed_retired),
+                |_| Ok(changed_retired.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        let retired_image_replay = db
+            .settle_managed_project_request_classified(
+                "managed",
+                "p",
+                &expected,
+                &paused_intent(&intent),
+                |_| Ok(intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(retired_image_replay, PausedProjectSettlement::Accepted(id) if id == product)
+        );
+        let mut changed_image = intent.clone();
+        changed_image.images[0].data.push_str("-changed");
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "managed",
+                "p",
+                &expected,
+                &paused_intent(&changed_image),
+                |_| Ok(changed_image.clone())
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "managed",
+                "p",
+                &changed,
+                &paused_intent(&intent),
+                |_| Ok(intent.clone())
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
         ));
         sqlx::query("UPDATE named_project_roots SET location = location || '-changed' WHERE project_id = 'p' AND ordinal = 1").execute(db.pool()).await.unwrap();
         assert!(matches!(
@@ -10864,6 +12093,83 @@ mod product_creation_tests {
             .unwrap(),
             ProductCreationAcceptOutcome::Conflict
         ));
+        // Deletion before the first settlement retains only a request-ID fence.
+        sqlx::query("DELETE FROM product_creation_jobs WHERE request_id='mismatch'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "mismatch",
+                "p",
+                &expected,
+                &paused_intent(&intent),
+                |_| panic!("deleted request must not be resolved"),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        assert!(matches!(
+            db.accept_managed_project_member_classified("mismatch", "p", &expected, None, |_| Ok(
+                intent.clone()
+            ),)
+                .await
+                .established()
+                .unwrap()
+                .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
+        sqlx::query("DELETE FROM product_creation_jobs WHERE request_id='managed'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let deleted_job_replay = db
+            .settle_managed_project_request_classified(
+                "managed",
+                "p",
+                &expected,
+                &paused_intent(&intent),
+                |_| panic!("accepted settlement replay must use its durable receipt"),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            deleted_job_replay,
+            PausedProjectSettlement::Conflict
+        ));
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "managed",
+                "p",
+                &expected,
+                &paused_intent(&other),
+                |_| panic!("fingerprint mismatch must not resolve the deleted job"),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
+        ));
+        assert!(
+            sqlx::query("INSERT INTO product_creation_jobs(request_id) VALUES ('managed')")
+                .execute(db.pool())
+                .await
+                .is_err()
+        );
+        assert!(sqlx::query("INSERT INTO project_paused_settlements(request_id,outcome,intent_fingerprint) VALUES ('invalid-accepted','accepted','fingerprint')")
+            .execute(db.pool())
+            .await
+            .is_err());
+        assert!(sqlx::query("INSERT INTO project_paused_settlements(request_id,outcome,successor_request_id,accepted_product_conversation_id,intent_fingerprint) VALUES ('invalid-successor','successor','next','product','fingerprint')")
+            .execute(db.pool())
+            .await
+            .is_err());
     }
 
     #[cfg(unix)]

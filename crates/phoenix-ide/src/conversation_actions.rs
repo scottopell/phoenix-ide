@@ -546,14 +546,30 @@ pub(crate) async fn accept_managed_project_member(
         new: Ok(req.cwd.clone()),
         replay: Ok(req.cwd.clone()),
     };
+    let images = requested_images(req);
+    let submitted = phoenix_db::PausedProjectIntent {
+        cwd: &req.cwd,
+        objective: &req.objective,
+        model: req.model.as_deref(),
+        effort: req
+            .effort
+            .map(phoenix_core::domain::llm_types::ModelEffort::as_wire_name),
+        llm_language: req
+            .llm_language
+            .map(phoenix_core::llm_language::LlmLanguage::as_str),
+        access_plan: req.access_plan.as_deref(),
+        workspace: req.workspace.as_str(),
+        images: &images,
+    };
     let authority = LocalAuthorityPass::new(owner);
     let result = runtime
         .db()
-        .accept_managed_project_member_classified(
+        .accept_managed_project_member_with_submission_classified(
             &req.request_id,
             project_id,
             expected_roots,
             capture,
+            Some(&submitted),
             |resolution| {
                 resolve_intent(
                     runtime,
@@ -572,6 +588,109 @@ pub(crate) async fn accept_managed_project_member(
         local_authority_unclassified,
     )?;
     finish_create_acceptance(runtime, outcome)
+}
+
+#[cfg(unix)]
+pub(crate) async fn bind_managed_project_successor(
+    runtime: &RuntimeManager,
+    project_id: &str,
+    req: &CreateProductConversationRequest,
+    expected_roots: &[(String, String)],
+) -> Result<phoenix_db::ProjectSubmissionBinding, AppError> {
+    uuid::Uuid::parse_str(&req.request_id)
+        .map_err(|_| AppError::BadRequest("request_id must be a UUID".into()))?;
+    let owner = runtime.acquire_local_authority_pass().map_err(|()| {
+        AppError::Internal("runtime admission closed after fatal local authority loss".into())
+    })?;
+    let images = requested_images(req);
+    let submitted = phoenix_db::PausedProjectIntent {
+        cwd: &req.cwd,
+        objective: &req.objective,
+        model: req.model.as_deref(),
+        effort: req
+            .effort
+            .map(phoenix_core::domain::llm_types::ModelEffort::as_wire_name),
+        llm_language: req
+            .llm_language
+            .map(phoenix_core::llm_language::LlmLanguage::as_str),
+        access_plan: req.access_plan.as_deref(),
+        workspace: req.workspace.as_str(),
+        images: &images,
+    };
+    let authority = LocalAuthorityPass::new(owner);
+    let result = runtime
+        .db()
+        .bind_project_successor_submission_classified(
+            &req.request_id,
+            project_id,
+            expected_roots,
+            &submitted,
+        )
+        .await;
+    authority.complete(
+        result,
+        product_creation_db_to_app,
+        local_authority_unclassified,
+    )
+}
+
+#[cfg(unix)]
+pub(crate) async fn settle_managed_project_request(
+    runtime: &RuntimeManager,
+    project_id: &str,
+    req: &CreateProductConversationRequest,
+    expected_roots: &[(String, String)],
+) -> Result<phoenix_db::PausedProjectSettlement, AppError> {
+    uuid::Uuid::parse_str(&req.request_id)
+        .map_err(|_| AppError::BadRequest("request_id must be a UUID".into()))?;
+    let owner = runtime.acquire_local_authority_pass().map_err(|()| {
+        AppError::Internal("runtime admission closed after fatal local authority loss".into())
+    })?;
+    let instance_id = runtime.db().instance_id().await.map_err(db_to_app)?;
+    let preparation = CreationCwdPreparation {
+        new: Ok(req.cwd.clone()),
+        replay: Ok(req.cwd.clone()),
+    };
+    let images = requested_images(req);
+    let submitted = phoenix_db::PausedProjectIntent {
+        cwd: &req.cwd,
+        objective: &req.objective,
+        model: req.model.as_deref(),
+        effort: req
+            .effort
+            .map(phoenix_core::domain::llm_types::ModelEffort::as_wire_name),
+        llm_language: req
+            .llm_language
+            .map(phoenix_core::llm_language::LlmLanguage::as_str),
+        access_plan: req.access_plan.as_deref(),
+        workspace: req.workspace.as_str(),
+        images: &images,
+    };
+    let authority = LocalAuthorityPass::new(owner);
+    let result = runtime
+        .db()
+        .settle_managed_project_request_classified(
+            &req.request_id,
+            project_id,
+            expected_roots,
+            &submitted,
+            |resolution| {
+                resolve_intent(
+                    runtime,
+                    req,
+                    &CreateSource::UserApi,
+                    instance_id,
+                    resolution,
+                    &preparation,
+                )
+            },
+        )
+        .await;
+    authority.complete(
+        result,
+        product_creation_db_to_app,
+        local_authority_unclassified,
+    )
 }
 
 struct CreationCwdPreparation {

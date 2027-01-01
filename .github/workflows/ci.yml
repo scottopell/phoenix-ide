@@ -447,7 +447,7 @@ jobs:
         run: ./dev.py check --lanes rust --rust-phase ${{ matrix.phase }} ${{ matrix.partition && format('--rust-partition {0}', matrix.partition) || '' }} --profile-work --profile-work-dir "$RUST_EVIDENCE_DIR/check"
       - name: Qualify Project blueprint and MCP first sign-in in Chromium
         if: ${{ matrix.partition == '1/4' }}
-        timeout-minutes: 18
+        timeout-minutes: 35
         run: |
           cd ui && pnpm build && cd ..
           export PHOENIX_PROJECT_BROWSER_QUALIFY=1 PHOENIX_MCP_BROWSER_QUALIFY=1
@@ -458,6 +458,8 @@ jobs:
             cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E 'test(managed_project_real_browser_first_response)' --no-tests=fail --no-capture
           timeout --signal=TERM --kill-after=10s 420s env PHOENIX_MANAGED_PROJECTS=1 PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY=1 \
             cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E 'test(managed_single_project_real_browser)' --no-tests=fail --no-capture
+          timeout --signal=TERM --kill-after=10s 660s env PHOENIX_MANAGED_PROJECTS=1 PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY=1 \
+            cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E 'test(paused_project_settlement_real_browser)' --no-tests=fail --no-capture
       - name: Upload Rust evidence
         if: always()
         timeout-minutes: 2
