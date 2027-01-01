@@ -1,0 +1,212 @@
+name: Projects macOS browser and restart (1832)
+on:
+  push:
+    branches: [qualification/projects-mac-1832-a9a4029cbe]
+permissions:
+  contents: read
+jobs:
+  journey:
+    if: >-
+      github.repository_id == '1152151096' && github.actor_id == '996472' &&
+      github.event.created && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+      SOURCE: 2bc9c8302ed542857bd19cfe4a42c48868902db3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 2bc9c8302ed542857bd19cfe4a42c48868902db3
+          persist-credentials: false
+      - name: Verify public PR source and native tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          cmake --version
+          git show -s --format='%H %T' HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = db869665001c288cc1e08e814686e292195d519e
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/heads/main | cut -f1)" = "36647b9935645553ef28a7c86bd0838777e7eeb9"
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1832/head | cut -f1)" = "a9a4029cbea74fcc1f5ee78a6afd138e876fee15"
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1832/merge | cut -f1)" = "2bc9c8302ed542857bd19cfe4a42c48868902db3"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          rustc +1.95.0 -Vv
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+        with:
+          package_json_file: ui/package.json
+      - name: Build the reviewed UI and install matching Chromium
+        working-directory: ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install chromium
+          pnpm build
+      - name: Build the exact test library without shared caches
+        run: |
+          git diff --exit-code HEAD --
+          cargo +1.95.0 test --locked -p phoenix_ide -p phoenix-tools -p phoenix-db --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/built.jsonl"
+          git diff --exit-code HEAD --
+      - name: Require enabled Chromium, cold reopen and separate fresh recovery
+        timeout-minutes: 18
+        env:
+          PHOENIX_MANAGED_PROJECTS: '1'
+          PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/heads/main | cut -f1)" = "36647b9935645553ef28a7c86bd0838777e7eeb9"
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1832/head | cut -f1)" = "a9a4029cbea74fcc1f5ee78a6afd138e876fee15"
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1832/merge | cut -f1)" = "2bc9c8302ed542857bd19cfe4a42c48868902db3"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          with (root/'built.jsonl').open() as f:
+              bins = [a['executable'] for a in map(json.loads, f) if a.get('executable') and a['target']['name'] == 'phoenix_ide' and 'lib' in a['target']['kind'] and a['profile']['test']]
+          binary, = bins
+          def digest():
+              with open(binary, 'rb') as f:
+                  h = hashlib.sha256()
+                  for block in iter(lambda: f.read(1048576), b''):
+                      h.update(block)
+                  return h.hexdigest()
+          sha = digest()
+          print('libtest sha256:', sha, flush=True)
+          with (root/'built.jsonl').open() as f:
+              db, = [a['executable'] for a in map(json.loads, f) if a.get('executable') and a['target']['name'] == 'phoenix_db' and 'lib' in a['target']['kind'] and a['profile']['test']]
+          os.environ.pop('PHOENIX_MANAGED_UNAVAILABLE_CHILD', None)
+          os.environ.pop('PHOENIX_INTERRUPTED_SUPPLIED_CHILD', None)
+          os.environ['PHOENIX_SUPPLIED_PROJECT_MAC_QUALIFICATION'] = '1'
+          for exe, case, count in (
+              (db, 'product_creation::workspace_preparation::mac_home::tests::supplied_single_checkout_custody_uses_pinned_home_authority', 1),
+              (db, 'product_creation::workspace_preparation::mac_home::tests::supplied_composition_reopen_checks_home_roots_and_links', 1),
+              (db, 'product_creation::product_creation_tests::migration_227_preserves_interrupted_pin_and_published_conversation', 1),
+              (db, 'product_creation::product_creation_tests::migration_241_reserves_existing_pending_managed_attempts', 1),
+              (binary, 'runtime::creation_worker::product_creation_delivery_replay_tests::legacy_identityless_pin_is_not_adopted_after_upgrade', 1),
+              (binary, 'api::handlers::project_blueprint_browser_fixture::existing_worker_managed_shared_settlement_replay_and_reopen', 1),
+              (binary, 'api::handlers::project_blueprint_browser_fixture::existing_worker_multiroot_managed_shared_cold_followup', 1),
+              (binary, 'api::handlers::project_blueprint_browser_fixture::existing_worker_qualification_shared_process', 1),
+              (db, 'workflow::direct_turn::managed_file_effect_tests::selected_checkout_admission_rejects_mismatches_and_cross_selector_replay', 1),
+              (db, 'workflow::direct_turn::managed_file_effect_tests::selected_checkout_edit_rejects_mismatch_shared_and_cross_selector_replay', 1),
+              (db, 'workflow::direct_turn::managed_file_effect_tests::admission_requires_exact_current_turn_attempt_and_checkout', 1),
+              (db, 'workflow::direct_turn::managed_file_effect_tests::admitted_effect_fences_replay_until_definite_refusal', 1),
+              (db, 'workflow::direct_turn::managed_file_effect_tests::durable_admission_survives_turn_cancellation_and_attempt_reclaim', 1),
+              (db, 'workflow::direct_turn::managed_file_effect_tests::lost_write_acknowledgements_are_unclassified_and_do_not_enable_replay', 1),
+              (db, 'workflow::direct_turn::managed_file_effect_tests::edit_and_create_exclude_each_other_until_definite_settlement', 1),
+              (db, 'workflow::direct_turn::managed_file_effect_tests::uncertain_edit_custody_fences_and_remains_discoverable_after_reopen', 1),
+              (db, 'workflow::direct_turn::managed_file_effect_tests::definitive_edit_refusal_allows_new_effect_and_checks_workspace', 1),
+              (db, 'workflow::direct_turn::managed_file_effect_tests::settled_effect_cannot_replay_as_other_tool_kind', 1),
+              (db, 'named_project_blueprints::tests::compare_archive_refuses_same_name_changed_roots', 1),
+              (binary, 'api::handlers::managed_projects::tests::invalid_project_name_is_an_input_error', 1),
+              (db, 'named_project_blueprints::tests::compare_replace_refuses_stale_and_archived_snapshots', 1),
+              (binary, 'api::handlers::managed_projects::tests::recovery_page_shows_newest_fence_and_paginates_older_records', 1),
+              (db, 'product_creation::product_creation_tests::managed_member_admission_is_atomic_and_distinct_from_unbound_jobs', 1),
+              (db, 'migrations::tests::single_checkout_migration_upgrades_and_reopens_populated_database', 1),
+              (db, 'product_creation::product_creation_tests::single_checkout_upgrade_preserves_existing_multiroot_capture_on_reopen', 1),
+              (db, 'product_creation::product_creation_tests::single_checkout_capture_rejects_missing_and_tampered_roots', 1),
+              (db, 'product_creation::product_creation_tests::multiroot_staged_custody_retains_inputs_without_runnable_binding', 1),
+              (binary, 'api::handlers::managed_projects::tests::unavailable_placement_rejects_before_acceptance', 2),
+              (binary, 'api::handlers::managed_projects::tests::empty_remaining_checkout_is_missing_but_other_invalid_roots_are_not', 1),
+              (binary, 'runtime::traits::managed_checkout_selection_rejects_shared_and_colliding_basenames', 1),
+              (db, 'product_creation::workspace_preparation::supplied::supplied_name_tests::supplied_checkout_names_refuse_collisions_with_any_root', 1),
+              (binary, 'runtime::creation_worker::product_creation_delivery_replay_tests::interrupted_supplied_preparation_fails_closed_after_reclaim', 2),
+          ):
+              sel = subprocess.run([exe, '--exact', case, '--nocapture'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=135)
+              print(sel.stdout, flush=True)
+              sel.check_returncode()
+              if 'SKIP: set PHOENIX_SUPPLIED_PROJECT_MAC_QUALIFICATION' in sel.stdout:
+                  sys.exit('Mac supplied recovery was skipped')
+              if sel.stdout.splitlines().count('test '+case+' ... ok') != count:
+                  sys.exit('missing named managed Project proof: '+case)
+          test = 'api::handlers::project_blueprint_browser_fixture::managed_project_real_browser_first_response'
+          for key in ('PHOENIX_EDIT_JOURNEY_PROCESS', 'PHOENIX_EDIT_JOURNEY_ROOT'):
+              os.environ.pop(key, None)
+          p = subprocess.run([binary, '--exact', test, '--nocapture'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=420, text=True)
+          print(p.stdout, flush=True)
+          p.check_returncode()
+          markers = [line for line in p.stdout.splitlines() if line.startswith('managed journey: ')]
+          expected = ['initialize repositories', 'open database', 'start creation worker', 'start direct-turn worker', 'launch browser', 'first response received', 'await settled first turn', 'evict and restart runtime', 'resume browser after cold restart', 'reordered member opened and workspace verified', 'verified, stopping servers', 'fresh-process acceptance, captured roots and workspace verified']
+          if markers != ['managed journey: '+s for s in expected] or p.stdout.splitlines().count('test '+test+' ... ok') != 3 or sha != digest():
+              sys.exit('missing or inconsistent journey evidence')
+          test = 'api::handlers::project_blueprint_browser_fixture::managed_single_project_real_browser'
+          p = subprocess.run([binary, '--exact', test, '--nocapture'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=420, text=True)
+          print(p.stdout, flush=True)
+          p.check_returncode()
+          lines_to_check=p.stdout.splitlines()
+          supplied=[]
+          for raw in lines_to_check:
+           if raw.startswith('{') and '"phase"' in raw and '"supplied-' in raw:
+            item=json.loads(raw)
+            if str(item.get('phase','')).startswith('supplied-'): supplied.append(item)
+          assert [(a['phase'],a['shape']) for a in supplied]==[(f'supplied-{phase}',i) for i in (1,2) for phase in ('first-response','restarted-tools')],supplied
+          for k in ('requestId','productId'):
+           values=[r[k] for r in supplied[::2]]
+           assert all(values) and len(set(values))==2
+          print('Supplied one and two checkout browser receipts: distinct first requests and products + restarted tools',flush=True)
+          proof = [json.loads(line) for line in p.stdout.splitlines() if line.startswith('{') and '"single-' in line and '"phase"' in line]
+          if [r['phase'] for r in proof] != ['single-paused-reloaded','single-created','single-disposable-member','single-project-edited-archived']:
+              sys.exit('missing managed lifecycle receipts')
+          a,b,m,w = proof
+          ids = [b['first']['request_id'],b['second']['request_id'],m['requestId']]
+          if not (all(ids) and len(set(ids)) == 3 and m['projectId'] and m['productId'] and a['requestId']==ids[0] and w['oldRequest']==ids[1] and w['newRequest']==ids[2]):
+              sys.exit('inconsistent managed lifecycle identities')
+          if b['identicalRetry'] is not True or b['twoLaunches'] is not True or not all(w[k] is True for k in ('staleEditRefused','explicitReview','secondStaleRefused','replayAccepted','archivedRefused','historyRetained')):
+              sys.exit('missing lifecycle or stale controls')
+          if p.stdout.splitlines().count('test '+test+' ... ok') != 1 or sha != digest():
+              sys.exit('wrong single managed pass count or binary changed')
+          PY
+          git diff --exit-code HEAD --
+      - name: Verify all 18 Mac edit cases on one test binary
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          with (root/'built.jsonl').open() as f:
+              binary, = [a['executable'] for a in map(json.loads, f) if a.get('executable') and a['target']['name'] == 'phoenix_tools' and 'lib' in a['target']['kind'] and a['profile']['test']]
+          def digest():
+              h = hashlib.sha256()
+              with open(binary,'rb') as f:
+                  for block in iter(lambda:f.read(1048576), b''):
+                      h.update(block)
+              return h.hexdigest()
+          sha = digest()
+          print('tools sha256:',sha,flush=True)
+          prefix = 'managed_project_files::edit::tests::'
+          names = """
+          observation_pin_rejects_fifo_substitution_and_cleans_up
+          observation_pin_cleanup_failure_reports_possible_residue
+          observation_rejects_special_entry_substituted_before_pin
+          crossing_fifo_is_retained_with_uncertain_identity
+          missing_or_replaced_retained_leaf_is_uncertain
+          stale_before_exchange_refuses_without_touching_target
+          read_only_target_is_refused_without_staging
+          darwin_xattr_names_allow_only_provenance
+          extended_attributes_are_refused_without_staging
+          foreign_owner_and_special_modes_are_unsupported
+          tightens_normal_git_file_modes_to_owner_only
+          custody_directory_with_group_access_is_refused
+          crossing_replacement_preserves_displaced_and_proposal
+          crossing_symlink_is_retained_without_following_it
+          substituted_workspace_before_or_after_exchange_never_advertises_replacement
+          existing_staging_name_is_uncertain_and_preserved
+          crossing_owner_mode_change_is_conflict
+          retained_inode_accepts_late_writes_through_original_descriptor
+          """.split()
+          p = subprocess.run([binary, prefix, '--test-threads=1'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+          print(p.stdout,flush=True)
+          p.check_returncode()
+          actual = sorted(line for line in p.stdout.splitlines() if line.startswith('test '+prefix))
+          if actual != sorted('test '+prefix+n+' ... ok' for n in names) or len(actual) != 18 or digest() != sha:
+              sys.exit('unexpected edit inventory or binary')
+          PY
+          git diff --exit-code HEAD --
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/heads/main | cut -f1)" = "36647b9935645553ef28a7c86bd0838777e7eeb9"
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1832/head | cut -f1)" = "a9a4029cbea74fcc1f5ee78a6afd138e876fee15"
+          test "$(git ls-remote https://github.com/scottopell/phoenix-ide.git refs/pull/1832/merge | cut -f1)" = "2bc9c8302ed542857bd19cfe4a42c48868902db3"
