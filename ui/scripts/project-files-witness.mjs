@@ -70,6 +70,34 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
         }
       }
       assert.equal(await region.getByText('.git', { exact: true }).count(), 0);
+      // Change only the transport of the next scoped file read. The real
+      // server rejects it, so this also exercises the UI's handling of 404.
+      const deniedRead = url => url.origin === endpoint.origin && url.pathname === endpoint.pathname
+        && url.searchParams.get('path') === `${basename(proof)}/note.txt`
+        && url.searchParams.get('text') === 'true';
+      const genericReads = [];
+      const observeGenericRead = request => {
+        if (new URL(request.url()).pathname.startsWith('/api/files/')) genericReads.push(request.url());
+      };
+      tab.on('request', observeGenericRead);
+      const forwardedRead = async route => route.continue({
+        headers: { ...route.request().headers(), 'x-forwarded-for': '192.0.2.1' },
+      });
+      await tab.route(deniedRead, forwardedRead);
+      try {
+        const [denial] = await Promise.all([
+          tab.waitForResponse(response => deniedRead(new URL(response.url()))),
+          region.getByRole('button', { name: 'note.txt', exact: true }).click(),
+        ]);
+        assert.equal(denial.status(), 404);
+        await region.getByText(/Project files unavailable/).waitFor();
+        assert.equal(await region.locator('summary, button, pre').count(), 0);
+        assert.deepEqual(genericReads, []);
+      } finally {
+        await tab.unroute(deniedRead, forwardedRead);
+        tab.off('request', observeGenericRead);
+      }
+      console.error(`Project browser witness: ${viewport.width < 1024 ? 'mobile' : 'desktop'} nested read, ${shared ? 'live shared read, ' : ''}denial clears cached tree and preview`);
     }
     assert.equal((await context.request.get(new URL('/api/files/list', endpoint).href, { params: { path: ordinaryPath } })).status(), 404);
     for (const [path, status] of [['../private-sentinel', 400], ['.git', 400], [`${basename(proof)}/outside-link/private-sentinel`, 404]]) {
