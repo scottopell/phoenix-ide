@@ -7,6 +7,9 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod inspect;
+
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]

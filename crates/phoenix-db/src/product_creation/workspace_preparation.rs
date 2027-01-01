@@ -885,6 +885,15 @@ impl Database {
         Ok(())
     }
 
+    /// The configured composition and effect-custody namespace, not workspace authority.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[must_use]
+    pub fn project_custody_parent(&self) -> Option<&std::path::Path> {
+        self.external_composition_parent
+            .as_ref()
+            .map(|parent| parent.path.as_path())
+    }
+
     #[must_use]
     pub fn managed_project_parent_available(&self) -> bool {
         self.external_composition_parent

@@ -74,7 +74,11 @@ WHEN a managed Project turn accesses a file using its scoped managed-file capabi
 
 ### REQ-PROJ-066: Explicit managed checkout selection
 
-WHEN an ordinary managed Project turn reads, creates or edits a root-level file, THE SYSTEM SHALL require the exact source-directory basename of a checkout captured in the published member mapping and SHALL expose the uniquely selectable checkout names to the turn. IF the name is missing, unknown, shared, or collides with any captured root basename, THEN THE SYSTEM SHALL refuse without selecting another root or admitting a file effect. THE SYSTEM SHALL bind admission to the selected checkout and its verified physical identity. Recovery SHALL identify the recorded historical checkout as unverified evidence without replaying or retargeting an effect.
+WHEN an ordinary Project turn reads or lists checkout contents, or uses the scoped root-level create or edit tool, THE SYSTEM SHALL require the exact source-directory basename of a checkout captured in the published member mapping and SHALL expose the uniquely selectable checkout names to the turn. IF the name is missing, unknown, shared, or collides with any captured root basename, THEN THE SYSTEM SHALL refuse without selecting another root or admitting a file effect. THE SYSTEM SHALL bind admission to the selected checkout and its verified physical identity. Recovery SHALL identify the recorded historical checkout as unverified evidence without replaying or retargeting an effect.
+
+### REQ-PROJ-071: Confined checkout inspection
+
+WHEN an ordinary Project turn on Linux or macOS with verified kernel confinement capabilities lists a directory or reads nested UTF-8 text, THE SYSTEM SHALL confine the operation to a relative path in the explicitly selected managed or supplied Git checkout, including after reopening the published member. Listing SHALL be nonrecursive and both scan work and output SHALL be bounded. THE SYSTEM SHALL refuse traversal, links, unsupported file types, shared roots, Phoenix private data and log locations, recorded Project Git administrative locations, and effect custody. THE SYSTEM SHALL discard results if the verified member, checkout mapping, or turn authority no longer holds. On hosts without those capabilities, THE SYSTEM SHALL NOT advertise or perform listing or nested reads; the existing root-level read remains available under its existing authority. Inspection SHALL NOT change files, Git state, or write authority.
 
 ### REQ-PROJ-063: No-clobber creation
 

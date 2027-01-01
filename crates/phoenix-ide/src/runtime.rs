@@ -1057,6 +1057,8 @@ pub struct RuntimeManager {
     platform: PlatformCapability,
     browser_sessions: Arc<BrowserSessionManager>,
     runtime_home: PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    project_inspection_env: phoenix_core::runtime_env::PhoenixRuntimeEnvironment,
     /// Per-process bash handle registry. Shared by every conversation's
     /// `ToolContext`; each `ResourceScopeKey` gets its own `WorkScopeHandles`
     /// table inside, so a continuation chain on one worktree shares one
@@ -3394,6 +3396,8 @@ impl RuntimeManager {
                 runtime_env,
             ),
             runtime_home: runtime_env.home().to_path_buf(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            project_inspection_env: runtime_env.clone(),
             bash_handles,
             work_scope_load,
             tmux_registry: Arc::new(TmuxRegistry::with_lifecycle_sink(Some(tmux_lifecycle_tx))),
