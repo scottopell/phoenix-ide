@@ -597,6 +597,7 @@ pub enum ProductCreationPublicationRead {
 
 #[derive(Debug)]
 pub struct PublicProductCreationStatusRead {
+    pub has_supplied_preparation: bool,
     pub job: ProductCreationJobRecord,
     pub publication: Option<ProductCreationPublicationRead>,
 }
@@ -1394,8 +1395,18 @@ impl Database {
             return Ok(None);
         }
         let publication = Self::product_creation_publication_on(&mut tx, &job).await?;
+        let has_supplied_preparation: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM project_supplied_preparations WHERE request_id = ?1)",
+        )
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.rollback().await?;
-        Ok(Some(PublicProductCreationStatusRead { job, publication }))
+        Ok(Some(PublicProductCreationStatusRead {
+            job,
+            publication,
+            has_supplied_preparation,
+        }))
     }
 
     async fn product_creation_publication_on(

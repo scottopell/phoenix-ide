@@ -681,9 +681,11 @@ describe('exact-request creation observation', () => {
     await prepareCreation(hook);
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     act(() => hook.result.current.startOverFromCreation('request-1', {
-      cwd: '/original-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
+      cwd: '/original-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null, workspace: 'use_this_checkout',
     }));
     await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('Retry objective');
+    expect(hook.result.current.workspace).toBe('managed_worktree');
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
     expect(hook.result.current.canSend).toBe(false);
     await act(async () => { await hook.result.current.handleSend(); });
@@ -703,7 +705,7 @@ describe('exact-request creation observation', () => {
     expect(readManagedRecoveryDraft()?.requestId).toBe('request-1');
     act(() => reloaded.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: '/second', shared_folder: '/shared' }));
     await act(async () => { await reloaded.result.current.handleSend(); });
-    expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/selected-checkout' }), 'selected-project', [['git_checkout', '/selected-checkout'], ['git_checkout', '/second'], ['directory', '/shared']]);
+    expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/selected-checkout', objective: 'Retry objective' }), 'selected-project', [['git_checkout', '/selected-checkout'], ['git_checkout', '/second'], ['directory', '/shared']]);
   });
 
   it('submits the captured single-checkout recipe without dummy roots', async () => {

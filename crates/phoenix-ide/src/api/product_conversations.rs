@@ -1115,7 +1115,7 @@ fn decode_recovery_cursor(cursor: &str) -> Result<(i64, String), AppError> {
     Ok((updated_at, request_id.to_string()))
 }
 
-fn creation_allowed_actions_for_job(
+pub(super) fn creation_allowed_actions_for_job(
     status: &str,
     delivery_retryable: bool,
     has_supplied_preparation: bool,

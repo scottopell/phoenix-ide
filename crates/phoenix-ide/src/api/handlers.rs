@@ -2701,13 +2701,20 @@ async fn get_product_conversation_creation(
     } else {
         false
     };
-    product_creation_status_response(job, delivery_retryable, route).map(Json)
+    product_creation_status_response(
+        job,
+        delivery_retryable,
+        route,
+        read.has_supplied_preparation,
+    )
+    .map(Json)
 }
 
 pub(crate) fn product_creation_status_response(
     job: crate::db::ProductCreationJobRecord,
     delivery_retryable: bool,
     canonical_route: Option<String>,
+    has_supplied_preparation: bool,
 ) -> Result<super::types::ProductConversationCreationStatusResponse, AppError> {
     use super::types::{
         ProductConversationCreationFailureStatus as Failure,
@@ -2735,9 +2742,10 @@ pub(crate) fn product_creation_status_response(
                 .retry_at
                 .or(job.delivery_retry_at)
                 .map(|at| at.to_rfc3339()),
-            allowed_actions: super::product_conversations::creation_allowed_actions(
+            allowed_actions: super::product_conversations::creation_allowed_actions_for_job(
                 &job.status,
                 delivery_retryable,
+                has_supplied_preparation,
             ),
         });
     }
@@ -2762,8 +2770,11 @@ pub(crate) fn product_creation_status_response(
             transcript_row_id,
         });
     }
-    let allowed_actions =
-        super::product_conversations::creation_allowed_actions(&job.status, delivery_retryable);
+    let allowed_actions = super::product_conversations::creation_allowed_actions_for_job(
+        &job.status,
+        delivery_retryable,
+        has_supplied_preparation,
+    );
     if job.status == "cancelled" {
         return Ok(Response::Cancelled {
             request_id: job.request_id,
@@ -3180,8 +3191,18 @@ mod product_creation_acceptance_tests {
                 let mut projected_job = job.clone();
                 projected_job.status = (*status).to_string();
                 projected_job.last_error = Some("provisioning stopped".to_string());
+                let retained = serde_json::to_value(
+                    product_creation_status_response(projected_job.clone(), false, None, true)
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(!retained["allowed_actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|action| action == "delete"));
                 let projected = serde_json::to_value(
-                    product_creation_status_response(projected_job, false, None).unwrap(),
+                    product_creation_status_response(projected_job, false, None, false).unwrap(),
                 )
                 .unwrap();
                 assert_eq!(projected["kind"], kind);
@@ -3211,9 +3232,10 @@ mod product_creation_acceptance_tests {
         }
         let mut retryable = job.clone();
         retryable.status = "delivery_failed".to_string();
-        let projected =
-            serde_json::to_value(product_creation_status_response(retryable, true, None).unwrap())
-                .unwrap();
+        let projected = serde_json::to_value(
+            product_creation_status_response(retryable, true, None, false).unwrap(),
+        )
+        .unwrap();
         assert_eq!(projected["kind"], "failed");
         assert_eq!(projected["status"], "delivery_failed");
         assert_eq!(
@@ -3224,7 +3246,7 @@ mod product_creation_acceptance_tests {
         assert!(projected.get("transcript_row_id").is_none());
         let mut unknown = job;
         unknown.status = "unknown".to_string();
-        assert!(product_creation_status_response(unknown, false, None).is_err());
+        assert!(product_creation_status_response(unknown, false, None, false).is_err());
     }
 
     #[tokio::test]
@@ -3279,9 +3301,10 @@ mod product_creation_acceptance_tests {
             .unwrap();
         let mut cancelled = job.clone();
         cancelled.status = "cancelled".to_string();
-        let recovery =
-            serde_json::to_value(product_creation_status_response(cancelled, false, None).unwrap())
-                .unwrap();
+        let recovery = serde_json::to_value(
+            product_creation_status_response(cancelled, false, None, false).unwrap(),
+        )
+        .unwrap();
         assert_eq!(recovery["kind"], "cancelled");
         assert_eq!(
             recovery["allowed_actions"],
@@ -3290,7 +3313,7 @@ mod product_creation_acceptance_tests {
         assert!(recovery.get("transcript_row_id").is_none());
         let mut published = job;
         published.status = "published".to_string();
-        assert!(product_creation_status_response(published.clone(), false, None).is_err());
+        assert!(product_creation_status_response(published.clone(), false, None, false).is_err());
         published.published_product_id = Some(published.product_conversation_id.clone());
         published.published_conversation_id = Some("canonical-transcript".to_string());
         let ready = serde_json::to_value(
@@ -3298,6 +3321,7 @@ mod product_creation_acceptance_tests {
                 published,
                 false,
                 Some("/c/readable-name".to_string()),
+                false,
             )
             .unwrap(),
         )

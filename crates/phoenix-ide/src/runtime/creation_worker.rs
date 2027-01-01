@@ -8243,6 +8243,12 @@ mod product_creation_delivery_replay_tests {
             let after = sqlx::query_as::<_, (String, i64, Option<String>, Option<i64>)>("SELECT status,claim_generation,last_error,deletion_requested_at_unix_micros FROM product_creation_jobs WHERE request_id=?1")
                 .bind(&request_id).fetch_one(db.pool()).await.unwrap();
             assert_eq!(before, after);
+            let public_status = db
+                .read_public_product_creation_status(&request_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(public_status.has_supplied_preparation);
             assert_eq!(uncertain.exists(), uncertain_exists);
             for root in &source_roots {
                 assert_eq!(
