@@ -89,6 +89,18 @@ fn refused_with<T>(result: io::Result<T>, errno: libc::c_int) -> bool {
     matches!(result, Err(error) if error.raw_os_error() == Some(errno))
 }
 
+fn verify_symlink_refusal(root: &File, link: &CStr, through_link: &CStr) -> io::Result<()> {
+    // fstatat can report the final link itself; traversing it must fail.
+    if !refused_with(constrained(root, link, true, true), libc::ELOOP)
+        || inspect(root, link)?.st_mode & libc::S_IFMT != libc::S_IFLNK
+        || !refused_with(constrained(root, through_link, true, true), libc::ELOOP)
+        || !refused_with(inspect(root, through_link), libc::ELOOP)
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 fn probe() -> io::Result<()> {
     // /var is a system symlink on Darwin. If that witness or the known
     // directory is unavailable, do not advertise inspection.
@@ -98,13 +110,10 @@ fn probe() -> io::Result<()> {
     pin_directory(&private)?;
     let dot = inspect(&private, c".")?;
     let metadata = private.metadata()?;
-    if identity(&dot) != Some((metadata.dev(), metadata.ino()))
-        || !refused_with(constrained(&slash, c"var", true, false), libc::ELOOP)
-        || !refused_with(inspect(&slash, c"var"), libc::ELOOP)
-    {
+    if identity(&dot) != Some((metadata.dev(), metadata.ino())) {
         return Err(denied());
     }
-    Ok(())
+    verify_symlink_refusal(&slash, c"var", c"var/.")
 }
 
 pub(super) fn available() -> bool {
@@ -145,6 +154,28 @@ mod tests {
             .metadata()
             .unwrap();
         assert!(verify_text_descriptor(initial, &actual).is_err());
+
+        std::fs::create_dir(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/lib.rs"), "source").unwrap();
+        std::os::unix::fs::symlink("src", tmp.path().join("alias")).unwrap();
+        verify_symlink_refusal(&root, c"alias", c"alias/.").unwrap();
+        std::os::unix::fs::symlink("src/lib.rs", tmp.path().join("link.rs")).unwrap();
+        let final_link = inspect(&root, c"link.rs").unwrap();
+        assert_eq!(final_link.st_mode & libc::S_IFMT, libc::S_IFLNK);
+        assert!(text_preflight(&final_link, &root_meta, &[]).is_err());
+        assert!(refused_with(
+            constrained(&root, c"link.rs", false, true),
+            libc::ELOOP
+        ));
+        assert!(refused_with(
+            constrained(&root, c"alias/lib.rs", false, true),
+            libc::ELOOP
+        ));
+        assert!(refused_with(inspect(&root, c"alias/lib.rs"), libc::ELOOP));
+        let source = inspect(&root, c"src/lib.rs").unwrap();
+        let key = text_preflight(&source, &root_meta, &[]).unwrap();
+        let source = constrained(&root, c"src/lib.rs", false, true).unwrap();
+        verify_text_descriptor(key, &source.metadata().unwrap()).unwrap();
     }
 
     #[test]
