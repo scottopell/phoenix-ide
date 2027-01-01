@@ -1391,6 +1391,7 @@ describe('exact-request creation observation', () => {
   });
 
   it('retains the durable request if persisting a rejection fails', async () => {
+    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
     apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Admission failed', 400));
     creationStoreMock.storeProductCreationRequest
       .mockImplementationOnce(async (stored: { request: { request_id: string } }) => {
