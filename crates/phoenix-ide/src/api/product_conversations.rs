@@ -1846,6 +1846,18 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn project_admission_guidance_is_returned_as_bad_request() {
+        use axum::response::IntoResponse;
+        let guidance = "Project checkout 1 and shared folder have the same final folder name after following links. Edit the Project to use distinct final folder names, including after following links.";
+        let response =
+            db_to_app(DbError::ProductCreationIntentInvalid(guidance.to_string())).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"], guidance);
+    }
+
+    #[tokio::test]
     async fn user_close_reports_blockers_then_closes_when_cleared() {
         let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
         let conversation = state

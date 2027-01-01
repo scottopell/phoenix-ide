@@ -983,7 +983,8 @@ describe('exact-request creation observation', () => {
     seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
     apiMock.creationRecoveryDestination.mockResolvedValue('managed');
     apiMock.getProductConversationCreation.mockResolvedValue(failed);
-    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Admission failed', status));
+    const guidance = 'Project checkout 1 and shared folder have the same final folder name after following links. Edit the Project to use distinct final folder names, including after following links.';
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError(guidance, status));
     const hook = mountCreation();
     await prepareCreation(hook);
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
@@ -998,6 +999,7 @@ describe('exact-request creation observation', () => {
     await act(async () => { await hook.result.current.handleSend(); });
     expect(storedCreation()).toBeNull();
     expect(hook.result.current.draft).toBe('Edited recovery objective');
+    if (status === 400) expect(hook.result.current.error).toBe(guidance);
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
     expect(readManagedRecoveryDraft()?.text).toBe('Edited recovery objective');
     hook.unmount();
