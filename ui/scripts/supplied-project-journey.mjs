@@ -47,10 +47,10 @@ try {
     assert.deepEqual(payload.expected_roots.map(root => root[1]), second ? [first, second, shared] : [first]);
     const recovery = page.getByRole('status', { name: 'Project restoration recovery' });
     await recovery.getByText('Use these checkouts (shared, not isolated)', { exact: false }).waitFor();
-    for (const root of second ? [first, second, shared] : [first]) await recovery.getByText(root, { exact: false }).waitFor();
+    await recovery.getByText(`Saved roots: ${(second ? [first, second, shared] : [first]).join(' · ')}`, { exact: true }).waitFor();
     await page.reload();
     await recovery.getByText('Use these checkouts (shared, not isolated)', { exact: false }).waitFor();
-    for (const root of second ? [first, second, shared] : [first]) await recovery.getByText(root, { exact: false }).waitFor();
+    await recovery.getByText(`Saved roots: ${(second ? [first, second, shared] : [first]).join(' · ')}`, { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Retry original request' }).waitFor();
   } finally { renameSync(`${first}.unavailable`, first); }
   let resolveLost;
