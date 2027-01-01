@@ -10106,6 +10106,7 @@ struct ManagedJourneyLlm {
     calls: std::sync::atomic::AtomicUsize,
     expected_read: &'static str,
     checkout: Option<String>,
+    supplied: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -10115,6 +10116,7 @@ impl Default for ManagedJourneyLlm {
             calls: std::sync::atomic::AtomicUsize::new(0),
             expected_read: "original content",
             checkout: None,
+            supplied: false,
         }
     }
 }
@@ -10360,7 +10362,11 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             13 => {
                 assert!(results[12].1);
                 assert!(
-                    results[12].2.contains("unknown checkout name"),
+                    results[12].2.contains(if self.supplied {
+                        "unknown supplied checkout"
+                    } else {
+                        "unknown checkout name"
+                    }),
                     "{}",
                     results[12].2
                 );
@@ -10373,9 +10379,11 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             14 => {
                 assert!(results[13].1);
                 assert!(
-                    results[13]
-                        .2
-                        .contains("shared folder is not a managed checkout"),
+                    results[13].2.contains(if self.supplied {
+                        "unknown supplied checkout"
+                    } else {
+                        "shared folder is not a managed checkout"
+                    }),
                     "{}",
                     results[13].2
                 );
@@ -10383,8 +10391,13 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             }
             15 => {
                 assert!(!results[14].1, "{}", results[14].2);
-                assert!(results[14].2.contains("0-managed"));
-                assert!(results[14].2.contains("1-managed"));
+                if self.supplied {
+                    assert!(results[14].2.contains("/first\""), "{}", results[14].2);
+                    assert!(results[14].2.contains("/second\""), "{}", results[14].2);
+                } else {
+                    assert!(results[14].2.contains("0-managed"));
+                    assert!(results[14].2.contains("1-managed"));
+                }
                 return Ok(phoenix_llm::LlmResponse::non_streaming(
                     vec![ContentBlock::Text {
                         text: "Managed follow-up complete; unsafe operations refused.".into(),
@@ -13244,6 +13257,7 @@ async fn supplied_project_browser_journey(two: bool) {
             "original content"
         },
         checkout: (!two).then(|| "first".to_owned()),
+        supplied: true,
         ..Default::default()
     });
     let mut state =
@@ -13389,6 +13403,7 @@ async fn supplied_project_browser_journey(two: bool) {
             "original content"
         },
         checkout: (!two).then(|| "first".to_owned()),
+        supplied: true,
         ..Default::default()
     });
     let mut state =
