@@ -8380,9 +8380,20 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         .await
         .is_err());
     assert!(db
-        .prepare_private_project_followup(&uuid::Uuid::new_v4().to_string(), &request, "followup")
+        .prepare_private_project_followup(&id, &request, "followup")
         .await
         .is_err());
+    let wrong_binding = db
+        .prepare_fixture_managed_project_followup(
+            &uuid::Uuid::new_v4().to_string(),
+            &request,
+            "followup",
+        )
+        .await
+        .unwrap_err();
+    assert!(wrong_binding
+        .to_string()
+        .contains("private Project follow-up binding is invalid"));
     let handle = state
         .runtime
         .private_project_test_handle(&id)
@@ -8515,11 +8526,14 @@ async fn run_existing_worker_managed_shared(multi: bool) {
             ..
         }
     ));
-    sqlx::query("INSERT INTO managed_project_members (request_id, delivery_claim_state) VALUES (?1, 'delivery')")
-        .bind(&request)
-        .execute(reopened_db.pool())
-        .await
-        .unwrap();
+    let enrolled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
+    )
+    .bind(&request)
+    .fetch_one(reopened_db.pool())
+    .await
+    .unwrap();
+    assert!(!enrolled);
     let source_index_before = std::fs::read(source.join(".git/index")).unwrap();
     let sibling_git_index = phoenix_core::git::test_command(&[])
         .args(["rev-parse", "--git-path", "index"])

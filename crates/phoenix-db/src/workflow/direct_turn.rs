@@ -481,6 +481,45 @@ impl crate::Database {
             ),
             _ => return Err(DbError::Serialization("unsupported Project policy".into())),
         };
+        self.prepare_verified_project_followup(
+            conversation_id,
+            request_id,
+            message_id,
+            policy,
+            workspace,
+        )
+        .await
+    }
+
+    #[cfg(all(unix, feature = "test-support"))]
+    pub async fn prepare_fixture_managed_project_followup(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+    ) -> DbResult<PrivateProjectFollowup> {
+        let workspace = self
+            .verify_published_managed_project_workspace(request_id)
+            .await?;
+        self.prepare_verified_project_followup(
+            conversation_id,
+            request_id,
+            message_id,
+            ProjectFollowupPolicy::Managed,
+            workspace,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn prepare_verified_project_followup(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+        policy: ProjectFollowupPolicy,
+        workspace: String,
+    ) -> DbResult<PrivateProjectFollowup> {
         let authority = PrivateProjectFollowup {
             request_id: request_id.to_owned(),
             conversation_id: conversation_id.to_owned(),
