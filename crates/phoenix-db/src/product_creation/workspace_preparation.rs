@@ -360,6 +360,10 @@ impl ExternalCompositionParent {
         ) -> Result<Option<&'static str>, String>,
     ) -> DbResult<std::os::fd::OwnedFd> {
         let _ = (&targets, &relationship);
+        #[cfg(target_os = "macos")]
+        if let Some(home) = &self.home {
+            return home.open(targets);
+        }
         #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
         if let Some(custody) = &self.fixture {
             return custody.open(&self.path, targets, relationship);
