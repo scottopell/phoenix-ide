@@ -400,10 +400,6 @@ function ConversationPageContent({
     cachedPr: conversation?.cached_pr,
   });
   const refreshPrStatus = prStatusHandle.refresh;
-  const activePrIdentity = prStatusHandle.activeSelection?.active_pr
-    ? `${prStatusHandle.activeSelection.active_pr.pr.repo_owner}/${prStatusHandle.activeSelection.active_pr.pr.repo_name}#${prStatusHandle.activeSelection.active_pr.pr.pr_number}`
-    : null;
-
   const observedWorkScopeRef = useRef<string | null>(null);
   useEffect(() => {
     if (!workScopeInventory) return;
@@ -455,12 +451,6 @@ function ConversationPageContent({
   const viewerRestorationSettled = useViewerRestorationSettled();
   const { activeScope } = useFocusScope();
   const slotKind = viewerSlot.slot.kind;
-  const rawDiffPresentation = viewerSlot.slot.kind === 'diff' ? viewerSlot.slot.presentation : null;
-  const rawDiffTarget = viewerSlot.slot.kind === 'diff' ? viewerSlot.slot.target : 'workspace';
-  const diffPresentation = isArchived ? null : rawDiffPresentation;
-  const diffTarget = isArchived ? 'workspace' : rawDiffTarget;
-  const fullscreenDiffOpen = diffPresentation === 'fullscreen';
-  const paneDiffOpen = diffPresentation === 'pane';
   const browserOpen = slotKind === 'browser';
   // Process inspector (specs/process-inspector/, REQ-PINSP-007): a fourth slot
   // kind addressed by (scope_key, handle_id). Rendered alongside the prose /
@@ -470,7 +460,6 @@ function ConversationPageContent({
   const messageSlot = viewerSlot.slot.kind === 'message' ? viewerSlot.slot : null;
   const messageOpen = messageSlot !== null;
   const proseSlot = viewerSlot.slot.kind === 'prose' ? viewerSlot.slot : null;
-  const handleCloseDiff = viewerSlot.close;
   const handleCloseBrowserView = viewerSlot.close;
   const handleCloseInspector = viewerSlot.close;
   const handleCloseMessageViewer = viewerSlot.close;
@@ -2121,7 +2110,6 @@ function ConversationPageContent({
 
   const hasNarrowDesktopViewer = isDesktop && !isWideDesktop && (
     openFileState !== null
-    || (paneDiffOpen && Boolean(conversationId))
     || (browserViewerOpen && Boolean(conversationId))
     || (messageViewerOpen && messageSlot !== null)
   );
@@ -2131,10 +2119,6 @@ function ConversationPageContent({
     isWideDesktop,
     openFileState,
     proseSlot,
-    paneDiffOpen,
-    fullscreenDiffOpen,
-    diffTarget,
-    activePrIdentity,
     browserViewerOpen,
     inspectViewerOpen,
     inspectSlot,
@@ -2144,7 +2128,6 @@ function ConversationPageContent({
     rootDir: fileRootPath ?? undefined,
     writableComposerMounted,
     onCloseFileViewer: handleCloseFileViewer,
-    onCloseDiff: handleCloseDiff,
     onCloseBrowserView: handleCloseBrowserView,
     onCloseInspector: handleCloseInspector,
     onCloseMessageViewer: handleCloseMessageViewer,
@@ -2197,7 +2180,6 @@ function ConversationPageContent({
     && isWideDesktop
     && (
       splitPanePrs !== null
-      || paneDiffOpen
       || browserViewerOpen
       || inspectViewerOpen
       || (messageViewerOpen && messageSlot?.presentation === 'pane')
@@ -2812,7 +2794,6 @@ function ConversationPageContent({
           conversationId={conversation.id}
           onClose={() => setShowFileBrowser(false)}
           onFileSelect={handleFileSelect}
-          canOpenWorkspaceDiff={conversation.conv_mode_label === 'Work' || conversation.conv_mode_label === 'Branch' || conversation.conv_mode_label === 'Approved Task'}
         />
       )}
 

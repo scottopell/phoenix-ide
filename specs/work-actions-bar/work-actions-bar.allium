@@ -12,15 +12,14 @@
 --
 -- This is a COMPOSITION spec. It re-derives nothing: PR status and the
 -- auto-fix affordance come from pr-association; terminal-action git semantics
--- come from work-lifecycle; legality comes from bedrock; the diff and browser
--- viewers come from viewer_slot. This spec selects which verb is primary and
--- which verbs are present, given those inputs.
+-- come from work-lifecycle; legality comes from bedrock. This spec selects
+-- which verbs are present and which, if any, is primary.
 --
 -- Includes:
 --   - Bar visibility (Open-lifecycle + Git-capability + execution-phase gate).
 --   - WorkDisposition: the single derived state selecting the primary verb,
 --     total over every open-PR and stuck-with-PR case.
---   - Three-zone layout: REVIEW (View Diff), RESOLVE (push-forward), FINISH
+--   - Action groups: RESOLVE (push-forward), FINISH
 --     (the single terminal verb Close conversation).
 --   - RESOLVE suppression in the error phase.
 --   - Single primary across the whole bar, encoded structurally.
@@ -41,7 +40,7 @@
 --   - Action legality gate: when a terminal action may fire (bedrock
 --     TaskResolved: REQ-BED-029 for terminal-on-resolution, REQ-BED-031 for
 --     context_exhausted disposability).
---   - Diff viewer (viewer_slot REQ-VS-003) and browser viewer (REQ-VS-008)
+--   - Browser viewer (viewer_slot REQ-VS-008)
 --     mechanics; the browser launcher's home (work-scope-ui REQ-WSUI-004).
 --
 -- Dependencies:
@@ -81,11 +80,10 @@ value BarInputs {
 -- The single-primary rule (REQ-WAB-003) is encoded structurally: `primary`
 -- names exactly one slot in the whole bar (or none). It is not possible to
 -- represent two glowing buttons, because `primary` holds one variant. Whether
--- a zone *renders* its verb (review_zone.show_view_diff, resolve_zone.visible,
+-- a zone *renders* its verb (resolve_zone.visible,
 -- finish_zone.show_*) is independent of which single slot glows.
 value BarPresentation {
     disposition: WorkDisposition
-    review_zone: ReviewZone
     resolve_zone: ResolveZone
     finish_zone: FinishZone
     primary: BarPrimary
@@ -93,12 +91,6 @@ value BarPresentation {
     kind: BarPresentationKind
     pr_rail: PrRailPresentation?
     selection_owner: ActivePrSelectionOwner
-}
-
--- The REVIEW zone is always the same: View Diff only. View Browser is NOT a
--- field here (REQ-WAB-006); its absence is structural.
-value ReviewZone {
-    show_view_diff: Boolean
 }
 
 value ResolveZone {
@@ -195,7 +187,7 @@ enum WorkDisposition {
     | ready_to_close_closed_pr -- idle, PR closed unmerged
     | no_pr_clean       -- idle, no PR found, work-change summary clean
     | no_pr_create_pr   -- idle, no PR found, dirty committed work pushed to GitHub remote branch
-    | no_pr_review      -- idle, no PR found, dirty/unknown work state needs diff review
+    | no_pr_review      -- idle, no PR found, dirty/unknown work state needs local review
     | gh_unavailable    -- idle, no PR identity, refresh unavailable
 }
 
@@ -211,12 +203,11 @@ enum ResolveVerb {
 }
 
 -- The single glowing slot across the whole bar (REQ-WAB-003). Exactly one of
--- these is the bar's primary; `none` is the continued case (no primary at all).
+-- these is the bar's primary; `none` means no primary action.
 -- Because BarPresentation.primary holds one BarPrimary, two simultaneous
 -- primaries are unrepresentable.
 enum BarPrimary {
-    none                -- continued: no glowing verb anywhere
-    | review            -- the REVIEW View Diff verb glows
+    none                -- no primary action
     | resolve           -- the RESOLVE verb glows (idle, push-forward available)
     | close             -- the FINISH Close conversation verb glows
 }
@@ -224,7 +215,7 @@ enum BarPrimary {
 -- At most one inline note is shown per render.
 enum InlineNote {
     continued_note          -- "Continued — actions belong on the continuation."
-    | pr_open_stuck_note     -- "PR #N still open — resolve on GitHub or review the diff before closing."
+    | pr_open_stuck_note     -- "PR #N still open — resolve on GitHub or review the changes locally before closing."
     | pr_closed_note        -- "PR closed — close when you're done with this thread of work."
     | gh_unavailable_note   -- "GitHub status unavailable — close only if you're satisfied from local review."
     | no_pr_dirty_note     -- dirty no-PR work needs review or PR creation before closing
@@ -276,7 +267,7 @@ entity WorkActionsBar {
 --
 --   work_capability(conv: bedrock/Conversation) -> WorkCapability
 --       Returns git_attached exactly when the conversation has an attached
---       Git-backed WorkScope whose capabilities support diff review, PR
+--       Git-backed WorkScope whose capabilities support work inspection, PR
 --       guidance, and Close retirement. Returns none otherwise.
 --
 --   derive_bar_phase(conv: bedrock/Conversation) -> BarPhase
@@ -294,7 +285,7 @@ entity WorkActionsBar {
 --       no-PR Close. dirty_pr_ready means committed work exists, the branch is pushed
 --       to a matching GitHub remote branch, and no uncommitted/ahead/diverged state would
 --       make the create-PR link dishonest. dirty_needs_review, loading, and unavailable
---       all require View Diff before closing.
+--       show work-state guidance without a primary action.
 --
 --   resolve_auto_fix_affordance(conv: bedrock/Conversation) -> pra/PrAutoFixAffordance
 --       The PrAutoFixAffordance derived via pr-association's
@@ -439,7 +430,7 @@ rule DispositionContinued {
 
 -- Row 2. Stuck failure: RESOLVE always suppressed
 -- (REQ-WAB-005); the primary collapses to the FINISH Close verb selected by
--- PR state through the shared helper. View Diff remains present.
+-- PR state through the shared helper.
 rule DispositionStuck {
     when: WorkActionsBarRendered(bar)
 
@@ -595,7 +586,7 @@ rule DispositionNoPrCreatePr {
     ensures: bar.presentation.inline_note = no_pr_dirty_note
 }
 
--- Row 8c. No PR found, dirty/unknown work state: View Diff primary.
+-- Row 8c. No PR found, dirty/unknown work state: guidance without a primary.
 rule DispositionNoPrReview {
     when: WorkActionsBarRendered(bar)
 
@@ -609,7 +600,7 @@ rule DispositionNoPrReview {
     ensures: bar.presentation.disposition = no_pr_review
     ensures: bar.presentation.resolve_zone.visible = false
     ensures: bar.presentation.finish_zone.show_close = false
-    ensures: bar.presentation.primary = review
+    ensures: bar.presentation.primary = none
     ensures: bar.presentation.inline_note = no_pr_dirty_note
 }
 
@@ -629,24 +620,6 @@ rule DispositionGhUnavailable {
     ensures: bar.presentation.finish_zone.show_close = true
     ensures: bar.presentation.primary = finish_primary_for_disposition(gh_unavailable, bar.inputs.pr_status)
     ensures: bar.presentation.inline_note = gh_unavailable_note
-}
-
--- ===========================================================
--- WAB 3. REVIEW ZONE (REQ-WAB-002, REQ-WAB-006)
--- ===========================================================
-
-rule ReviewZoneAlwaysShowsDiff {
-    when: WorkActionsBarRendered(bar)
-
-    ensures: bar.presentation.review_zone.show_view_diff = true
-
-    @guidance
-        -- View Diff opens the diff viewer through the viewer slot
-        -- (viewer_slot REQ-VS-003, fullscreen presentation). View Browser is
-        -- structurally absent from ReviewZone: there is no field for it. The
-        -- browser launcher is a work-scope affordance (work-scope-ui
-        -- REQ-WSUI-004), surfaced through the viewer slot (REQ-VS-008) — never
-        -- added here, even when a browser session is active.
 }
 
 -- ===========================================================

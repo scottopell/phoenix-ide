@@ -324,9 +324,9 @@ export function deriveWorkDisposition(input: WorkDispositionInput): WorkDisposit
     return reviewPrimary(noPrDirtyNote(noPrWorkChange.reason));
   }
   if (noPrWorkChange.kind === 'unavailable') {
-    return reviewPrimary('Could not inspect work changes. Review the diff before cleanup.');
+    return reviewPrimary('Could not inspect work changes. Review the changes locally before cleanup.');
   }
-  return reviewPrimary('Checking work changes. Review the diff before cleanup.');
+  return reviewPrimary('Checking work changes. Review the changes locally before cleanup.');
 }
 
 function noPrDirtyNote(reason: Extract<PrStatusResponse['work_change'], { kind: 'dirty_needs_review' }>['reason']): string {
@@ -334,17 +334,17 @@ function noPrDirtyNote(reason: Extract<PrStatusResponse['work_change'], { kind: 
     case 'uncommitted_changes':
       return 'Uncommitted changes found. Review, commit, and push before opening a PR.';
     case 'branch_not_pushed':
-      return 'Branch is not pushed. Review the diff, then push and open a PR.';
+      return 'Branch is not pushed. Review the changes locally, then push and open a PR.';
     case 'local_ahead_of_remote':
-      return 'Local commits are not pushed. Review the diff, then push and open a PR.';
+      return 'Local commits are not pushed. Review the changes locally, then push and open a PR.';
     case 'remote_diverged':
-      return 'Branch diverged from origin. Review the diff and reconcile before opening a PR.';
+      return 'Branch diverged from origin. Review the changes locally and reconcile before opening a PR.';
     case 'non_github_remote':
-      return 'Changes found on a non-GitHub remote. Review the diff before cleanup.';
+      return 'Changes found on a non-GitHub remote. Review the changes locally before cleanup.';
     case 'unknown_remote':
-      return 'Remote state is unknown. Review the diff before cleanup.';
+      return 'Remote state is unknown. Review the changes locally before cleanup.';
     case 'unknown':
-      return 'Changes found but no PR. Review the diff before cleanup.';
+      return 'Changes found but no PR. Review the changes locally before cleanup.';
   }
 }
 
