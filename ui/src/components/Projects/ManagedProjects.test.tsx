@@ -258,3 +258,91 @@ describe('managed Project lifecycle', () => {
     expect(onSelect).toHaveBeenLastCalledWith(b);
   });
 });
+
+const collidingRoots = [
+  { shape: 'two checkouts', checkoutTwo: '/other/build/', shared: '/data/shared', labels: 'Git checkout 1 and Git checkout 2' },
+  { shape: 'checkout and shared folder', checkoutTwo: '/other/service', shared: '/data/build', labels: 'Git checkout 1 and Shared folder' },
+];
+
+function fillRecipe(form: HTMLElement, recipe: { name: string; checkoutOne: string; checkoutTwo: string; shared: string }) {
+  const fields = within(form);
+  fireEvent.change(fields.getByLabelText('Name'), { target: { value: recipe.name } });
+  fireEvent.change(fields.getByLabelText('Git checkout 1'), { target: { value: recipe.checkoutOne } });
+  fireEvent.change(fields.getByLabelText('Git checkout 2'), { target: { value: recipe.checkoutTwo } });
+  fireEvent.change(fields.getByLabelText('Shared folder'), { target: { value: recipe.shared } });
+}
+
+function expectCollision(message: HTMLElement, labels: string) {
+  expect(message).toHaveTextContent(`${labels} both end in “build”.`);
+  expect(message).toHaveTextContent('Choose folders with distinct final directory names');
+}
+
+describe('Project checkout names', () => {
+  it.each(collidingRoots)('does not POST a recipe with colliding $shape', async ({ checkoutTwo, shared, labels }) => {
+    const fixed = { id: 'p', name: 'Project', checkout_one: '/work/build', checkout_two: '/other/Build', shared_folder: '/data/shared' };
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [] }).mockResolvedValueOnce({ ok: true, json: async () => fixed });
+    const onSelect = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    render(<ManagedProjects onSelect={onSelect} onInvalidate={() => {}} />);
+    await screen.findByRole('combobox');
+    fireEvent.click(screen.getByText('Save a Project'));
+    const form = screen.getByRole('button', { name: 'Save Project' }).closest('form')!;
+    fillRecipe(form, { name: fixed.name, checkoutOne: fixed.checkout_one, checkoutTwo, shared });
+    fireEvent.submit(form);
+    expectCollision(screen.getByRole('alert'), labels);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    fillRecipe(form, { name: fixed.name, checkoutOne: fixed.checkout_one, checkoutTwo: fixed.checkout_two, shared: fixed.shared_folder });
+    fireEvent.submit(form);
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith(fixed));
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/managed-projects', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ name: fixed.name, checkout_one: fixed.checkout_one, checkout_two: fixed.checkout_two, shared_folder: fixed.shared_folder }),
+    }));
+    expect(screen.getByText('Enter an objective below and send it to create a Project conversation.')).toBeInTheDocument();
+  });
+
+  it.each(collidingRoots)('fences new launch for saved $shape while allowing archive and repair', async ({ checkoutTwo, shared, labels }) => {
+    const project = { id: 'p', name: 'Project', checkout_one: '/work/build', checkout_two: checkoutTwo, shared_folder: shared };
+    const fixed = { ...project, checkout_two: null, shared_folder: null };
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [project] }).mockResolvedValueOnce({ ok: true, json: async () => fixed });
+    const selectionChanged = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    render(<ManagedProjects onSelect={selectionChanged} onInvalidate={() => selectionChanged('launch blocked')} />);
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
+    expectCollision(screen.getByRole('status'), labels);
+    expect(selectionChanged.mock.calls).toEqual([[project], ['launch blocked']]);
+    expect(screen.getByRole('combobox')).toHaveValue('p');
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Project' }));
+    expect(screen.getByRole('button', { name: 'Confirm archive' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel archive' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    const form = screen.getByRole('button', { name: 'Save changes' }).closest('form')!;
+    fireEvent.submit(form);
+    expectCollision(screen.getByRole('alert'), labels);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fillRecipe(form, { name: fixed.name, checkoutOne: fixed.checkout_one, checkoutTwo: '', shared: '' });
+    fireEvent.submit(form);
+    await waitFor(() => expect(selectionChanged.mock.calls).toEqual([[project], ['launch blocked'], [fixed]]));
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.getByText('Enter an objective below and send it to create a Project conversation.')).toBeInTheDocument();
+    const { id, ...expected } = project;
+    expect(fetchMock).toHaveBeenLastCalledWith(`/api/managed-projects/${id}`, expect.objectContaining({
+      method: 'PUT', body: JSON.stringify({ expected, replacement: { ...expected, checkout_two: null, shared_folder: null } }),
+    }));
+  });
+
+  it('shows colliding historical roots unchanged in exact request recovery review', async () => {
+    const project = { id: 'p', name: 'Project', checkout_one: '/work/build', checkout_two: '/other/build', shared_folder: '/data/shared' };
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => [project] });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<ManagedProjectRecoveryReview projectId="p" expectedRoots={[
+      ['git_checkout', project.checkout_one], ['git_checkout', project.checkout_two], ['directory', project.shared_folder],
+    ]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Review saved and current Project' }));
+    expect(await screen.findByText('Git checkout 2: saved /other/build; current /other/build')).toBeInTheDocument();
+    expect(screen.getByText(/Restore the original saved recipe and roots before retrying/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls).toEqual([['/api/managed-projects']]);
+  });
+});
