@@ -124,6 +124,34 @@ impl ManagedProjectPlan {
     }
 }
 
+fn validate_project_checkout_names(
+    capture: &crate::project_root_observation::ValidatedProjectCapture,
+) -> DbResult<()> {
+    let roots = capture.roots();
+    for (index, (kind, _, resolved, _, _)) in roots.iter().enumerate() {
+        if kind != "git_checkout" {
+            continue;
+        }
+        let name = std::path::Path::new(resolved).file_name();
+        if let Some((other_index, (other_kind, _, _, _, _))) =
+            roots
+                .iter()
+                .enumerate()
+                .find(|(other_index, (_, _, other, _, _))| {
+                    *other_index != index && std::path::Path::new(other).file_name() == name
+                })
+        {
+            let conflict = if other_kind == "directory" {
+                "shared folder".to_owned()
+            } else {
+                format!("checkout {}", other_index + 1)
+            };
+            return Err(DbError::ProductCreationIntentInvalid(format!("Project checkout {} and {conflict} have the same final folder name after following links. Edit the Project to use distinct final folder names, including after following links.", index + 1)));
+        }
+    }
+    Ok(())
+}
+
 pub struct ProductCreationAdmittedCleanupEvidence {
     pub source: Option<(String, crate::project_root_observation::CheckoutIdentity)>,
     pub target: Option<crate::project_root_observation::CheckoutIdentity>,
@@ -2005,16 +2033,7 @@ impl Database {
             if !active || saved != expected_roots || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
                 return Err(DbError::ManagedProjectRecipeChanged);
             }
-            for (index, (kind, _, resolved, _, _)) in roots.iter().enumerate() {
-                if kind != "git_checkout" {
-                    continue;
-                }
-                let name = std::path::Path::new(resolved).file_name();
-                if let Some((other_index, (other_kind, _, _, _, _))) = roots.iter().enumerate().find(|(other_index, (_, _, other, _, _))| *other_index != index && std::path::Path::new(other).file_name() == name) {
-                    let conflict = if other_kind == "directory" { "shared folder".to_owned() } else { format!("checkout {}", other_index + 1) };
-                    return Err(DbError::ProductCreationIntentInvalid(format!("Project checkout {} and {conflict} have the same final folder name after following links. Edit the Project to use distinct final folder names, including after following links.", index + 1)));
-                }
-            }
+            validate_project_checkout_names(capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?)?;
             #[cfg(target_os = "macos")]
             self.prepare_mac_managed_project_parent(capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?)?;
             let product_id = ProductConversationId::new();
@@ -10849,6 +10868,7 @@ mod product_creation_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn new_project_acceptance_rejects_ambiguous_resolved_checkout_names_but_replays() {
         use std::os::unix::fs::symlink;
         let db = Database::open_in_memory().await.unwrap();
