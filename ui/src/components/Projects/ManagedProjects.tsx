@@ -10,6 +10,31 @@ export type ManagedProject = {
   shared_folder: string | null;
 };
 
+function rootNameAdvisory(project: Pick<ManagedProject, 'checkout_one' | 'checkout_two' | 'shared_folder'>): string | null {
+  const seen = new Map<string, string>();
+  for (const [path, label] of [
+    [project.checkout_one, 'Git checkout 1'],
+    [project.checkout_two, 'Git checkout 2'],
+    [project.shared_folder, 'Shared folder'],
+  ] as const) {
+    const name = path?.split('/').findLast(part => part !== '' && part !== '.');
+    if (!name || name === '..') continue;
+    const other = seen.get(name);
+    if (other) return `${other} and ${label} both end in “${name}”. Final directory names must be distinct after following links.`;
+    seen.set(name, label);
+  }
+  return null;
+}
+
+function readRecipe(form: HTMLFormElement) {
+  const data = new FormData(form);
+  return {
+    name: String(data.get('name') ?? ''), checkout_one: String(data.get('checkout_one') ?? ''),
+    checkout_two: String(data.get('checkout_two') ?? '') || null,
+    shared_folder: String(data.get('shared_folder') ?? '') || null,
+  };
+}
+
 export function ManagedProjectRecoveryReview({ projectId, expectedRoots }: { projectId: string; expectedRoots: [string, string][] }) {
   const [result, setResult] = useState<ManagedProject | 'unavailable' | 'error' | null>(null);
   const [busy, setBusy] = useState(false);
@@ -54,6 +79,7 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
   const operationPending = useRef(false);
   const mounted = useRef(false);
   const [editing, setEditing] = useState<ManagedProject | null>(null);
+  const [editAdvisory, setEditAdvisory] = useState<string | null>(null);
   const [confirmArchive, setConfirmArchive] = useState<ManagedProject | null>(null);
   const [currentReview, setCurrentReview] = useState<ManagedProject | 'unavailable' | null>(null);
 
@@ -71,9 +97,14 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
 
   if (projects === null && !error) return null;
 
+  const selectedProject = projects?.find(project => project.id === selected);
+  const selectedAdvisory = selectedProject ? rootNameAdvisory(selectedProject) : null;
+  const createAdvisory = rootNameAdvisory({ checkout_one: checkoutOne, checkout_two: checkoutTwo, shared_folder: sharedFolder });
+
   async function save(event: FormEvent) {
     event.preventDefault();
     if (operationPending.current) return;
+    const recipe = { name, checkout_one: checkoutOne, checkout_two: checkoutTwo || null, shared_folder: sharedFolder || null };
     operationPending.current = true;
     setBusy(true);
     setError('');
@@ -81,7 +112,7 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
       const response = await fetch('/api/managed-projects', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, checkout_one: checkoutOne, checkout_two: checkoutTwo || null, shared_folder: sharedFolder || null }),
+        body: JSON.stringify(recipe),
       });
       if (!response.ok) throw new Error('Project could not be saved. Supply one Git checkout, or two distinct Git checkouts and a shared folder.');
       const project = await response.json() as ManagedProject;
@@ -102,13 +133,8 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
   async function update(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!editing || operationPending.current) return;
+    const replacement = readRecipe(event.currentTarget);
     operationPending.current = true;
-    const data = new FormData(event.currentTarget);
-    const replacement = {
-      name: String(data.get('name') ?? ''), checkout_one: String(data.get('checkout_one') ?? ''),
-      checkout_two: String(data.get('checkout_two') ?? '') || null,
-      shared_folder: String(data.get('shared_folder') ?? '') || null,
-    };
     const { id, ...expected } = editing;
     setBusy(true); setError('');
     try {
@@ -198,9 +224,13 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
               onSelect(null);
             }}>Use ordinary creation</button></div>}
           {selected && <>
-            <p>Enter an objective below and send it to create a managed Project conversation.</p>
-            {!editing && <button type="button" disabled={busy} onClick={() => setEditing(projects.find(item => item.id === selected) ?? null)}>Edit Project</button>}
-            {editing && <form key={editing.id} onSubmit={event => void update(event)}>
+            {!selectionStale && <p>Enter an objective below and send it to create a Project conversation.</p>}
+            {!editing && !selectionStale && selectedAdvisory && <p role="status">{selectedAdvisory}</p>}
+            {!editing && selectedProject && <button type="button" disabled={busy} onClick={() => {
+              setEditing(selectedProject);
+              setEditAdvisory(selectedAdvisory);
+            }}>Edit Project</button>}
+            {editing && <form key={editing.id} onChange={event => setEditAdvisory(rootNameAdvisory(readRecipe(event.currentTarget)))} onSubmit={event => void update(event)}>
               <p>Changes apply to future conversations only; existing conversations retain their captured roots.</p>
               <fieldset disabled={busy}><label>Name <input name="name" required defaultValue={editing.name} /></label>
               <label>Git checkout 1 <input name="checkout_one" required defaultValue={editing.checkout_one} /></label>
@@ -212,6 +242,7 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
                 <p>Current: {currentReview.name}; {currentReview.checkout_one}; {currentReview.checkout_two ?? '(absent)'}; {currentReview.shared_folder ?? '(absent)'}</p>
                 <button type="button" disabled={busy} onClick={() => { setEditing(currentReview); setCurrentReview(null); setError(''); }}>Use reviewed version as save baseline</button>
               </div>}
+              {editAdvisory && <p role="status">{editAdvisory}</p>}
               <button type="submit" disabled={busy}>Save changes</button>
               <button type="button" disabled={busy} onClick={() => setEditing(null)}>Cancel edit</button>
             </form>}
@@ -228,6 +259,7 @@ export function ManagedProjects({ onSelect, onInvalidate }: { onSelect: (project
               <label>Git checkout 1 <input required value={checkoutOne} onChange={(event) => setCheckoutOne(event.target.value)} /></label>
               <label>Git checkout 2 (optional) <input aria-label="Git checkout 2" required={!!sharedFolder} value={checkoutTwo} onChange={(event) => setCheckoutTwo(event.target.value)} /></label>
               <label>Shared folder (required with checkout 2) <input aria-label="Shared folder" required={!!checkoutTwo} value={sharedFolder} onChange={(event) => setSharedFolder(event.target.value)} /></label>
+              {createAdvisory && <p role="status">{createAdvisory}</p>}
               <button type="submit" disabled={busy}>Save Project</button>
             </form>
           </details>
