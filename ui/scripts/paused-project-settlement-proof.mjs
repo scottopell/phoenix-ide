@@ -536,6 +536,7 @@ async function successorJourney(workspace) {
       IDBDatabase.prototype.transaction = function (...args) {
         if (args[1] === 'readwrite') {
           IDBDatabase.prototype.transaction = originalTransaction;
+          window.__settlementFailureStack = new Error('injected readwrite transaction').stack;
           throw new DOMException('injected settlement storage failure', 'QuotaExceededError');
         }
         return originalTransaction.apply(this, args);
@@ -544,7 +545,15 @@ async function successorJourney(workspace) {
     const failedSettlement = page.waitForResponse(r => new URL(r.url()).pathname === settlePath && r.request().method() === 'POST');
     await page.getByRole('button', { name: 'Choose a Project instead' }).click();
     assert.equal((await failedSettlement).status(), 200);
-    await page.getByText(/injected settlement storage failure/).and(page.locator(':visible')).waitFor();
+    try {
+      await page.getByText(/injected settlement storage failure/).and(page.locator(':visible')).waitFor();
+    } catch (error) {
+      console.error('settlement failure diagnostics:', JSON.stringify(await page.evaluate(() => ({
+        injectedAt: window.__settlementFailureStack ?? null,
+        visibleText: document.body.innerText,
+      }))));
+      throw error;
+    }
     assert.equal(posts.length, 2, 'failed storage must not send the original or a successor');
     const settling = page.waitForResponse(r => new URL(r.url()).pathname === settlePath && r.request().method() === 'POST');
     await page.getByRole('button', { name: 'Choose a Project instead' }).click();
