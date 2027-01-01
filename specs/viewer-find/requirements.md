@@ -2,7 +2,7 @@
 
 ## User Story
 
-As a developer reading long files, diffs, task plans, and conversation history in Phoenix, I need `Cmd/Ctrl+F` to search the content Phoenix is rendering rather than the browser's mounted DOM so I can reliably find and navigate matches even when virtualization or overlays hide part of the content.
+As a developer reading long files, task plans, and conversation history in Phoenix, I need `Cmd/Ctrl+F` to search the content Phoenix is rendering rather than the browser's mounted DOM so I can reliably find and navigate matches even when virtualization or overlays hide part of the content.
 
 As a coding agent extending Phoenix viewers, I need one documented in-app find model so that every eligible text surface behaves the same way for shortcut ownership, focus, navigation, highlighting, and dismissal.
 
@@ -19,7 +19,6 @@ THE SYSTEM SHALL leave the shortcut to its normal browser or control behavior
 
 Eligible text surfaces SHALL include:
 - file viewers for text-like payloads
-- diff viewers for rendered diff text
 - task approval readers
 - conversation transcript views when Phoenix renders the searchable text surface directly
 
@@ -59,7 +58,7 @@ AND SHALL reset the active match to the first result in document order
 Match ordering SHALL follow the user-visible reading order of that surface
 AND multiple matches in the same line, block, or row SHALL preserve left-to-right order within that container
 
-**Rationale:** Predictable literal matching and visual ordering let users build muscle memory across file, diff, transcript, and approval surfaces.
+**Rationale:** Predictable literal matching and visual ordering let users build muscle memory across file, transcript, and approval surfaces.
 
 ---
 

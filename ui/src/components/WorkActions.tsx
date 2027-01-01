@@ -860,6 +860,7 @@ export function WorkControlBar({
                 <span className="mobile-pr-chip-number">#{pr.pr_number}</span>
                 {!usesCompactLayout && <span className="desktop-pr-chip-title">{pr.title}</span>}
                 <span className="mobile-pr-chip-state">{savingPrIdentity === identity ? 'saving…' : pr.display_state}</span>
+                {!usesCompactLayout && <span className="desktop-pr-chip-branch">{pr.head}</span>}
                 <PrReviewStateIndicator feedbackStatus={pr.feedback_status} />
                 {selected && freshnessLabel && (
                   <span className="mobile-pr-notification" aria-label={`${freshnessLabel} feedback`}>

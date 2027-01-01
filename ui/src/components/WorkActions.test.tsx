@@ -766,7 +766,7 @@ describe('WorkControlBar — active PR interactions', () => {
     );
 
     expect(screen.queryByTestId('active-pr-selector-trigger')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /#12 Fix CI open/ }));
+    fireEvent.click(screen.getByRole('button', { name: /#12 Fix CI open task-123/ }));
     await waitFor(() => expect(handle.pinActivePr).toHaveBeenCalledWith({ repo_owner: 'o', repo_name: 'r', pr_number: 12 }));
   });
 
@@ -870,8 +870,8 @@ describe('WorkControlBar — active PR interactions', () => {
     );
 
     expect(screen.getByTestId('desktop-work-controls')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#12 Fix CI open/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#34 Follow-up open/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#12 Fix CI open task-123/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#34 Follow-up open task-123-follow-up/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Clean up/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Abandon/ })).not.toBeInTheDocument();
   });
@@ -1230,8 +1230,8 @@ describe('WorkControlBar — desktop multi-PR rail', () => {
     );
 
     expect(screen.getByTestId('desktop-work-controls')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#12 Fix CI open/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#13 Second desktop PR open/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#12 Fix CI open task-123/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#13 Second desktop PR open task-124/ })).toBeInTheDocument();
     expect(screen.queryByText('Done?')).not.toBeInTheDocument();
   });
 
@@ -1256,7 +1256,7 @@ describe('WorkControlBar — desktop multi-PR rail', () => {
       <WorkControlBar conversationId="conv-desktop-expand" convModeLabel="Work" phaseType="idle" continuedInConvId={null} onSendMessage={vi.fn()} prStatusHandle={handle} />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /#12 Fix CI open/ }));
+    fireEvent.click(screen.getByRole('button', { name: /#12 Fix CI open task-123/ }));
     expect(screen.getByTestId('mobile-primary-address-feedback')).toHaveTextContent('Address feedback · 2 new');
     expect(screen.queryByRole('button', { name: 'PR #12 diff' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Workspace diff' })).not.toBeInTheDocument();
@@ -1282,9 +1282,9 @@ describe('WorkControlBar — desktop multi-PR rail', () => {
       <WorkControlBar conversationId="conv-desktop-feedback" convModeLabel="Work" phaseType="idle" continuedInConvId={null} onSendMessage={vi.fn()} prStatusHandle={handle} />,
     );
 
-    expect(screen.getByRole('button', { name: /#13 Needs review open$/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#14 Being handled open feedback in progress \(eyes reaction\)/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /#12 Fix CI open feedback approved \(thumbs-up reaction\)/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#13 Needs review open task-124$/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#14 Being handled open task-125 feedback in progress \(eyes reaction\)/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /#12 Fix CI open task-123 feedback approved \(thumbs-up reaction\)/ })).toBeInTheDocument();
     expect(screen.getByText('👀').parentElement).toHaveAttribute('title', 'feedback in progress (eyes reaction)');
     expect(screen.getByText('👍').parentElement).toHaveAttribute('title', 'feedback approved (thumbs-up reaction)');
   });

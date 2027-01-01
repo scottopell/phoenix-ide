@@ -554,6 +554,17 @@
   white-space: nowrap;
 }
 
+.desktop-pr-chip-branch {
+  min-width: 0;
+  max-width: 150px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .desktop-pr-dock .mobile-pr-actions {
   padding: 10px 12px;
   grid-template-columns: minmax(240px, 1.35fr) minmax(420px, 2fr) auto;

@@ -1,7 +1,6 @@
 /**
  * PhoenixFileCodeView — the single boundary between Phoenix and `@pierre/diffs`
- * for the *file* (non-diff) viewer. The diff counterpart is
- * `PhoenixDiffCodeView`; this renders one syntax-highlighted, virtualized file
+ * for the file viewer. It renders one syntax-highlighted, virtualized file
  * through Pierre's `CodeView` file item, maps Phoenix `kind: 'file'` notes
  * to/from Pierre line annotations, shades patch-modified lines via `unsafeCSS`,
  * and exposes a typed `scrollToLine` for jump-to-line. Pierre types stay behind
@@ -109,7 +108,7 @@ export const PhoenixFileCodeView = forwardRef<PhoenixFileCodeViewHandle, Phoenix
         unsafeCSS: fileFindDecorationCSS(modifiedLines, highlightedLine, findMatches, activeFindMatch),
         // Items are always file items here; narrow on context.type and cast
         // through `unknown` to satisfy the file+diff overload intersection
-        // without re-stating both shapes (see PhoenixDiffCodeView).
+        // without re-stating both shapes.
         onLineClick: ((
           props: { lineNumber: number; event?: { pointerType?: string } },
           context: { type: 'diff' | 'file' },
