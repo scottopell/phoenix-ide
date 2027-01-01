@@ -98,6 +98,20 @@ fn git_dir(path: &Path, flag: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(std::ffi::OsString::from_vec(value)))
 }
 
+/// Resolve the administrative directories of an already verified checkout.
+///
+/// # Errors
+/// Returns an error if either Git administrative directory cannot be resolved.
+#[cfg(unix)]
+pub fn checkout_metadata_paths(path: &Path) -> Result<[PathBuf; 2], String> {
+    let canonical =
+        |flag| std::fs::canonicalize(git_dir(path, flag)?).map_err(|error| error.to_string());
+    Ok([
+        canonical("--absolute-git-dir")?,
+        canonical("--git-common-dir")?,
+    ])
+}
+
 /// Observe an existing checkout without modifying it.
 ///
 /// # Errors

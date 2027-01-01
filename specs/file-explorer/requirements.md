@@ -6,6 +6,9 @@ As a desktop user, I need a persistent file tree panel alongside my conversation
 
 ## Requirements
 
+The ordinary file-tree and preview requirements below apply outside the scoped
+Project member browser described in REQ-FE-014.
+
 ### REQ-FE-001: Three-Column Desktop Layout
 
 WHEN viewport is desktop-sized (> 1024px)
@@ -251,3 +254,30 @@ AND the file tree SHALL register as a focus scope (per `specs/keyboard-interacti
 **Rationale:** A file browser without context menu, drag-and-drop, or keyboard navigation forces users to type path references manually. These affordances reduce friction when referencing files in messages and make the tree usable without a mouse. The focus scope integration prevents key leak per the keyboard interaction model.
 
 **Dependencies:** `specs/keyboard-interaction/` REQ-KB-001 through REQ-KB-008, `specs/inline-references/` REQ-IR-008
+
+
+### REQ-FE-014: Scoped Project Member Files
+
+WHERE the Project member browser is available for a live, published member,
+THE SYSTEM SHALL show its verified checkout and live shared directory roots in
+desktop Grounding and the mobile file browser, with distinguishable labels and
+without exposing server paths.
+
+WHEN the owner connects directly from the Phoenix host and expands a directory
+or opens a file in that browser, THE SYSTEM SHALL authorize the read against
+the specific published member and verified root, return bounded directory
+entries or bounded ordinary UTF-8 text, and render file contents as plain text
+in the browser surface.
+
+IF member authority, root identity, or path confinement cannot be verified,
+THEN THE SYSTEM SHALL withhold the result and SHALL NOT fall back to ordinary
+file browsing for the Project member. Project file access SHALL NOT expose
+custody or recovery material, Git metadata, or Phoenix private state, nor grant
+any additional access through ordinary file endpoints or agent tools.
+
+WHEN the current Project member loses live confirmation or a scoped read reports
+an authority denial, THE SYSTEM SHALL remove the Project file contents and cached
+directory entries from the open browser without switching to ordinary browsing.
+
+IF a request to the scoped browser carries forwarding headers,
+THEN THE SYSTEM SHALL deny the request regardless of the forwarded address.

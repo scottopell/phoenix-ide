@@ -1,5 +1,5 @@
 import { ManagedEditRecoveryLink } from '../components/Projects/ManagedEditRecoveryLink';
-import { conversationGroundingContext } from '../components/FileExplorer/groundingContext';
+import { conversationGroundingContext, gateProjectGrounding } from '../components/FileExplorer/groundingContext';
 import { resolveFilePathAgainstRoot } from '../utils/filePathTarget';
 import { defaultAccessPlan, hasPlanChoice, resolvePlanRoute } from '../accessPlans';
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useReducer } from 'react';
@@ -515,6 +515,7 @@ function ConversationPageContent({
   // a file just rewrites `?file=...&root=...` on the current URL, which
   // means an iOS PWA cold reload restores the exact view.
   const [showFileBrowser, setShowFileBrowser] = useState(false);
+  const projectFilesLauncherRef = useRef<HTMLButtonElement | null>(null);
   const [showMobileTerminal, setShowMobileTerminal] = useState(false);
   const [terminalStatus, setTerminalStatus] = useState<TerminalPanelStatus>({
     activity: 'disconnected',
@@ -1932,14 +1933,32 @@ function ConversationPageContent({
     }
   }, [convStateForChildren.type, conversationId]);
   const handleSendTextOnly = useCallback((text: string) => handleSend(text, []), [handleSend]);
-  const grounding = conversationGroundingContext(conversation ?? null, routePrefix === '/global');
+  const grounding = gateProjectGrounding(conversationGroundingContext(conversation ?? null, routePrefix === '/global'), {
+    conversationId: conversationId ?? null,
+    confirmedLive: confirmedLive && !isArchived && !serverArchived
+      && !new URLSearchParams(location.search).has('source_transcript'),
+  });
   const isCoordinatorHome = grounding.kind === 'coordinator_home';
-  const fileRootPath = isArchived || !conversation
+  const projectFileBrowser = grounding.kind === 'project_member';
+  const fileRootPath = isArchived || !conversation || projectFileBrowser || grounding.kind === 'project_unavailable'
     ? null
     : (isCoordinatorHome ? conversation.cwd : (conversation.worktree_path ?? conversation.cwd));
-  const handleOpenFiles = useCallback(() => {
-    if (fileRootPath) setShowFileBrowser(true);
-  }, [fileRootPath]);
+  const canBrowseFiles = projectFileBrowser ? !isDesktop : !!fileRootPath;
+  const handleOpenFiles = useCallback((trigger: HTMLButtonElement) => {
+    if (!canBrowseFiles) return;
+    projectFilesLauncherRef.current = projectFileBrowser ? trigger : null;
+    setShowFileBrowser(true);
+  }, [canBrowseFiles, projectFileBrowser]);
+  const handleCloseFiles = useCallback(() => {
+    setShowFileBrowser(false);
+    const trigger = projectFilesLauncherRef.current;
+    projectFilesLauncherRef.current = null;
+    if (trigger) requestAnimationFrame(() => {
+      if (document.activeElement === document.body && trigger.getClientRects().length) {
+        trigger.focus({ preventScroll: true });
+      }
+    });
+  }, []);
   const handleOpenMobileTerminal = useCallback(() => {
     setShowMobileTerminal(true);
   }, []);
@@ -1948,8 +1967,11 @@ function ConversationPageContent({
     requestAnimationFrame(() => terminalLauncherRef.current?.focus({ preventScroll: true }));
   }, []);
   useEffect(() => {
-    if (!fileRootPath) setShowFileBrowser(false);
-  }, [fileRootPath]);
+    if (!canBrowseFiles) {
+      projectFilesLauncherRef.current = null;
+      setShowFileBrowser(false);
+    }
+  }, [canBrowseFiles]);
   const openFileState = fileRootPath ? fileExplorer.openFileState : null;
   const browserViewerOpen = !isArchived && browserOpen;
   const inspectViewerOpen = !isArchived && inspectOpen;
@@ -2683,7 +2705,7 @@ function ConversationPageContent({
         phaseStateUpdatedAt={atom.phaseStateUpdatedAt}
         firstByteRequestId={atom.firstByteRequestId}
         turnRetryContext={atom.turnRetryContext}
-        onOpenFiles={isDesktop || !fileRootPath ? undefined : handleOpenFiles}
+        onOpenFiles={isDesktop || !canBrowseFiles ? undefined : handleOpenFiles}
         workspaceAction={canMutateCurrentConversation && !isArchived && !isCoordinatorHome
           && !conversation.parent_conversation_id && conversation.runtime_role !== 'sub_agent'
           && convStateForChildren.type !== 'provisioning' && convStateForChildren.type !== 'client_decode_error'
@@ -2786,13 +2808,13 @@ function ConversationPageContent({
       )}
 
       {/* Mobile file browser overlay */}
-      {fileRootPath && (
+      {canBrowseFiles && conversation && (
         <FileBrowserOverlay
           grounding={grounding}
           isOpen={showFileBrowser}
-          rootPath={fileRootPath}
+          rootPath={fileRootPath ?? ''}
           conversationId={conversation.id}
-          onClose={() => setShowFileBrowser(false)}
+          onClose={handleCloseFiles}
           onFileSelect={handleFileSelect}
         />
       )}

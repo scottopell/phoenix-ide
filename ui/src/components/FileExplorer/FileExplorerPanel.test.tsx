@@ -1,3 +1,4 @@
+import { gateProjectGrounding, type GroundingContext } from './groundingContext';
 // FileExplorerPanel detail navigation owns Tasks/Skills panel UI state. These
 // tests lock the Back path to restore the same expanded group context instead
 // of remounting both sections from defaults.
@@ -70,8 +71,8 @@ function skill(name: string, source: string, path: string): SkillEntry {
   return { name, description: `${name} description`, source, path };
 }
 
-function renderPanel(conversationId = 'conv-1', collapsed = false, executionCapable?: boolean, coordinatorHome = false) {
-  return render(
+function panelElement(conversationId = 'conv-1', collapsed = false, executionCapable?: boolean, coordinatorHome = false, grounding?: GroundingContext) {
+  return (
     <MemoryRouter initialEntries={['/c/slug']}>
       <ConversationProvider>
         <ViewerSlotProvider scopeKey={conversationId} browserSessionActive={false}>
@@ -80,7 +81,7 @@ function renderPanel(conversationId = 'conv-1', collapsed = false, executionCapa
               collapsed={collapsed}
               onToggle={() => {}}
               rootPath={coordinatorHome ? "/data/coordinator" : "/repo"}
-              grounding={coordinatorHome ? { kind: "coordinator_home", workScopeId: "owned-home" } : { kind: 'ordinary' }}
+              grounding={grounding ?? (coordinatorHome ? { kind: "coordinator_home", workScopeId: "owned-home" } : { kind: 'ordinary' })}
               conversationId={conversationId}
               showToast={() => {}}
               showError={() => {}}
@@ -92,8 +93,12 @@ function renderPanel(conversationId = 'conv-1', collapsed = false, executionCapa
           </FileExplorerProvider>
         </ViewerSlotProvider>
       </ConversationProvider>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+}
+
+function renderPanel(...props: Parameters<typeof panelElement>) {
+  return render(panelElement(...props));
 }
 
 beforeEach(() => {
@@ -113,6 +118,24 @@ afterEach(() => {
 });
 
 describe('FileExplorerPanel load capability forwarding', () => {
+  it('unmounts live Project Grounding and does not fall back on lost readiness', async () => {
+    const fetcher = vi.fn<(url: string) => Promise<Response>>(async () => Response.json({
+      kind: 'roots', roots: [{ ordinal: 0, label: 'Project checkout' }],
+    }));
+    vi.stubGlobal('fetch', fetcher);
+    const panel = (confirmedLive: boolean) => panelElement('conv-1', false, true, false,
+      gateProjectGrounding({ kind: 'project_member', memberId: 'conv-1' },
+        { conversationId: 'conv-1', confirmedLive }));
+    const { rerender } = render(panel(true));
+    await screen.findByText('Project checkout');
+    rerender(panel(false));
+    expect(screen.queryByRole('region', { name: 'Project files' })).toBeNull();
+    expect(screen.getByText('Project files unavailable.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Open Workspace Diff' })).toBeNull();
+    expect(screen.queryByTestId('file-tree')).toBeNull();
+    expect(fetcher.mock.calls.filter(([url]) => url.includes('/api/files/list'))).toHaveLength(0);
+  });
+
   it('defaults fixture/replay direct consumers to false and forwards only explicit capability', () => {
     const rendered = renderPanel();
     expect(screen.getByTestId('work-scope').getAttribute('data-execution-capable')).toBe('false');

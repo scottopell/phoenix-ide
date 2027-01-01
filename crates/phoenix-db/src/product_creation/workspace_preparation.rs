@@ -1182,6 +1182,53 @@ impl Database {
     }
 
     #[cfg(unix)]
+    pub async fn published_project_browser_roots(
+        &self,
+        request: &str,
+    ) -> DbResult<Vec<ProjectBrowserRoot>> {
+        let policy: String = sqlx::query_scalar(
+            "SELECT git_policy FROM product_creation_projects WHERE request_id=?1",
+        )
+        .bind(request)
+        .fetch_one(&self.pool)
+        .await?;
+        match policy.as_str() {
+            "direct" => self.supplied_browser_roots(request).await,
+            "managed" => {
+                self.verify_published_managed_project_workspace(request)
+                    .await?;
+                let plan = self.managed_project_plan(request).await?;
+                let mut roots = Vec::new();
+                for root in plan.roots() {
+                    let ordinal = root.ordinal();
+                    let (source, path, identity, shared) = match root {
+                        ManagedProjectRoot::Checkout { source, .. } => {
+                            let (path, identity): (String, String) = sqlx::query_as(
+                                "SELECT r.resource_identity,e.checkout_identity
+                                 FROM product_creation_project_root_starts s
+                                 JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present'
+                                 JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id
+                                 WHERE s.request_id=?1 AND s.ordinal=?2",
+                            ).bind(request).bind(ordinal).fetch_one(&self.pool).await?;
+                            (source, std::path::PathBuf::from(path), identity, false)
+                        }
+                        ManagedProjectRoot::Shared {
+                            source, identity, ..
+                        } => (source, source.clone(), identity.clone(), true),
+                    };
+                    roots.push(ProjectBrowserRoot::new(
+                        ordinal, source, path, identity, shared,
+                    ));
+                }
+                Ok(roots)
+            }
+            _ => Err(DbError::Serialization(
+                "unsupported Project workspace".into(),
+            )),
+        }
+    }
+
+    #[cfg(unix)]
     pub async fn verify_published_direct_project_workspace(
         &self,
         request_id: &str,

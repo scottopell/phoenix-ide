@@ -167,7 +167,7 @@ interface StateBarProps {
    *  `exactOptionalPropertyTypes: true`: ConversationPage's call site
    *  assigns `undefined` from a ternary, which the strict mode rejects
    *  without this annotation. */
-  onOpenFiles?: (() => void) | undefined;
+  onOpenFiles?: ((trigger: HTMLButtonElement) => void) | undefined;
   workspaceAction?: ReactNode;
   /** Mobile/tablet-only terminal launcher rendered in expanded details. */
   terminalLauncher?: {
@@ -1311,7 +1311,7 @@ export function StateBar({
         className="statebar-files-btn"
         onClick={(e) => {
           e.stopPropagation();
-          onOpenFiles();
+          onOpenFiles(e.currentTarget);
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
@@ -1420,7 +1420,7 @@ export function StateBar({
               )}
               {mobileExpanded && conversationExtension && onOpenFiles && (
                 <div className="statebar-mobile-section statebar-mobile-section--launcher">
-                  <button type="button" className="statebar-drawer-launcher" onClick={onOpenFiles}>
+                  <button type="button" className="statebar-drawer-launcher" onClick={event => onOpenFiles(event.currentTarget)}>
                     <FolderTree size={20} aria-hidden="true" />
                     <span>Browse project files</span>
                   </button>
@@ -1625,7 +1625,7 @@ export function StateBar({
               className="statebar-files-btn"
               onClick={(e) => {
                 e.stopPropagation();
-                onOpenFiles();
+                onOpenFiles(e.currentTarget);
               }}
               onKeyDown={(e) => {
                 // The collapsed StateBar (≤768px) has its own Enter/Space
