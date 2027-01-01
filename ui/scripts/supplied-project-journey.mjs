@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
-import { verifyProjectFiles } from './project-files-witness.mjs';
+import { verifyProjectFiles, verifyRestartedProjectFiles } from './project-files-witness.mjs';
 
 const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password, PHOENIX_PROJECT_GIT_ROOT: first, PHOENIX_PROJECT_GIT_ROOT_TWO: second, PHOENIX_PROJECT_SHARED_ROOT: shared } = process.env;
 const waitForHarness = () => new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
@@ -83,7 +83,14 @@ try {
   });
   console.log(JSON.stringify({ phase: 'supplied-first-response', requestId: body.request_id, productId: body.product_conversation_id, shape: roots.length }));
   await waitForHarness();
-  await page.reload();
+  const restartedFiles = before.map(root => ({ name: 'original', text: root.original }));
+  const restartedShared = 'live shared content written after restart';
+  if (second) {
+    writeFileSync(`${shared}/live`, restartedShared);
+    restartedFiles.push({ name: 'live', text: restartedShared });
+  }
+  await verifyRestartedProjectFiles(page, restartedFiles);
+  console.log(JSON.stringify({ phase: 'supplied-restarted-browser-files', shape: roots.length, liveShared: !!second }));
   await page.locator('#message-input').fill(second ? 'Read and edit in the named first and second checkouts.' : 'Read and create in the available checkout.');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
@@ -91,7 +98,7 @@ try {
   assert.equal(readFileSync(`${target}/created`, 'utf8'), 'new managed content');
   assert.equal(readFileSync(`${target}/original`, 'utf8'), 'edited managed content');
   assert.equal(readFileSync(`${target}/existing-untracked`, 'utf8'), before[roots.length - 1].untracked);
-  if (second) assert.equal(readFileSync(`${shared}/live`, 'utf8'), 'live shared content');
+  if (second) assert.equal(readFileSync(`${shared}/live`, 'utf8'), restartedShared);
   for (let i = 0; i < roots.length; i++) {
     assert.equal(git(roots[i], 'rev-parse', 'HEAD'), before[i].head);
     assert.equal(git(roots[i], 'worktree', 'list', '--porcelain'), before[i].worktrees);

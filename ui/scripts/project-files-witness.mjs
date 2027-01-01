@@ -2,6 +2,56 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
+const rootResponse = response => /\/api\/managed-projects\/members\/[^/]+\/files$/.test(response.url());
+const summaryFor = (scope, label) => scope.locator('summary').and(scope.getByText(label, { exact: true }));
+const previewFor = (region, text) => region.locator('pre').and(region.getByText(text, { exact: true }));
+
+async function openProjectFiles(page, navigate, mobile) {
+  const observed = page.waitForResponse(rootResponse);
+  // Navigation or opening the controls can fail before we await the request.
+  void observed.catch(() => {});
+  await navigate();
+  const region = page.getByRole('region', { name: 'Project files', exact: true });
+  if (mobile) {
+    await page.getByRole('button', { name: 'Browse project files', exact: true }).filter({ visible: true }).first().click();
+  } else {
+    const expand = page.getByRole('button', { name: 'Expand grounding panel', exact: true });
+    await region.or(expand).filter({ visible: true }).first().waitFor({ state: 'visible' });
+    if (await expand.isVisible()) await expand.click();
+  }
+  const response = await observed;
+  assert.equal(response.status(), 200, await response.text());
+  assert.equal(response.headers()['cache-control'], 'no-store');
+  const { kind, roots } = await response.json();
+  assert.equal(kind, 'roots');
+  await region.waitFor();
+  return { region, roots, endpoint: new URL(response.url()) };
+}
+
+export async function verifyRestartedProjectFiles(page, contents) {
+  const { region, roots, endpoint } = await openProjectFiles(page, () => page.reload(), false);
+  assert.deepEqual(roots.map(root => root.ordinal), contents.map((_, ordinal) => ordinal));
+  for (const { ordinal, label } of roots) {
+    const { name, text } = contents[ordinal];
+    const summary = summaryFor(region, label);
+    await summary.click();
+    const observed = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === endpoint.origin && url.pathname === endpoint.pathname
+        && url.searchParams.get('root') === String(ordinal) && url.searchParams.get('path') === name
+        && url.searchParams.get('text') === 'true';
+    });
+    void observed.catch(() => {});
+    await summary.locator('..').getByRole('button', { name, exact: true }).click();
+    const response = await observed;
+    assert.equal(response.status(), 200, await response.text());
+    assert.equal(response.headers()['cache-control'], 'no-store');
+    assert.deepEqual(await response.json(), { kind: 'text', text });
+    await previewFor(region, text).waitFor({ state: 'visible' });
+    await region.getByRole('button', { name: 'Back to Project files', exact: true }).click();
+  }
+}
+
 // Open the canonical member URL with the production desktop and mobile layouts.
 export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath }) {
   const url = page.url();
@@ -14,7 +64,6 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
       sessionStorage.setItem('project-files-collapse-seeded', 'true');
     }
   });
-  const rootResponse = response => /\/api\/managed-projects\/members\/[^/]+\/files$/.test(response.url());
   const expected = checkouts.length + Number(!!shared);
   let endpoint;
   let proof;
@@ -29,42 +78,26 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
     symlinkSync(privateDir, join(proof, 'outside-link'));
     for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
       await tab.setViewportSize(viewport);
-      const observed = tab.waitForResponse(rootResponse);
-      // Avoid leaving an unhandled rejection if the file controls never mount.
-      void observed.catch(() => {});
-      await tab.goto(url);
-      const region = tab.getByRole('region', { name: 'Project files', exact: true });
-      if (viewport.width < 1025) {
-        await tab.getByRole('button', { name: 'Browse project files', exact: true }).filter({ visible: true }).first().click();
-      } else {
-        const expand = tab.getByRole('button', { name: 'Expand grounding panel', exact: true });
-        await region.or(expand).filter({ visible: true }).first().waitFor({ state: 'visible' });
-        if (await expand.isVisible()) await expand.click();
-      }
-      const response = await observed;
-      assert.equal(response.status(), 200, await response.text());
-      assert.equal(response.headers()['cache-control'], 'no-store');
-      endpoint = new URL(response.url());
-      const { kind, roots } = await response.json();
-      assert.equal(kind, 'roots');
+      const opened = await openProjectFiles(tab, () => tab.goto(url), viewport.width < 1025);
+      const { region, roots } = opened;
+      endpoint = opened.endpoint;
       assert.equal(roots.length, expected);
       assert.equal(new Set(roots.map(root => root.label)).size, expected);
       assert.ok(roots.every(root => !root.label.includes('/') && Object.keys(root).length === 2));
-      await region.waitFor();
       for (const root of roots) {
         const content = root.ordinal < checkouts.length ? checkouts[root.ordinal] : shared;
         assert.ok(content);
-        const summary = region.getByText(root.label, { exact: true });
+        const summary = summaryFor(region, root.label);
         const directory = summary.locator('..');
         await summary.click();
         await directory.getByRole('button', { name: content.name, exact: true }).click();
-        await region.getByText(content.text, { exact: true }).and(region.locator('pre')).waitFor();
+        await previewFor(region, content.text).waitFor();
         await region.getByRole('button', { name: 'Back to Project files' }).click();
         if (root.ordinal === 0) {
-          const nested = directory.getByText(basename(proof), { exact: true });
+          const nested = summaryFor(directory, basename(proof));
           await nested.click();
           await nested.locator('..').getByRole('button', { name: 'note.txt', exact: true }).click();
-          await region.getByText('nested browser text', { exact: true }).and(region.locator('pre')).waitFor();
+          await previewFor(region, 'nested browser text').waitFor();
           await region.getByRole('button', { name: 'Back to Project files' }).click();
           assert.equal(await region.getByText('outside-link', { exact: true }).count(), 0);
           assert.equal(await region.getByText('private-sentinel', { exact: true }).count(), 0);
@@ -73,7 +106,7 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
       assert.equal(await region.getByText('.git', { exact: true }).count(), 0);
       const nestedName = basename(proof);
       const note = region.getByRole('button', { name: 'note.txt', exact: true });
-      const preview = region.locator('pre').getByText('nested browser text', { exact: true });
+      const preview = previewFor(region, 'nested browser text');
       const back = region.getByRole('button', { name: 'Back to Project files' });
       if (viewport.width < 1025) {
         const launch = tab.getByRole('button', { name: 'Browse project files', exact: true }).filter({ visible: true }).first();
@@ -87,7 +120,7 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
         await overlay.waitFor({ state: 'detached' });
         await region.or(expand).filter({ visible: true }).first().waitFor();
         if (await expand.isVisible()) await expand.click();
-        await region.getByText(roots[0].label, { exact: true }).waitFor();
+        await summaryFor(region, roots[0].label).waitFor();
         assert.equal(await region.count(), 1);
         assert.equal(await preview.count(), 0);
         await tab.setViewportSize(viewport);
@@ -96,13 +129,13 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
         assert.equal(await overlay.count(), 0);
         assert.equal(await tab.evaluate(() => document.documentElement.dataset.projectFilesResize), 'same-document');
         await launch.click();
-        await region.getByText(roots[0].label, { exact: true }).waitFor();
+        await summaryFor(region, roots[0].label).waitFor();
         assert.equal(await region.count(), 1);
         assert.equal(await preview.count(), 0);
         assert.equal(await back.count(), 0);
         assert.equal(await note.count(), 0);
-        await region.getByText(roots[0].label, { exact: true }).click();
-        await region.getByText(nestedName, { exact: true }).click();
+        await summaryFor(region, roots[0].label).click();
+        await summaryFor(region, nestedName).click();
         console.error('Project browser witness: same-document mobile→desktop→mobile opens a fresh session');
       }
       // Obtain a real denial while keeping its delivery independent of the
@@ -117,7 +150,9 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
       let releaseDenial;
       const deliverDenial = new Promise(resolve => { releaseDenial = resolve; });
       const forwardedRead = async route => {
-        const response = await route.fetch({ headers: { ...route.request().headers(), 'x-forwarded-for': '192.0.2.1' } });
+        const response = await context.request.get(route.request().url(), {
+          headers: { origin: endpoint.origin, 'x-forwarded-for': '192.0.2.1' },
+        });
         await deliverDenial;
         await route.fulfill({ response });
       };
@@ -127,13 +162,13 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
         const observedDenial = tab.waitForResponse(response => deniedRead(new URL(response.url())));
         void observedRequest.catch(() => {});
         void observedDenial.catch(() => {});
-        await region.getByText('pending', { exact: true }).click();
+        await summaryFor(region, 'pending').click();
         await observedRequest;
         await note.click();
         await preview.waitFor({ state: 'visible' });
         await back.waitFor({ state: 'visible' });
         assert.equal(await note.count(), 0); // Hidden tree is out of the accessibility tree.
-        assert.equal(await region.locator('summary').getByText(nestedName, { exact: true }).count(), 1);
+        assert.equal(await summaryFor(region, nestedName).count(), 1);
         releaseDenial();
         assert.equal((await observedDenial).status(), 404);
         await region.getByText(/Project files unavailable/).waitFor();
@@ -146,12 +181,15 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
       }
       console.error(`Project browser witness: ${viewport.width < 1025 ? 'mobile' : 'desktop'} nested read, ${shared ? 'live shared read, ' : ''}denial clears cached tree and preview`);
     }
-    assert.equal((await context.request.get(new URL('/api/files/list', endpoint).href, { params: { path: ordinaryPath } })).status(), 404);
+    const ownerRead = (url, { headers, ...options } = {}) => context.request.get(url, {
+      ...options, headers: { origin: endpoint.origin, ...headers },
+    });
+    assert.equal((await ownerRead(new URL('/api/files/list', endpoint).href, { params: { path: ordinaryPath } })).status(), 404);
     for (const [path, status] of [['../private-sentinel', 400], ['.git', 400], [`${basename(proof)}/outside-link/private-sentinel`, 404]]) {
-      assert.equal((await context.request.get(endpoint.href, { params: { root: '0', path, text: 'true' } })).status(), status);
+      assert.equal((await ownerRead(endpoint.href, { params: { root: '0', path, text: 'true' } })).status(), status);
     }
     const wrongMember = endpoint.href.replace(/\/members\/[^/]+\/files$/, '/members/missing-member/files');
-    assert.equal((await context.request.get(wrongMember)).status(), 404);
+    assert.equal((await ownerRead(wrongMember)).status(), 404);
     for (const headers of [
       { forwarded: 'for=127.0.0.1' },
       { 'x-forwarded-for': '127.0.0.1, 192.0.2.1' },
@@ -159,7 +197,7 @@ export async function verifyProjectFiles(page, { checkouts, shared, ordinaryPath
       { 'x-forwarded-custom': 'value' },
       { 'x-real-ip': '127.0.0.1' },
     ]) {
-      assert.equal((await context.request.get(endpoint.href, { headers })).status(), 404);
+      assert.equal((await ownerRead(endpoint.href, { headers })).status(), 404);
     }
     const guest = await context.browser().newContext();
     try {

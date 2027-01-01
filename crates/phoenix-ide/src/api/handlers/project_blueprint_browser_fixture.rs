@@ -13461,6 +13461,13 @@ async fn supplied_project_browser_journey(two: bool) {
         status.success(),
         "supplied browser failed: {status}; {remaining}"
     );
+    let restarted_browser = remaining
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|marker| marker["phase"] == "supplied-restarted-browser-files")
+        .expect("supplied post-restart browser files marker");
+    assert_eq!(restarted_browser["shape"], if two { 2 } else { 1 });
+    assert_eq!(restarted_browser["liveShared"], two);
     assert!(
         remaining.contains("supplied-restarted-tools"),
         "{remaining}"
