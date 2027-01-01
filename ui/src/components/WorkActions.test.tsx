@@ -2412,7 +2412,7 @@ describe('WorkControlBar — mobile PR rail (REQ-WAB-011)', () => {
     expect(screen.queryByLabelText('Open pull requests')).not.toBeInTheDocument();
   });
 
-  it('renders disposition guidance beside an actionable PR rail', () => {
+  it('expands the active PR without a hero in a continued transcript', () => {
     enableMobile();
     renderWithProviders(
       <WorkControlBar conversationId="conv-mobile-continued" convModeLabel="Work" phaseType="idle" continuedInConvId="continued-conversation" prStatusHandle={prStatusHandle()} />,
@@ -2420,6 +2420,17 @@ describe('WorkControlBar — mobile PR rail (REQ-WAB-011)', () => {
 
     expect(screen.getByLabelText('Open pull requests')).toBeInTheDocument();
     expect(screen.getByText('Continued — actions are available on the current transcript.')).toBeInTheDocument();
+
+    const activePr = screen.getByRole('button', { name: /#12 open/ });
+    expect(activePr).toHaveAttribute('data-pr-identity', 'o/r#12');
+    fireEvent.click(activePr);
+    expect(activePr).toHaveAttribute('aria-expanded', 'true');
+    const actions = screen.getByTestId('mobile-pr-actions');
+    expect(actions).toHaveTextContent('PR #12');
+    expect(actions.querySelector('.mobile-pr-actions-hero')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Close conversation/ })).not.toBeInTheDocument();
+    fireEvent.click(activePr);
+    expect(activePr).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('keeps Address feedback for a cached PR before associations load', () => {

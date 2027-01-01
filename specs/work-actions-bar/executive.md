@@ -15,8 +15,8 @@ Anchors for that current reality include `ui/src/components/WorkActions.tsx`, `u
 | ID | Summary |
 |----|---------|
 | REQ-WAB-001 | Bar visibility: Work/Branch mode AND phase ∈ {idle, error, recoverable_continuation_failure} |
-| REQ-WAB-002 | Responsive presentation: stable compact desktop rail; mobile PR rail; hero and supporting action groups; freshness stays an actionability cue, not PR status |
-| REQ-WAB-003 | Exactly one primary (glowing) verb across the bar — or none, in the continuation case |
+| REQ-WAB-002 | Responsive presentation: stable compact desktop rail; mobile PR rail; optional hero and supporting action groups; freshness stays an actionability cue, not PR status |
+| REQ-WAB-003 | At most one emphasized primary; none in guidance-only or continued states |
 | REQ-WAB-004 | WorkDisposition derivation: a single derived state, total over every open-PR and stuck-with-PR case |
 | REQ-WAB-005 | RESOLVE zone suppressed in stuck phases (`error`, `recoverable_continuation_failure`) |
 | REQ-WAB-006 | View Browser is not in this bar; the browser session affordance belongs to the work scope, surfaced via the viewer slot |

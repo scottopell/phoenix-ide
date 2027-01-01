@@ -102,8 +102,8 @@ compact rail geometry so metadata refresh does not cause a large layout shift.
 
 WHEN a mobile conversation has no actionable associated PR that the PR rail can represent
 THE SYSTEM SHALL present a compact fallback dock with a concise status row. For non-continued
-dispositions, the status row SHALL appear above one action row that keeps the disposition's primary
-verb directly available, except that an unresolved explicit active-PR selection SHALL replace an
+dispositions with available actions, the status row SHALL appear above an action row that keeps any
+primary directly available, except that an unresolved explicit active-PR selection SHALL replace an
 unsafe PR-targeted or terminal primary with selection recovery. The action row MAY place non-primary
 terminal verbs in an overflow menu. A continued disposition SHALL remain status-only because it has
 no legal primary or terminal verbs. Full
@@ -113,7 +113,7 @@ render full guidance as a wrapping sibling of its actions.
 
 WHEN the user activates a PR in the rail
 THE SYSTEM SHALL make that PR the explicit active PR through `pr-association` and expand an action
-region upward from the rail. The expanded region SHALL present the active PR's single hero action
+region upward from the rail. When a primary action is available, the expanded region SHALL present it
 separately from its supporting context actions. Closing or switching the expanded region changes
 only presentation; it does not create a parallel active-PR selection. The StateBar active-PR selector
 SHALL be hidden only while the Work Actions rail can represent and owns that selection.
@@ -122,8 +122,8 @@ SHALL be hidden only while the Work Actions rail can represent and owns that sel
 
 ### REQ-WAB-003: Single Primary Across the Entire Bar
 
-THE SYSTEM SHALL render exactly one button as the glowing primary at any time across the action
-surface — or, in the continuation case, no primary at all.
+THE SYSTEM SHALL emphasize at most one primary action across the action surface. A guidance-only
+or continuation state has no primary.
 
 WHEN `WorkDisposition` produces a RESOLVE verb (idle phase only), that verb is the primary.
 WHEN `WorkDisposition` suppresses RESOLVE (stuck phases) or there is no push-forward action
@@ -138,13 +138,11 @@ A RESOLVE disposition may additionally carry a single **secondary** link-out (th
 the primary and never glows; it exists only alongside an `address_feedback` primary. This does
 not violate the single-primary rule: there is still exactly one glowing button.
 
-In the active-PR rail, the expanded region SHALL emphasize exactly one hero action. Supporting
-review, link-out, and Close conversation guidance SHALL remain visually secondary. Close SHALL
-never be inferred as the rail's hero action from repository structure alone; when legal, it remains
-available only among supporting context actions.
+In the active-PR rail, supporting actions SHALL remain visually secondary. A supporting Close
+control SHALL NOT be promoted to fill an otherwise empty primary slot.
 
 **Design:** A single glowing button is the user's answer to "what do I do next?" The
-presentation carries the primary as a single slot selector (REVIEW / RESOLVE / Close /
+presentation carries the primary as a single slot selector (RESOLVE / Close /
 none), so two glowing buttons are structurally unrepresentable rather than forbidden by a
 runtime check. The secondary link is a separate, non-primary slot — present-or-absent,
 never glowing — so it cannot collapse into a second primary.
@@ -194,7 +192,7 @@ FINISH rows), total over PR state:
 |---|---|---|
 | merged | `Close conversation` | — |
 | closed unmerged | `Close conversation` | "PR #N closed without merge — close when you're done with this thread of work." |
-| open / draft / failing / pending | `Close conversation` available as a secondary FINISH action only | "PR #N still open — resolve on GitHub or review the diff before closing." |
+| open / draft / failing / pending | `Close conversation` available as a secondary FINISH action only | "PR #N still open — resolve on GitHub or review the changes locally before closing." |
 | no PR found (refresh ok) | `Close conversation` | — |
 | gh unavailable | `Close conversation` | "GitHub status unavailable — close only if you're satisfied from local review." |
 
@@ -216,9 +214,9 @@ glyph and open GitHub in a new tab — neither performs the merge in Phoenix (RE
 Rows 8a–8c split no-PR work by the typed work-change summary. Clean no-PR work may honestly
 close. Dirty no-PR work is not terminal: if the local committed work is pushed to a matching
 GitHub remote branch, the bar may offer an honest `Create PR on GitHub ↗` link; otherwise
-`View Diff` is the safe primary. Uncommitted changes, unpushed commits, remote divergence,
-unknown remote state, and non-GitHub remotes all route to `View Diff`. The bar never makes
-commit, push, merge, or terminal automation the hero.
+the bar SHALL show guidance for the current work state without a primary action. Guidance to inspect
+changes refers to the local checkout. The bar never makes commit, push, merge, or terminal automation
+the hero for this state.
 
 bar. The bar re-derives the disposition on every render. The `check_state` and
 `feedback_freshness` signals are read as typed fields on `PrStatusView`, never reconstructed
@@ -332,10 +330,10 @@ THE SYSTEM SHALL render a thin PR rail directly above the conversation input tha
 - uses the full repository-plus-PR identity when selecting or expanding a PR.
 
 WHEN the active PR is expanded
-THE SYSTEM SHALL animate a non-modal action region into rows above the rail. The first row SHALL
-contain the single hero action. A supporting row SHALL provide the legal GitHub link-out,
-and Close controls without promoting Close as the suggested action. The action region SHALL expose
-active-PR branch context and SHALL collapse when the active PR is activated again.
+THE SYSTEM SHALL animate a non-modal action region above the rail that identifies the active PR.
+The region SHALL show a hero row only when a primary action is available and SHALL retain legal
+supporting actions, including GitHub and Close controls when applicable. The action region SHALL
+collapse when the active PR is activated again.
 
 The rail SHALL NOT store a parallel active PR, infer by recency, show closed PRs as selectable, or
 reinterpret a compatibility primary-PR projection as authoritative.
@@ -348,7 +346,8 @@ THE SYSTEM SHALL render a persistent PR rail whose entries identify each PR by n
 branch, open-or-draft state, and targeted feedback freshness.
 
 WHEN the user activates the explicit active PR
-THE SYSTEM SHALL expand or collapse the active PR's hero and supporting action groups.
+THE SYSTEM SHALL expand or collapse the active PR's action region, showing a hero only when a
+primary action is available.
 WHEN the user activates another PR
 THE SYSTEM SHALL pin that PR through the shared `pr-association` selection authority before
 expanding it.
