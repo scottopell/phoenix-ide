@@ -597,7 +597,7 @@ fn unavailable_root_index(
         .roots
         .iter()
         .position(|configured| configured.location == root.configured_location)?;
-    if reason.starts_with("read root directory: ") {
+    if reason.starts_with("resolve root: ") || reason.starts_with("read root directory: ") {
         return Some(index);
     }
     let observed = crate::project_root_observation::observe_blueprint(project);
@@ -745,14 +745,19 @@ mod tests {
             .unwrap()
             .success());
         for (index, root) in project.roots.iter().enumerate() {
-            let error = BlueprintValidationError::Root {
-                root: RootDiagnostic {
-                    configured_location: root.location.clone(),
-                    resolved_path: None,
-                },
-                reason: "read root directory: injected permission denied".into(),
-            };
-            assert_eq!(unavailable_root_index(&project, &error), Some(index));
+            for reason in [
+                "resolve root: injected permission denied",
+                "read root directory: injected permission denied",
+            ] {
+                let error = BlueprintValidationError::Root {
+                    root: RootDiagnostic {
+                        configured_location: root.location.clone(),
+                        resolved_path: None,
+                    },
+                    reason: reason.into(),
+                };
+                assert_eq!(unavailable_root_index(&project, &error), Some(index));
+            }
         }
         let invalid = BlueprintValidationError::Root {
             root: RootDiagnostic {
