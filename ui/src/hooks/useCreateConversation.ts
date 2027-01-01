@@ -337,7 +337,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         const observation = await api.getProductConversationCreation(marker.successor);
         const current = readManagedRecoveryDraft();
         if (!active || current?.requestId !== marker.requestId || current.successor !== marker.successor) return;
-        if (observation.kind !== 'published' || observation.request_id !== marker.successor) throw new Error('The saved Project recovery is unavailable.');
+        if ((observation.kind !== 'published' && observation.kind !== 'historical_published') || observation.request_id !== marker.successor) throw new Error('The saved Project recovery is unavailable.');
         clearPublishedManagedRecoveryDraft(marker.successor);
         if (readManagedRecoveryDraft() !== null) throw new Error('Unable to clear the completed Project recovery marker.');
         recoveryDraftRestoreReady.current = true;
@@ -751,6 +751,11 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const handleSend = async () => {
     const trimmed = draft.trim();
     if (!trimmed && (managedProject || (images.length === 0 && files.length === 0))) return;
+    if (managedProject && (images.length > 20 || images.some(image => !image.media_type.trim() || !image.data.trim())
+      || images.reduce((total, image) => total + new TextEncoder().encode(image.data).length, 0) > 35_000_000)) {
+      setError('Invalid Project creation intent');
+      return;
+    }
     const recovery = readManagedRecoveryDraft();
     if (activeRequestRef.current || submissionInFlightRef.current || creating
       || managedSelectionStale || recoverySelectionRequired || (recovery !== null && (!managedProject || !recovery.requestId || recovery.requestId !== selectedRecoveryId.current))

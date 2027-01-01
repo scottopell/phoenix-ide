@@ -122,7 +122,10 @@ async function competingUiSelectionRace() {
     await loser.waitForFunction(() => sessionStorage.getItem('phoenix-managed-recovery-draft') === null);
     assert.equal(await loser.locator('textarea.new-conv-textarea:visible').inputValue(), ordinaryDraft);
     assert.equal(await loser.getByText('The original Project selection is not restored. Select a Project above before sending.').count(), 0);
-    console.log(JSON.stringify({ phase: 'competing-ui-selection-race', competing_ui_selections: true, one_successor_post: true, unrelated_draft: true, publication: true }));
+    await loser.locator('textarea.new-conv-textarea:visible').fill(`${ordinaryDraft} edited`);
+    assert.equal(await loser.locator('textarea.new-conv-textarea:visible').inputValue(), `${ordinaryDraft} edited`);
+    await loser.waitForFunction(() => [...document.querySelectorAll('button.new-conv-send')].some(button => button.getClientRects().length && !button.disabled));
+    console.log(JSON.stringify({ phase: 'competing-ui-selection-race', competing_ui_selections: true, one_successor_post: true, unrelated_draft: true, publication: true, loser_reload_ordinary_draft: true }));
   } finally { await context.close(); }
 }
 
@@ -280,6 +283,7 @@ async function restoredSymlinkCollisionJourney(workspace) {
     mkdirSync(collisionTarget);
     mkdirSync(validTarget);
     symlinkSync(validTarget, alias);
+    const freshProject = await createRaceProject(context, `Fresh collision selection ${workspace}`, second);
     const response = await write(context, '/api/managed-projects', { name: `Resolved name collision ${workspace}`, checkout_one: source, checkout_two: second, shared_folder: alias });
     assert.equal(response.status(), 201, await response.text());
     const project = await response.json();
@@ -318,6 +322,11 @@ async function restoredSymlinkCollisionJourney(workspace) {
     assert.equal(decision.request_id, original.creation.request_id);
     await page.getByText('The original Project selection is not restored. Select a Project above before sending.').waitFor();
     assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), objective);
+    const picker = page.getByRole('region', { name: 'Managed Projects' }).getByLabel('Project', { exact: true });
+    await picker.selectOption(freshProject.id);
+    assert.equal(await picker.inputValue(), freshProject.id);
+    assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), objective);
+    assert.equal(await page.locator('button.new-conv-send:visible').isEnabled(), true);
     const late = await write(context, memberPath, original);
     assert.equal(late.status(), 400, await late.text());
     assert.equal((await late.json()).error_type, 'managed_request_settled');

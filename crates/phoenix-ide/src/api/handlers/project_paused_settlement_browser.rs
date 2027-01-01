@@ -98,7 +98,7 @@ async fn paused_project_settlement_real_browser() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let output = tokio::time::timeout(
+    let output = phoenix_time::timer::timeout(
         std::time::Duration::from_secs(600),
         child.wait_with_output(),
     )
@@ -139,6 +139,7 @@ async fn paused_project_settlement_real_browser() {
                 "one_successor_post",
                 "unrelated_draft",
                 "publication",
+                "loser_reload_ordinary_draft",
             ][..],
         ),
         (

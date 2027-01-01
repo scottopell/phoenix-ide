@@ -65,7 +65,7 @@ function installIndexedDb(): void {
             queueMicrotask(() => {
               request['result'] = records.get(key);
               (request['onsuccess'] as (() => void) | null)?.();
-              queueMicrotask(() => transaction.oncomplete?.());
+              queueMicrotask(() => queueMicrotask(() => { if (!aborted) transaction.oncomplete?.(); }));
             });
             return request;
           },

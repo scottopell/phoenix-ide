@@ -1788,7 +1788,7 @@ impl Database {
         Ok(inserted)
     }
 
-    /// Settle an ambiguous managed Project request under the same SQLite writer
+    /// Settle an ambiguous managed Project request under the same `SQLite` writer
     /// lock used by admission. The resolver must apply the normal replay rules.
     #[cfg(unix)]
     pub async fn settle_managed_project_request_classified<F>(
@@ -1836,6 +1836,14 @@ impl Database {
                 let saved: String = sqlx::query_scalar("SELECT intent_fingerprint FROM project_successor_submissions WHERE request_id=?1")
                     .bind(request_id).fetch_one(&mut *tx).await?;
                 if saved != fingerprint { return Ok(PausedProjectSettlement::Conflict); }
+            }
+            if let Some((outcome, _, accepted, saved)) = &receipt {
+                if outcome == "accepted" && saved == &fingerprint {
+                    let product = accepted.as_ref().ok_or_else(|| DbError::Serialization("accepted settlement omitted its product ID".to_string()))?;
+                    return if job.as_ref().is_some_and(|job| job.product_conversation_id.as_str() == product) {
+                        Ok(PausedProjectSettlement::Accepted(product.clone()))
+                    } else { Ok(PausedProjectSettlement::Conflict) };
+                }
             }
             let mut matched = None;
             let job_exists = job.is_some();
@@ -2228,6 +2236,7 @@ impl Database {
     }
 
     #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
     pub async fn accept_managed_project_member_with_submission_classified<F>(
         &self,
         request_id: &str,
@@ -10995,6 +11004,7 @@ mod product_creation_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn paused_settlement_reserves_successor_and_fences_late_admission() {
         let db = Database::open_in_memory().await.unwrap();
         let roots = vec![
@@ -11435,7 +11445,7 @@ mod product_creation_tests {
                         .load_product_creation_job(&race_successor)
                         .await
                         .unwrap()
-                        .is_none())
+                        .is_none());
                 }
                 outcome => panic!("inconsistent reserved admission and settlement: {outcome:?}"),
             }
@@ -11850,6 +11860,66 @@ mod product_creation_tests {
             .unwrap()
             .unwrap(),
             ProductCreationAcceptOutcome::Replayed(_)
+        ));
+        let mut explicit_model = intent.clone();
+        explicit_model.model = Some("model-m".to_string());
+        assert!(matches!(
+            db.accept_managed_project_member_classified(
+                "model-replay",
+                "p",
+                &expected,
+                Some(&capture),
+                |_| Ok(explicit_model.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        let mut omitted_model = paused_intent(&explicit_model);
+        omitted_model.model = None;
+        let first_model_settlement = db
+            .settle_managed_project_request_classified(
+                "model-replay",
+                "p",
+                &expected,
+                &omitted_model,
+                |_| Ok(explicit_model.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        let explicit_model_settlement = db
+            .settle_managed_project_request_classified(
+                "model-replay",
+                "p",
+                &expected,
+                &paused_intent(&explicit_model),
+                |_| Ok(explicit_model.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!((first_model_settlement, explicit_model_settlement),
+            (PausedProjectSettlement::Accepted(first), PausedProjectSettlement::Accepted(second)) if first == second)
+        );
+        assert!(matches!(
+            db.settle_managed_project_request_classified(
+                "model-replay",
+                "p",
+                &expected,
+                &paused_intent(&other),
+                |_| Ok(other.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            PausedProjectSettlement::Conflict
         ));
         let settled = db
             .settle_managed_project_request_classified(

@@ -126,7 +126,10 @@ describe('exact-request creation observation', () => {
       creationStoreState.activeRequestId = requestId;
     });
     creationStoreMock.clearActiveProductCreationRequestId.mockReset().mockImplementation((id: string) => { if (creationStoreState.activeRequestId === id) creationStoreState.activeRequestId = null; });
-    creationStoreMock.listFreshProjectRecoveries.mockReset().mockImplementation(async () => [...creationStoreState.records.values()].filter((item: any) => item.kind === 'paused' || item.kind === 'recovery-ready' || (item.kind === 'uncertain' && item.recoveryOriginalRequestId)));
+    creationStoreMock.listFreshProjectRecoveries.mockReset().mockImplementation(async () => [...creationStoreState.records.values()].filter((item): boolean => {
+      if (!item || typeof item !== 'object' || !('kind' in item)) return false;
+      return item.kind === 'paused' || item.kind === 'recovery-ready' || (item.kind === 'uncertain' && 'recoveryOriginalRequestId' in item && !!item.recoveryOriginalRequestId);
+    }));
     creationStoreMock.saveFreshProjectRecovery.mockReset().mockImplementation(async (stored: { successorRequestId: string; request: { request_id: string } }) => { creationStoreState.records.delete(stored.request.request_id); creationStoreState.records.set(stored.successorRequestId, stored); });
     creationStoreMock.bindFreshProjectIntent.mockReset().mockImplementation(async (id: string, stored: unknown) => { creationStoreState.records.set(id, stored); });
     apiMock.settlePausedProject.mockReset();
@@ -195,6 +198,25 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
 
+  it('does not bind an image-only managed recovery before a valid objective is entered', async () => {
+    const request = { request_id: 'original', cwd: '/checkout', objective: 'Original', model: 'model-1', images: [{ media_type: 'image/png', data: 'aW1hZ2U=' }] };
+    const ready = { version: 3, kind: 'recovery-ready', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing', successorRequestId: 'successor' };
+    creationStoreState.records.set('successor', ready);
+    recoveryDraft.writeRecoveryDraft(request.objective, 'original', 'successor');
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    act(() => {
+      hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/checkout', checkout_two: '/second', shared_folder: '/shared' });
+      hook.result.current.setDraft('   ');
+    });
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(hook.result.current.canSend).toBe(false);
+    expect(creationStoreMock.bindFreshProjectIntent).not.toHaveBeenCalled();
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    expect(creationStoreState.records.get('successor')).toEqual(ready);
+  });
+
   it('keeps the paused request active when saving settlement recovery fails', async () => {
     const request = { request_id: 'original', cwd: '/checkout', objective: 'Preserved', model: 'model-1' };
     const paused = { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing' };
@@ -242,6 +264,27 @@ describe('exact-request creation observation', () => {
     await act(async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); });
     expect(hook.navigate).toHaveBeenCalledWith(published.canonical_route);
     expect(readManagedRecoveryDraft()).toEqual({ requestId: 'request-1', successor: 'different-successor' });
+  });
+
+  it('releases a missing successor marker only after exact publication and restores the ordinary draft', async () => {
+    localStorage.setItem('phoenix-new-conversation-draft', 'Ordinary draft');
+    recoveryDraft.writeRecoveryDraft('Managed objective', 'original', 'request-1');
+    apiMock.getProductConversationCreation.mockResolvedValueOnce(published);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); });
+    expect(readManagedRecoveryDraft()).toBeNull();
+    expect(hook.result.current.recoverySelectionRequired).toBe(false);
+    expect(hook.result.current.draft).toBe('Ordinary draft');
+    expect(apiMock.getProductConversationCreation).toHaveBeenCalledWith('request-1');
+  });
+
+  it('retains a missing successor marker when publication is not confirmed', async () => {
+    recoveryDraft.writeRecoveryDraft('Managed objective', 'original', 'request-1');
+    apiMock.getProductConversationCreation.mockResolvedValueOnce(pending);
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); });
+    expect(readManagedRecoveryDraft()).toEqual({ requestId: 'original', successor: 'request-1' });
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
   });
 
   it('settles submit on acceptance, observes pending/retry serially, and navigates only on exact publication', async () => {
@@ -699,17 +742,20 @@ describe('exact-request creation observation', () => {
   });
 
   it('releases accepted identity and storage on authoritative exact deletion 404', async () => {
-    apiMock.getProductConversationCreation.mockRejectedValueOnce(new ApiResponseError('Not found', 404));
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
     const hook = mountCreation();
     await prepareCreation(hook);
     await act(async () => { await hook.result.current.handleSend(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     expect(hook.result.current.error).toContain('removed from the server');
     expect(hook.result.current.canSend).toBe(true);
     expect(hook.result.current.creating).toBe(false);
     expect(storedCreation()).toBeNull();
     expect(hook.result.current.creationObservation).toBeNull();
+    const checksAtRelease = apiMock.getProductConversationCreation.mock.calls.length;
+    expect(checksAtRelease).toBeGreaterThanOrEqual(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
-    expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(1);
+    expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(checksAtRelease);
     expect(apiMock.createProductConversation).toHaveBeenCalledTimes(1);
     expect(hook.navigate).not.toHaveBeenCalled();
   });
@@ -728,7 +774,7 @@ describe('exact-request creation observation', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     expect(hook.result.current.error).toContain('did not match');
     expect(hook.navigate).not.toHaveBeenCalled();
-    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
     expect(hook.result.current.canSend).toBe(true);
     expect(hook.result.current.error).toContain('removed from the server');
   });
@@ -766,7 +812,8 @@ describe('exact-request creation observation', () => {
     apiMock.getProductConversationCreation.mockResolvedValue(terminal);
     const hook = mountCreation();
     await prepareCreation(hook);
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); });
+    expect(hook.result.current.creationObservation?.kind).toBe(terminal.kind);
     act(() => hook.result.current.invalidateManagedProject());
     act(() => hook.result.current.startOverFromCreation('request-1', {
       cwd: '/repo', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
@@ -1086,7 +1133,8 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
 
-  it.each([400, 409])('restores a managed recovery draft after HTTP %s rejection and reload', async (status) => {
+  it.each([400, 409])('retains a managed recovery after HTTP %s rejection and reload', async (status) => {
+    vi.mocked(generateUUID).mockReturnValue('request-2');
     seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
     apiMock.creationRecoveryDestination.mockResolvedValue('managed');
     apiMock.getProductConversationCreation.mockResolvedValue(failed);
@@ -1103,12 +1151,13 @@ describe('exact-request creation observation', () => {
       hook.result.current.setDraft('Edited recovery objective');
       hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected-checkout', checkout_two: '/second', shared_folder: '/shared' });
     });
+    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
     await act(async () => { await hook.result.current.handleSend(); });
-    expect(storedCreation()).toBeNull();
+    expect(storedCreation()).toMatchObject({ kind: 'paused', request: { request_id: 'request-2', objective: 'Edited recovery objective' } });
     expect(hook.result.current.draft).toBe('Edited recovery objective');
     if (status === 400) expect(hook.result.current.error).toBe(guidance);
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
-    expect(readManagedRecoveryDraft()).toMatchObject({ requestId: 'request-1' });
+    expect(readManagedRecoveryDraft()).toMatchObject({ requestId: 'request-2' });
     expect(sessionStorage.getItem('phoenix-managed-recovery-draft')).not.toContain('Edited recovery objective');
     hook.unmount();
     const reloaded = mountCreation();
@@ -1148,7 +1197,7 @@ describe('exact-request creation observation', () => {
         request: { request_id: 'request-2', objective: 'Edited recovery objective' },
       });
       expect(hook.result.current.creating).toBe(true);
-      expect(hook.result.current.error).toContain('Unable to restore the Project recovery draft');
+      expect(hook.result.current.error).toContain('Unable to preserve the rejected Project request');
     } finally {
       storage.mockRestore();
     }

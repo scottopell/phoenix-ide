@@ -355,7 +355,16 @@ fn validate_managed_creation_intent(
     request: &crate::api::types::CreateProductConversationRequest,
 ) -> Result<(), super::AppError> {
     use super::AppError;
-    if request.objective.trim().is_empty()
+    if uuid::Uuid::parse_str(&request.request_id).is_err()
+        || request.objective.trim().is_empty()
+        || request
+            .model
+            .as_ref()
+            .is_some_and(|model| model.trim().is_empty())
+        || request
+            .access_plan
+            .as_ref()
+            .is_some_and(|plan| plan.trim().is_empty())
         || request.images.len() > 20
         || request
             .images
@@ -634,6 +643,25 @@ mod tests {
             .ends_with("token-0"));
         assert!(older.next_before.is_none());
         assert!(newest.guidance.contains("?before=<next_before>"));
+    }
+
+    #[test]
+    fn invalid_managed_intent_is_rejected_before_successor_binding() {
+        let request = |objective: &str, model: Option<&str>| {
+            serde_json::from_value::<crate::api::types::CreateProductConversationRequest>(
+                serde_json::json!({
+                    "request_id": "6e9405d3-4cb4-49a8-b1fc-72a4c20f6971",
+                    "cwd": "/checkout",
+                    "objective": objective,
+                    "model": model,
+                    "images": [{"media_type": "image/png", "data": "aW1hZ2U="}]
+                }),
+            )
+            .unwrap()
+        };
+        assert!(validate_managed_creation_intent(&request(" ", None)).is_err());
+        assert!(validate_managed_creation_intent(&request("objective", Some(" "))).is_err());
+        assert!(validate_managed_creation_intent(&request("objective", None)).is_ok());
     }
 
     #[test]
