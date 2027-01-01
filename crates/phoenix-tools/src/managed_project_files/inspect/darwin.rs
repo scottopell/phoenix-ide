@@ -12,7 +12,12 @@ const AT_RESOLVE_BENEATH: libc::c_int = 0x2000;
 const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
 const ENOTCAPABLE: libc::c_int = 107;
 
-pub(super) fn constrained(
+/// Open a checkout-relative descriptor without following links.
+/// Darwin callers separately check the returned descriptor's device.
+///
+/// # Errors
+/// Returns the lookup error if the path cannot be opened with these constraints.
+pub fn constrained(
     root: &File,
     path: &CStr,
     directory: bool,
@@ -29,7 +34,11 @@ pub(super) fn constrained(
     opened(unsafe { libc::openat(root.as_raw_fd(), path.as_ptr(), flags) })
 }
 
-pub(super) fn inspect(root: &File, path: &CStr) -> io::Result<libc::stat> {
+/// Stat beneath a directory without following links. A final link may be returned as a link.
+///
+/// # Errors
+/// Returns the lookup error if the path cannot be statted with these constraints.
+pub fn inspect(root: &File, path: &CStr) -> io::Result<libc::stat> {
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: stat is initialized by fstatat on success.
     if unsafe {
@@ -74,12 +83,18 @@ pub(super) fn verify_text_descriptor(key: (u64, u64), meta: &Metadata) -> io::Re
     Ok(())
 }
 
-pub(super) fn pin_directory(dir: &File) -> io::Result<()> {
+pub(super) fn verify_open_pin(dir: &File, metadata: &Metadata) -> io::Result<()> {
     let dot = constrained(dir, c".", true, true)?;
-    if !same(&dir.metadata()?, &dot.metadata()?)
+    if !same(metadata, &dot.metadata()?)
         || !refused_with(constrained(dir, c"..", true, true), ENOTCAPABLE)
-        || !refused_with(inspect(dir, c".."), ENOTCAPABLE)
     {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub(super) fn verify_stat_pin(dir: &File) -> io::Result<()> {
+    if !refused_with(inspect(dir, c".."), ENOTCAPABLE) {
         return Err(denied());
     }
     Ok(())
@@ -107,9 +122,10 @@ fn probe() -> io::Result<()> {
     std::fs::read_link("/var")?;
     let slash = File::open("/")?;
     let private = constrained(&slash, c"private", true, false)?;
-    pin_directory(&private)?;
-    let dot = inspect(&private, c".")?;
     let metadata = private.metadata()?;
+    verify_open_pin(&private, &metadata)?;
+    verify_stat_pin(&private)?;
+    let dot = inspect(&private, c".")?;
     if identity(&dot) != Some((metadata.dev(), metadata.ino())) {
         return Err(denied());
     }

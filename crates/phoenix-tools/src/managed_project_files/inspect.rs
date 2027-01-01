@@ -12,7 +12,7 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 mod darwin;
 #[cfg(target_os = "macos")]
-use darwin::constrained;
+pub use darwin::{constrained, inspect as stat_beneath};
 
 /// Whether the platform provides the inspection lookup primitives.
 #[must_use]
@@ -67,8 +67,18 @@ fn opened(fd: libc::c_int) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Open a checkout-relative descriptor without following links.
+/// On Linux, `within_root` also disallows mount crossings.
+///
+/// # Errors
+/// Returns the lookup error if the path cannot be opened with these constraints.
 #[cfg(target_os = "linux")]
-fn constrained(root: &File, path: &CStr, directory: bool, within_root: bool) -> io::Result<File> {
+pub fn constrained(
+    root: &File,
+    path: &CStr,
+    directory: bool,
+    within_root: bool,
+) -> io::Result<File> {
     #[repr(C)]
     struct OpenHow {
         flags: u64,
@@ -116,11 +126,17 @@ fn probe_linux() -> io::Result<()> {
     Ok(())
 }
 
-fn same(a: &Metadata, b: &Metadata) -> bool {
+/// Whether both metadata snapshots identify the same filesystem object.
+#[must_use]
+pub fn same(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-fn pin(root: &Path, identity: &str) -> io::Result<File> {
+/// Open a captured directory without following links and verify its device and inode.
+///
+/// # Errors
+/// Refuses a mismatched identity or a failed confined open or Darwin open probe.
+pub fn pin_root(root: &Path, identity: &str) -> io::Result<File> {
     let slash = File::open("/")?;
     let path = root.strip_prefix(Path::new("/")).map_err(|_| denied())?;
     if path.as_os_str().is_empty() {
@@ -133,12 +149,26 @@ fn pin(root: &Path, identity: &str) -> io::Result<File> {
         return Err(denied());
     }
     #[cfg(target_os = "macos")]
-    darwin::pin_directory(&fd)?;
+    darwin::verify_open_pin(&fd, &m)?;
     Ok(fd)
 }
 
 #[cfg(target_os = "linux")]
-fn readable(fd: &File) -> io::Result<File> {
+use self::pin_root as pin;
+
+#[cfg(target_os = "macos")]
+fn pin(root: &Path, identity: &str) -> io::Result<File> {
+    let fd = pin_root(root, identity)?;
+    darwin::verify_stat_pin(&fd)?;
+    Ok(fd)
+}
+
+/// Reopen a Linux lookup descriptor for reading, verifying the same physical object.
+///
+/// # Errors
+/// Refuses a failed reopen or identity mismatch.
+#[cfg(target_os = "linux")]
+pub fn readable(fd: &File) -> io::Result<File> {
     let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
     let read = File::open(path)?;
     if !same(&fd.metadata()?, &read.metadata()?) {
@@ -285,7 +315,9 @@ fn check_identity(meta: &Metadata, root: &Metadata, excluded: &[(u64, u64)]) -> 
     Ok(())
 }
 
-fn safe_file(meta: &Metadata) -> bool {
+/// Whether the descriptor names a regular file with exactly one hard link.
+#[must_use]
+pub fn safe_file(meta: &Metadata) -> bool {
     meta.is_file() && meta.nlink() == 1
 }
 
