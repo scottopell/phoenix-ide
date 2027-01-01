@@ -114,6 +114,8 @@ pub(super) fn available() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStrExt;
+
     use super::*;
 
     #[test]
@@ -125,7 +127,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = File::open(tmp.path()).unwrap();
         let root_meta = root.metadata().unwrap();
-        use std::os::unix::ffi::OsStrExt;
         let path = tmp.path().canonicalize().unwrap().join("pipe");
         let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: path is an absolute C string in a disposable directory.

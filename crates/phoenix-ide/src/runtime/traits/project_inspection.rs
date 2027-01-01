@@ -113,6 +113,38 @@ impl<'a> CheckoutBoundary<'a> {
     }
 }
 
+fn protected_runtime_paths(
+    env: &phoenix_core::runtime_env::PhoenixRuntimeEnvironment,
+    live_db: Option<PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut protected = vec![
+        env.phoenix_home(),
+        env.data_dir().to_owned(),
+        env.attachments_dir(),
+        env.codex_home().to_owned(),
+        env.tmp_root().to_owned(),
+        env.prod_log_path(),
+        env.chromium_cache_dir(),
+        env.user_config_path().map_err(|_| REFUSED)?,
+    ];
+    for db in std::iter::once(env.db_path()).chain(live_db) {
+        for extension in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = db.as_os_str().to_owned();
+            sidecar.push(extension);
+            protected.push(PathBuf::from(sidecar));
+        }
+        protected.push(db);
+    }
+    let logs = crate::logging::process_log_config();
+    for path in [&logs.file, &logs.fatal_file].into_iter().flatten() {
+        let absolute = std::path::absolute(path).map_err(|_| REFUSED)?;
+        // Protect the namespace for rotation and fatal diagnostic temporaries.
+        protected.push(absolute.parent().ok_or(REFUSED)?.to_owned());
+        protected.push(absolute);
+    }
+    Ok(protected)
+}
+
 type CapturedRoot = (String, Option<String>, Option<String>, Option<String>);
 type ManagedCheckout = (String, String, String, String);
 
@@ -133,7 +165,7 @@ pub(super) async fn check(
     if source.is_empty() {
         return Err(REFUSED.into());
     }
-    let managed: Vec<ManagedCheckout> = if managed_workspace.is_some() {
+    let settled_checkouts: Vec<ManagedCheckout> = if managed_workspace.is_some() {
         sqlx::query_as(
             "SELECT r.resource_identity, e.checkout_identity, e.registration_identity, e.common_identity \
              FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r \
@@ -158,39 +190,16 @@ pub(super) async fn check(
         #[cfg(target_os = "linux")]
         verify_inspection_mount(&root).map_err(|_| REFUSED)?;
         let boundary = CheckoutBoundary::new(&root)?;
-        let mut protected = vec![
-            env.phoenix_home(),
-            env.data_dir().to_owned(),
-            env.attachments_dir(),
-            env.codex_home().to_owned(),
-            env.tmp_root().to_owned(),
-            env.prod_log_path(),
-            env.chromium_cache_dir(),
-            env.user_config_path().map_err(|_| REFUSED)?,
-        ];
-        for db in std::iter::once(env.db_path()).chain(live_db) {
-            for extension in ["-wal", "-shm", "-journal"] {
-                let mut sidecar = db.as_os_str().to_owned();
-                sidecar.push(extension);
-                protected.push(PathBuf::from(sidecar));
-            }
-            protected.push(db);
-        }
-        let logs = crate::logging::process_log_config();
-        for path in [&logs.file, &logs.fatal_file].into_iter().flatten() {
-            let absolute = std::path::absolute(path).map_err(|_| REFUSED)?;
-            // Protect the namespace for rotation and fatal diagnostic temporaries.
-            protected.push(absolute.parent().ok_or(REFUSED)?.to_owned());
-            protected.push(absolute);
-        }
         let mut denied = Vec::new();
-        for path in protected {
+        for path in protected_runtime_paths(&env, live_db)? {
             denied.extend(boundary.exclude(&path)?);
         }
         match workspace {
             Some(workspace)
                 if root.parent() == Some(workspace.as_path())
-                    && managed.iter().any(|(path, ..)| Path::new(path) == root) =>
+                    && settled_checkouts
+                        .iter()
+                        .any(|(path, ..)| Path::new(path) == root) =>
             {
                 // Only the verified child of this published workspace is readable.
                 if let Some(parent) = parent {
@@ -223,7 +232,7 @@ pub(super) async fn check(
                 _ => return Err(REFUSED.into()),
             }
         }
-        for (path, checkout, registration, common) in managed {
+        for (path, checkout, registration, common) in settled_checkouts {
             let (identity, paths) = checkout_registration(Path::new(&path)).map_err(|_| REFUSED)?;
             // The recorded registration also has a fingerprint, checked by the workspace resolver.
             if identity.checkout != checkout
