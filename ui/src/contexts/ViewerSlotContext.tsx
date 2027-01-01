@@ -371,12 +371,15 @@ export function ViewerSlotProvider({
   // carries viewer params is left alone (browser back/forward, shared link).
   const enteredScopeRef = useRef<string | undefined | typeof UNSET_SCOPE>(UNSET_SCOPE);
   const restorationScheduledForScopeRef = useRef<string | undefined>(undefined);
+  // A discarded Diff entry stays authoritative through the first known session flag.
+  const retiredViewerEntryScopeRef = useRef<string | undefined>(undefined);
   const [restorationSettledScope, setRestorationSettledScope] = useState<string | undefined | typeof UNSET_SCOPE>(UNSET_SCOPE);
   const browserSessionReady = browserSessionStateLoaded && browserSessionActive !== undefined;
   useEffect(() => {
     const isEntry = enteredScopeRef.current !== scopeKey;
     if (!isEntry) return;
     restorationScheduledForScopeRef.current = undefined;
+    retiredViewerEntryScopeRef.current = searchParams.get(VIEWER_PARAM) === 'diff' ? scopeKey : undefined;
     // Record URL-authoritative entries before normalization replaces the URL,
     // even when browser readiness is still pending.
     if (
@@ -394,14 +397,15 @@ export function ViewerSlotProvider({
       setRestorationSettledScope(scopeKey);
       return;
     }
-    if (!browserSessionReady) return;
     const stored = getLastViewer(scopeKey);
-    if (!stored) {
+    const storedParams = stored ? new URLSearchParams(stored) : undefined;
+    if (storedParams?.get(VIEWER_PARAM) === 'diff') retiredViewerEntryScopeRef.current = scopeKey;
+    if (!browserSessionReady) return;
+    if (!storedParams) {
       enteredScopeRef.current = scopeKey;
       setRestorationSettledScope(scopeKey);
       return;
     }
-    const storedParams = new URLSearchParams(stored);
     const { slot: storedSlot } = deriveSlot(storedParams, null);
     if (storedSlot.kind === 'none' || (storedSlot.kind === 'browser' && !browserSessionActive)) {
       clearLastViewer(scopeKey);
@@ -447,11 +451,19 @@ export function ViewerSlotProvider({
   // prior conversation's flag would be misread as an edge on entry.
   const prevActiveRef = useRef(browserSessionActive);
   const edgeScopeRef = useRef(scopeKey);
-  const browserAutoOpenPending = edgeScopeRef.current === scopeKey
-    && prevActiveRef.current !== true
-    && browserSessionStateLoaded
-    && browserSessionActive === true
-    && slot.kind === 'none';
+  const slotKind = slot.kind;
+  const shouldAutoOpenBrowser = useCallback(() => {
+    const previous = prevActiveRef.current;
+    const retiredViewerHydration = previous === undefined
+      && scopeKey !== undefined
+      && retiredViewerEntryScopeRef.current === scopeKey;
+    return edgeScopeRef.current === scopeKey
+      && previous !== true
+      && !retiredViewerHydration
+      && browserSessionActive === true
+      && slotKind === 'none';
+  }, [scopeKey, browserSessionActive, slotKind]);
+  const browserAutoOpenPending = browserSessionStateLoaded && shouldAutoOpenBrowser();
   const restorationSettled = restorationSettledScope === scopeKey
     && (!scopeKey || browserSessionReady)
     && !browserAutoOpenPending;
@@ -463,8 +475,11 @@ export function ViewerSlotProvider({
     }
   }, []);
   const pendingBrowserFallScopeRef = useRef<string | undefined>(undefined);
-  const slotKind = slot.kind;
   useEffect(() => {
+    const autoOpen = shouldAutoOpenBrowser();
+    if (browserSessionActive !== undefined && retiredViewerEntryScopeRef.current === scopeKey) {
+      retiredViewerEntryScopeRef.current = undefined;
+    }
     if (edgeScopeRef.current !== scopeKey) {
       edgeScopeRef.current = scopeKey;
       prevActiveRef.current = browserSessionActive;
@@ -473,7 +488,7 @@ export function ViewerSlotProvider({
     }
     const prev = prevActiveRef.current;
     prevActiveRef.current = browserSessionActive;
-    if (prev !== true && browserSessionActive === true && slotKind === 'none') {
+    if (autoOpen) {
       if (restorationScheduledForScopeRef.current !== scopeKey) openBrowser();
     } else if (prev === true && browserSessionActive === false && slotKind === 'browser') {
       // The observed lifecycle fall closes the viewer immediately. Storage
@@ -500,6 +515,7 @@ export function ViewerSlotProvider({
     browserSessionActive,
     browserSessionStateLoaded,
     slotKind,
+    shouldAutoOpenBrowser,
     openBrowser,
     clearSlot,
     clearStoredBrowserSnapshot,

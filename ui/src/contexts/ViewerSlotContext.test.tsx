@@ -565,33 +565,41 @@ describe('ViewerSlot — browser-session edges (REQ-VS-008/009)', () => {
     expect(restorationSettled).toBe(true);
   });
 
-  it.each(['active_pr', 'workspace'])('discards a stored %s diff without replay when readiness arrives after entry', (target) => {
+  it.each([
+    ['active_pr', 'inactive'],
+    ['workspace', 'inactive'],
+    ['active_pr', 'active with readiness'],
+    ['workspace', 'active before readiness'],
+  ])('discards a stored %s diff without replay during %s hydration', (target, hydration) => {
     const stored = `viewer=diff&presentation=fullscreen&target=${target}&filter=stale`;
     setLastViewer('conv-A', stored);
     let latest: ViewerSlotValue | null = null;
     let restorationSettled = false;
     const locations: Location[] = [];
-    function Destination() {
+    function Harness() {
+      const location = useLocation();
+      const navigate = useNavigate();
       const [loaded, setLoaded] = useState(false);
+      const [active, setActive] = useState<boolean | undefined>(hydration === 'inactive' ? false : undefined);
+      const scopeKey = location.pathname === '/c/conv-A' ? 'conv-A' : undefined;
       return (
-        <ViewerSlotProvider scopeKey="conv-A" browserSessionActive={false} browserSessionStateLoaded={loaded}>
-          <button onClick={() => setLoaded(true)}>load</button>
+        <ViewerSlotProvider scopeKey={scopeKey} browserSessionActive={scopeKey ? active : undefined} browserSessionStateLoaded={loaded}>
+          <button onClick={() => navigate('/c/conv-A?filter=current#message-1', { state: { source: 'reader' } })}>enter</button>
+          <button onClick={() => setActive(true)}>active</button>
+          <button onClick={() => setActive(false)}>inactive</button>
+          <button onClick={() => {
+            if (hydration === 'active with readiness') setActive(true);
+            setLoaded(true);
+          }}>load</button>
           <Capture onCtx={(ctx) => { latest = ctx; }} />
           <RestorationCapture onSettled={(settled) => { restorationSettled = settled; }} />
           <ReaderLocationCapture onLocation={(location) => { locations.push(location); }} />
         </ViewerSlotProvider>
       );
     }
-    function Enter() {
-      const navigate = useNavigate();
-      return <button onClick={() => navigate('/c/conv-A?filter=current#message-1', { state: { source: 'reader' } })}>enter</button>;
-    }
     const { getByText } = render(
       <MemoryRouter initialEntries={['/']}>
-        <Routes>
-          <Route path="/" element={<Enter />} />
-          <Route path="/c/:slug" element={<Destination />} />
-        </Routes>
+        <Harness />
       </MemoryRouter>,
     );
 
@@ -603,20 +611,36 @@ describe('ViewerSlot — browser-session edges (REQ-VS-008/009)', () => {
     expect(entry).toMatchObject({ search: '?filter=current', hash: '#message-1', state: { source: 'reader' } });
     locations.length = 0;
 
+    if (hydration === 'active before readiness') {
+      fireEvent.click(getByText('active'));
+      expect(latest!.slot.kind).toBe('none');
+      expect(restorationSettled).toBe(false);
+      expect(getLastViewer('conv-A')).toBe(stored);
+      expect(locations.at(-1)).toBe(entry);
+    }
     fireEvent.click(getByText('load'));
     expect(latest!.slot.kind).toBe('none');
     expect(restorationSettled).toBe(true);
     expect(getLastViewer('conv-A')).toBeNull();
     expect(locations.at(-1)).toBe(entry);
     expect(locations.every((location) => location === entry)).toBe(true);
+
+    fireEvent.click(getByText('inactive'));
+    fireEvent.click(getByText('active'));
+    expect(latest!.slot.kind).toBe('browser');
+    expect(restorationSettled).toBe(true);
   });
 
   it.each([
-    ['cold', 'active_pr'],
-    ['cold', 'workspace'],
-    ['in-app', 'active_pr'],
-    ['in-app', 'workspace'],
-  ])('keeps a %s explicit %s diff entry empty when readiness arrives after normalization', (entry, target) => {
+    ['cold', 'active_pr', 'already active'],
+    ['cold', 'workspace', 'already active'],
+    ['in-app', 'active_pr', 'already active'],
+    ['in-app', 'workspace', 'already active'],
+    ['cold', 'active_pr', 'active with readiness'],
+    ['cold', 'workspace', 'active before readiness'],
+    ['in-app', 'active_pr', 'active before readiness'],
+    ['in-app', 'workspace', 'active with readiness'],
+  ])('keeps a %s explicit %s diff entry empty during %s hydration', (entry, target, hydration) => {
     const stored = 'viewer=prose&file=%2Frepo%2FREADME.md&root=%2Frepo&keep=stale';
     setLastViewer('conv-A', stored);
     const explicit = {
@@ -632,11 +656,16 @@ describe('ViewerSlot — browser-session edges (REQ-VS-008/009)', () => {
       const location = useLocation();
       const navigate = useNavigate();
       const [loaded, setLoaded] = useState(false);
+      const [active, setActive] = useState<boolean | undefined>(hydration === 'already active' ? true : undefined);
       const scopeKey = location.pathname === explicit.pathname ? 'conv-A' : undefined;
       return (
-        <ViewerSlotProvider scopeKey={scopeKey} browserSessionActive={scopeKey ? true : undefined} browserSessionStateLoaded={loaded}>
+        <ViewerSlotProvider scopeKey={scopeKey} browserSessionActive={scopeKey ? active : undefined} browserSessionStateLoaded={loaded}>
           <button onClick={() => navigate(explicit, { state })}>enter diff</button>
-          <button onClick={() => setLoaded(true)}>load</button>
+          <button onClick={() => setActive(true)}>active</button>
+          <button onClick={() => {
+            if (hydration === 'active with readiness') setActive(true);
+            setLoaded(true);
+          }}>load</button>
           <button onClick={() => navigate('/')}>leave</button>
           <button onClick={() => navigate('/c/conv-A?keep=next')}>enter bare</button>
           <Capture onCtx={(ctx) => { latest = ctx; }} />
@@ -659,6 +688,13 @@ describe('ViewerSlot — browser-session edges (REQ-VS-008/009)', () => {
     expect(normalized.readerKey).toBe(requested.location.key);
     expect(restorationSettled).toBe(false);
 
+    if (hydration === 'active before readiness') {
+      fireEvent.click(getByText('active'));
+      expect(latest!.slot.kind).toBe('none');
+      expect(restorationSettled).toBe(false);
+      expect(visits.at(-1)?.location).toBe(normalized.location);
+      expect(getLastViewer('conv-A')).toBe(stored);
+    }
     fireEvent.click(getByText('load'));
     expect(latest!.slot.kind).toBe('none');
     expect(restorationSettled).toBe(true);
