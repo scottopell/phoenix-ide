@@ -1,8 +1,8 @@
-use super::{AppState, OwnerAuthenticated, enabled};
+use super::{enabled, AppState, OwnerAuthenticated};
 use axum::{
-    Json,
     extract::{ConnectInfo, Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{header, HeaderMap, StatusCode},
+    Json,
 };
 use phoenix_db::ProjectBrowserRoot;
 use serde::{Deserialize, Serialize};

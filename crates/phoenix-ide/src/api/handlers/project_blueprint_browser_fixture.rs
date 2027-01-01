@@ -13553,10 +13553,15 @@ async fn supplied_project_browser_journey(two: bool) {
         .unwrap();
         assert_eq!(updated.rows_affected(), 1);
     } else {
-        state.runtime.signal_fatal_local_authority("project_browser_fixture");
+        state
+            .runtime
+            .signal_fatal_local_authority("project_browser_fixture");
         assert!(state.runtime.local_authority_is_closed());
     }
-    assert_eq!(roots().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        roots().await.unwrap().status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
     state.runtime.external_effect_shutdown().cancel();
     server.abort();
 }
