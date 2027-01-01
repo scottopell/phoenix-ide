@@ -1100,6 +1100,9 @@ pub(crate) async fn create_direct_project_member(
                     .ok_or("Project creation is not claimable")?;
                 run_product_creation_until_closed(manager, &claimed, async {
                     if let Err(error) = stage_direct_project_member(manager.db(), &claimed).await {
+                        if fence_incomplete_supplied_preparation(manager, request_id, &claimed.claim).await? {
+                            return Err("Supplied Project preparation requires manual recovery; existing resources were preserved".into());
+                        }
                         let retry = manager.db().schedule_product_creation_retry(
                             request_id, &claimed.claim, &error, product_creation_now(manager),
                         ).await.map_err(|e| e.to_string())?;
@@ -1744,6 +1747,34 @@ async fn cleanup_source_identity_is_valid(
     Ok(true)
 }
 
+async fn fence_incomplete_supplied_preparation(
+    manager: &Arc<RuntimeManager>,
+    request_id: &str,
+    claim: &crate::db::ProductCreationClaim,
+) -> Result<bool, String> {
+    let incomplete: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM project_supplied_preparations WHERE request_id = ?1 AND ((parent_identity IS NULL AND custody_identity IS NULL) OR (parent_identity IS NOT NULL AND directory_identity IS NULL)))",
+    ).bind(request_id).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
+    if !incomplete {
+        return Ok(false);
+    }
+    let diagnostic = "Supplied Project preparation was interrupted before its workspace identity was recorded. Phoenix cannot safely retry or remove the uncertain resources. Inspect the recorded preparation and its destination, resolve it manually, and start a new request; the supplied checkouts were not reset.";
+    if !manager
+        .db()
+        .mark_product_creation_cleanup_ambiguous(
+            request_id,
+            claim,
+            diagnostic,
+            phoenix_time::utc_now(),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Err("could not fence interrupted supplied preparation".into());
+    }
+    Ok(true)
+}
+
 async fn cleanup_and_retry_unpublished_product_creation(
     manager: &Arc<RuntimeManager>,
     request_id: &str,
@@ -1781,28 +1812,7 @@ async fn cleanup_and_retry_unpublished_product_creation(
     {
         return Ok(());
     }
-    let incomplete_supplied: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM project_supplied_preparations WHERE request_id = ?1 AND ((parent_identity IS NULL AND custody_identity IS NULL) OR (parent_identity IS NOT NULL AND directory_identity IS NULL)))",
-    )
-    .bind(request_id)
-    .fetch_one(manager.db().pool())
-    .await
-    .map_err(|error| error.to_string())?;
-    if incomplete_supplied {
-        let diagnostic = "Supplied Project preparation was interrupted before its workspace identity was recorded. Phoenix cannot safely retry or remove the uncertain resources. Inspect the recorded preparation and its destination, resolve it manually, and start a new request; the supplied checkouts were not reset.";
-        if !manager
-            .db()
-            .mark_product_creation_cleanup_ambiguous(
-                request_id,
-                claim,
-                diagnostic,
-                phoenix_time::utc_now(),
-            )
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            return Err("could not fence interrupted supplied preparation".into());
-        }
+    if fence_incomplete_supplied_preparation(manager, request_id, claim).await? {
         return Ok(());
     }
     if !cleanup_source_identity_is_valid(manager, request_id, claim, provisioning_error).await? {
@@ -8100,44 +8110,126 @@ mod product_creation_delivery_replay_tests {
         outcome.expect("deferred publication must wake and finish after serving unrelated work");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn interrupted_supplied_preparation_fails_closed_after_reclaim() {
-        for composed in [false, true] {
+        if std::env::var_os("PHOENIX_INTERRUPTED_SUPPLIED_CHILD").is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let marker = temp.path().join("completed");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::creation_worker::product_creation_delivery_replay_tests::interrupted_supplied_preparation_fails_closed_after_reclaim",
+                    "--nocapture",
+                ])
+                .env("PHOENIX_INTERRUPTED_SUPPLIED_CHILD", &marker)
+                .env("PHOENIX_MANAGED_PROJECTS", "1")
+                .spawn()
+                .unwrap();
+            let deadline = phoenix_time::Instant::now() + Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if phoenix_time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("interrupted supplied preparation subprocess timed out");
+                }
+                // test-timing-allow: polling observes subprocess exit under a deadline.
+                phoenix_time::timer::sleep(Duration::from_millis(50)).await;
+            };
+            assert!(status.success());
+            assert!(
+                marker.is_file(),
+                "interrupted preparation test did not complete"
+            );
+            return;
+        }
+        assert!(super::super::managed_projects_enabled());
+        for (root_count, uncertain_exists) in [(1, false), (1, true), (3, false), (3, true)] {
             let db = Database::open_in_memory().await.unwrap();
             let home = tempfile::tempdir().unwrap();
+            use std::os::unix::fs::DirBuilderExt;
+            let parent = home.path().join("composition-parent");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&parent)
+                .unwrap();
+            let db = db.with_qualification_composition_parent(&parent).unwrap();
             let manager = test_runtime_manager(db.clone(), home.path());
-            let destination = home.path().join("workspace");
-            let custody = home.path().join("custody");
+            let (_repo_one_dir, repo_one) = initialized_product_repository();
+            let mut repo_dirs = vec![_repo_one_dir];
+            let mut roots = vec![phoenix_db::ProjectBlueprintRoot {
+                kind: phoenix_db::ProjectRootKind::GitCheckout,
+                location: repo_one.to_string_lossy().into_owned(),
+            }];
+            let mut source_roots = vec![repo_one];
+            if root_count == 3 {
+                let (_repo_two_dir, repo_two) = initialized_product_repository();
+                repo_dirs.push(_repo_two_dir);
+                roots.push(phoenix_db::ProjectBlueprintRoot {
+                    kind: phoenix_db::ProjectRootKind::GitCheckout,
+                    location: repo_two.to_string_lossy().into_owned(),
+                });
+                source_roots.push(repo_two);
+                let shared = home.path().join("shared");
+                std::fs::create_dir(&shared).unwrap();
+                std::fs::write(shared.join("sentinel"), "keep shared").unwrap();
+                roots.push(phoenix_db::ProjectBlueprintRoot {
+                    kind: phoenix_db::ProjectRootKind::Directory,
+                    location: shared.to_string_lossy().into_owned(),
+                });
+            }
+            for root in &source_roots {
+                std::fs::write(root.join("original-sentinel"), "keep checkout").unwrap();
+            }
+            db.insert_project_blueprint("p", "Project", &roots)
+                .await
+                .unwrap();
+            let blueprint = db.get_project_blueprint("p").await.unwrap().unwrap();
+            let capture =
+                phoenix_db::project_root_observation::validate_project_capture(&blueprint).unwrap();
+            let expected_roots: Vec<_> = roots
+                .iter()
+                .map(|root| {
+                    (
+                        match root.kind {
+                            phoenix_db::ProjectRootKind::GitCheckout => "git_checkout",
+                            phoenix_db::ProjectRootKind::Directory => "directory",
+                        }
+                        .to_owned(),
+                        root.location.clone(),
+                    )
+                })
+                .collect();
+            let request_id = format!("interrupted-{root_count}-{uncertain_exists}");
             let intent = ProductCreationIntent {
                 access_plan: None,
                 origin: phoenix_db::ProductCreationOrigin::UserApi,
-                cwd: home.path().to_string_lossy().into_owned(),
+                cwd: source_roots[0].to_string_lossy().into_owned(),
                 objective: "inspect".into(),
                 model: None,
                 effort: None,
                 llm_language: LlmLanguage::Caveman,
                 images: Vec::new(),
-                workspace: crate::db::ProductCreationWorkspace::default(),
+                workspace: crate::db::ProductCreationWorkspace::UseThisCheckout,
             };
-            db.accept_product_creation("interrupted", &intent)
-                .await
-                .unwrap();
-            sqlx::query(
-                "INSERT INTO named_projects (id, name, created_at_us) VALUES ('p', 'Project', 0)",
+            db.accept_managed_project_member_classified(
+                &request_id,
+                "p",
+                &expected_roots,
+                Some(&capture),
+                |_| Ok(intent),
             )
-            .execute(db.pool())
             .await
+            .established()
+            .unwrap()
             .unwrap();
-            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('interrupted', 'p', 'direct')").execute(db.pool()).await.unwrap();
-            sqlx::query("INSERT INTO managed_project_members (request_id) VALUES ('interrupted')")
-                .execute(db.pool())
-                .await
-                .unwrap();
             let first = db
                 .claim_project_product_creation(
-                    "interrupted",
+                    &request_id,
                     "first",
                     "first-token",
                     phoenix_time::utc_now(),
@@ -8146,57 +8238,95 @@ mod product_creation_delivery_replay_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            sqlx::query("INSERT INTO project_supplied_preparations (request_id, destination, parent_identity, custody_destination, generation, worker_id, claim_token) VALUES ('interrupted', ?1, ?2, ?3, ?4, ?5, ?6)")
+            let product_id =
+                uuid::Uuid::parse_str(first.job.product_conversation_id.as_str()).unwrap();
+            let destination = if root_count == 1 {
+                source_roots[0].clone()
+            } else {
+                parent.join(product_id.to_string())
+            };
+            let custody = parent.join(format!("{product_id}-custody"));
+            let uncertain = if root_count == 1 {
+                &custody
+            } else {
+                &destination
+            };
+            if uncertain_exists {
+                std::fs::create_dir(uncertain).unwrap();
+                std::fs::write(uncertain.join("sentinel"), "keep original").unwrap();
+            }
+            let parent_identity = if root_count == 1 {
+                None
+            } else {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = std::fs::metadata(&parent).unwrap();
+                Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+            };
+            // Persist the exact admission shape, then interrupt before identity recording.
+            sqlx::query("INSERT INTO project_supplied_preparations (request_id, destination, parent_identity, custody_destination, generation, worker_id, claim_token) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+                .bind(&request_id)
                 .bind(destination.to_str().unwrap())
-                .bind(composed.then_some("parent-identity"))
-                .bind((!composed).then(|| custody.to_string_lossy().into_owned()))
-                .bind(first.claim.generation).bind(&first.claim.worker_id).bind(&first.claim.token)
+                .bind(parent_identity)
+                .bind((root_count == 1).then(|| custody.to_string_lossy().into_owned()))
+                .bind(first.claim.generation)
+                .bind(&first.claim.worker_id)
+                .bind(&first.claim.token)
                 .execute(db.pool()).await.unwrap();
-            sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 0 WHERE request_id = 'interrupted'").execute(db.pool()).await.unwrap();
-            let reclaimed = db
-                .claim_project_product_creation(
-                    "interrupted",
-                    "second",
-                    "second-token",
-                    phoenix_time::utc_now(),
-                    chrono::Duration::minutes(10),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            cleanup_and_retry_unpublished_product_creation(
-                &manager,
-                "interrupted",
-                &reclaimed.claim,
-                &reclaimed.job,
-                "interrupted",
-            )
-            .await
-            .unwrap();
+            sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 0 WHERE request_id = ?1")
+                .bind(&request_id).execute(db.pool()).await.unwrap();
+            drain_pending_jobs(&manager).await.unwrap();
             let result = db
-                .get_product_creation_job("interrupted")
+                .get_product_creation_job(&request_id)
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(result.status, "cleanup_ambiguous");
             assert!(result.last_error.unwrap().contains("cannot safely retry"));
-            assert!(!destination.exists());
-            assert!(!custody.exists());
+            assert_eq!(uncertain.exists(), uncertain_exists);
+            for root in &source_roots {
+                assert_eq!(
+                    std::fs::read(root.join("original-sentinel")).unwrap(),
+                    b"keep checkout"
+                );
+            }
+            if uncertain_exists {
+                assert_eq!(
+                    std::fs::read(uncertain.join("sentinel")).unwrap(),
+                    b"keep original"
+                );
+            }
+            if root_count == 3 {
+                assert_eq!(
+                    std::fs::read(home.path().join("shared/sentinel")).unwrap(),
+                    b"keep shared"
+                );
+            }
             assert!(db
                 .claim_project_product_creation(
-                    "interrupted",
+                    &request_id,
                     "third",
                     "third-token",
                     phoenix_time::utc_now(),
-                    chrono::Duration::minutes(10)
+                    chrono::Duration::minutes(10),
                 )
                 .await
                 .unwrap()
                 .is_none());
-            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM project_supplied_preparations WHERE request_id = 'interrupted'").fetch_one(db.pool()).await.unwrap();
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM project_supplied_preparations WHERE request_id = ?1",
+            )
+            .bind(&request_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
             assert_eq!(count, 1);
             stop_test_creation_worker(manager).await;
         }
+        std::fs::write(
+            std::env::var_os("PHOENIX_INTERRUPTED_SUPPLIED_CHILD").unwrap(),
+            "completed",
+        )
+        .unwrap();
     }
 
     #[cfg(unix)]
