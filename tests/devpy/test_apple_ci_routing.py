@@ -6,6 +6,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -83,7 +84,7 @@ class RoutingTests(unittest.TestCase):
             self.now += duration
         self.clock.sleep.side_effect = sleep
 
-    def route(self, replies, before=BEFORE):
+    def route(self, replies, before=BEFORE, *, pin=PIN):
         remaining = deque(replies)
         self.api.reset_mock()
 
@@ -100,10 +101,55 @@ class RoutingTests(unittest.TestCase):
             return json.dumps(payload)
 
         self.api.side_effect = get
-        with patch.object(main, "REVIEWED_CONTROL_PIN", PIN):
+        with patch.object(main, "REVIEWED_CONTROL_PIN", pin):
             result = main.private_route(SOURCE, before)
         self.assertFalse(remaining, f"missing calls: {[path for path, _ in remaining]}")
         return result
+
+    def test_only_literal_pin_enables_private_route(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            path = root / main.BASH_CONTROL_PIN_PATH
+            path.parent.mkdir()
+            for content in (None, b"", b"\n", b"a" * 39, b"A" * 40, b"a" * 41,
+                            b"a" * 40 + b"\r\n", b"a" * 40 + b"\n\n",
+                            b"a" * 40 + b" ", b"a" * 40 + b"\ncomment",
+                            b'PIN="' + b"a" * 40 + b'"', b"\xff" * 40):
+                with self.subTest(content=content):
+                    if content is not None:
+                        path.write_bytes(content)
+                    pin = main.read_control_pin(root)
+                    self.assertEqual(pin, "")
+                    with patch.object(main, "REVIEWED_CONTROL_PIN", pin):
+                        self.assertEqual(main.private_route(SOURCE, BEFORE), "hosted")
+                        with self.assertRaises(SystemExit):
+                            main.cli(["report", "bash-launch", SOURCE, "1", "private"])
+            for suffix in (b"", b"\n"):
+                path.write_bytes(PIN.encode() + suffix)
+                self.assertEqual(main.read_control_pin(root), PIN)
+            path.chmod(0o755)
+            self.assertEqual(main.read_control_pin(root), "")
+            path.rename(root / "target")
+            path.symlink_to(root / "target")
+            (root / "target").chmod(0o644)
+            self.assertEqual(main.read_control_pin(root), "")
+            path.unlink()
+            path.mkdir()
+            self.assertEqual(main.read_control_pin(root), "")
+        self.api.assert_not_called()
+        self.gitrun.assert_not_called()
+
+    def test_rotated_file_uses_only_its_reviewed_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            path = root / main.BASH_CONTROL_PIN_PATH
+            path.parent.mkdir()
+            path.write_text(PIN + "\n", encoding="ascii")
+            pin = main.read_control_pin(root)
+        self.fake_fetch()
+        with patch.object(main, "REVIEWED_CONTROL_PIN", pin):
+            self.assertEqual(main.private_context(), CONTEXT)
+        self.assertEqual(self.route(poll([SUCCESS]) + confirm([SUCCESS]), pin=pin), "private")
 
     def test_invalid_pin_and_bad_push_do_not_read_github(self):
         with patch.object(main, "REVIEWED_CONTROL_PIN", "invalid"), redirect_stdout(io.StringIO()) as output:
