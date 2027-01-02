@@ -2963,13 +2963,7 @@ impl Database {
                 "Project destination conflicts with parent-first workspace custody".into(),
             ));
         }
-        let invalid_checkout_root: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id=?1 AND p.checkout_is_root=1 AND NOT (?2=0 AND p.destination=?3 AND p.directory_identity IS NULL AND p.custody_identity IS NOT NULL AND p.generation=?4 AND p.worker_id=?5 AND p.claim_token=?6))")
-            .bind(request_id).bind(ordinal).bind(path).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).fetch_one(&mut *tx).await?;
-        if invalid_checkout_root {
-            return Err(DbError::Serialization(
-                "Project checkout root does not match preparation".into(),
-            ));
-        }
+        Self::require_checkout_root_preparation(&mut tx, request_id, ordinal, claim, path).await?;
         let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions WHERE resource_identity = ?1) OR EXISTS(SELECT 1 FROM project_unowned_preparations WHERE destination = ?1 OR request_id = ?2)")
             .bind(path).bind(request_id).fetch_one(&mut *tx).await?;
         if occupied {
@@ -2985,6 +2979,23 @@ impl Database {
             .bind(request_id).bind(ordinal).bind(oid).bind(base).bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(Some((oid.into(), base.into(), path.into())))
+    }
+
+    async fn require_checkout_root_preparation(
+        tx: &mut sqlx::SqliteConnection,
+        request_id: &str,
+        ordinal: i64,
+        claim: &ProductCreationClaim,
+        path: &str,
+    ) -> DbResult<()> {
+        let invalid_checkout_root: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id=?1 AND p.checkout_is_root=1 AND NOT (?2=0 AND p.destination=?3 AND p.directory_identity IS NULL AND p.custody_identity IS NOT NULL AND p.generation=?4 AND p.worker_id=?5 AND p.claim_token=?6))")
+            .bind(request_id).bind(ordinal).bind(path).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).fetch_one(tx).await?;
+        if invalid_checkout_root {
+            return Err(DbError::Serialization(
+                "Project checkout root does not match preparation".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn claim_next_product_creation(
