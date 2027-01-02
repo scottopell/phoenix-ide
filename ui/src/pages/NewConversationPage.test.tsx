@@ -124,6 +124,7 @@ describe('NewConversationPage', () => {
       String(message).includes('not wrapped in act'));
     expect(actWarnings).toEqual([]);
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('offers the original attachment from a legacy image-only paused Project request without resending', async () => {
@@ -771,10 +772,14 @@ describe('NewConversationPage', () => {
     creationStoreState.records.set(row.request_id, { version: 3, kind: 'accepted', requestId: row.request_id, productConversationId: 'old-product' });
     apiMock.listProductConversationCreations.mockResolvedValue({ product_creations: [row] });
     apiMock.creationRecoveryDestination.mockResolvedValue('managed');
-    const setItem = Storage.prototype.setItem;
-    const markerFailure = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
-      if (this === sessionStorage && key === 'phoenix-managed-recovery-draft') throw new Error('marker unavailable');
-      return setItem.call(this, key, value);
+    const originalSessionStorage = sessionStorage;
+    vi.stubGlobal('sessionStorage', {
+      getItem: originalSessionStorage.getItem.bind(originalSessionStorage),
+      setItem: (key: string, value: string) => {
+        if (key === 'phoenix-managed-recovery-draft') throw new Error('marker unavailable');
+        originalSessionStorage.setItem(key, value);
+      },
+      removeItem: originalSessionStorage.removeItem.bind(originalSessionStorage),
     });
 
     const page = renderPage();
@@ -785,7 +790,7 @@ describe('NewConversationPage', () => {
     expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Unrelated ordinary edit');
     expect(apiMock.deleteProductConversationCreation).not.toHaveBeenCalled();
     page.unmount();
-    markerFailure.mockRestore();
+    vi.unstubAllGlobals();
 
     const readsBeforeReload = apiMock.listProductConversationCreations.mock.calls.length;
     renderPage();
