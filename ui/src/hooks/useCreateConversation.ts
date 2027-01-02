@@ -860,13 +860,15 @@ export function useCreateConversation(navigate: (path: string) => void) {
     llm_language: string | null;
   }) => {
     const active = activeRequestRef.current;
+    const saved = savedRequestRef.current;
     if (active && creationRequestId(active) !== rowRequestId) return;
+    if (saved && (!active || creationRequestId(active) !== rowRequestId)) return;
     if (submissionInFlightRef.current || creating) return;
     submissionInFlightRef.current = true;
     setCreating(true);
     void api.creationRecoveryDestination(rowRequestId)
       .then(async (destination) => {
-        if (!mountedRef.current || activeRequestRef.current !== active) return;
+        if (!mountedRef.current || activeRequestRef.current !== active || savedRequestRef.current !== saved) return;
         if (destination === 'unsupported_project') throw new Error('This Project recovery cannot be started over here. The original recovery remains available; retry or manage it from the recovery list.');
         const existing = readManagedRecoveryDraft();
         if (existing && existing.requestId !== rowRequestId) throw new Error('Another Project recovery draft is present. Resolve it before starting over.');
@@ -876,7 +878,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         const recoveryObjective = existing?.text ?? creation.objective;
         if (destination === 'ordinary' && !existing) writeRecoveryDraft(recoveryObjective, null);
         await clearProductCreationRequest(rowRequestId);
-        if (!mountedRef.current || activeRequestRef.current !== active) return;
+        if (!mountedRef.current || activeRequestRef.current !== active || savedRequestRef.current !== saved) return;
         if (destination === 'managed') {
           if (readManagedRecoveryDraft()) throw new Error('Another Project recovery draft is present. Resolve it before starting over.');
           writeRecoveryDraft(recoveryObjective, rowRequestId);

@@ -600,7 +600,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
           <ProductCreationRecoveryList
             rows={visibleRecoveryRows}
             busyRequestId={recoveryBusyRequestId}
-            startOverBlocked={conv.activeCreationRequestId !== null || conv.creating}
+            startOverBlocked={conv.activeCreationRequestId !== null || conv.savedSubmissionReadOnly || conv.creating}
             actionErrors={recoveryActionErrors}
             onAction={handleRecoveryAction}
             canLoadMore={recoveryNextCursor !== null}
@@ -698,7 +698,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
           <ProductCreationRecoveryList
             rows={visibleRecoveryRows}
             busyRequestId={recoveryBusyRequestId}
-            startOverBlocked={conv.activeCreationRequestId !== null || conv.creating}
+            startOverBlocked={conv.activeCreationRequestId !== null || conv.savedSubmissionReadOnly || conv.creating}
             actionErrors={recoveryActionErrors}
             onAction={handleRecoveryAction}
             canLoadMore={recoveryNextCursor !== null}

@@ -807,6 +807,28 @@ describe('NewConversationPage', () => {
     apiMock.creationRecoveryDestination.mockResolvedValue('ordinary');
   });
 
+  it('blocks recent Start over in both layouts while a saved recovery is open, until Back', async () => {
+    const request = { request_id: 'original', cwd: '/old', objective: 'Saved objective', model: 'claude-3-5-sonnet' };
+    creationStoreState.records.set('successor', { version: 3, kind: 'recovery-ready', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/old']], guidance: 'Missing', successorRequestId: 'successor' });
+    creationStoreState.activeRequestId = 'successor';
+    apiMock.listProductConversationCreations.mockResolvedValue({ product_creations: [{
+      request_id: 'other', status: 'failed', cwd: '/other', objective: 'Other objective', model: 'claude-3-5-sonnet', effort: null, images: [], llm_language: null,
+      updated_at: '2026-01-01T00:00:00Z', last_error: 'failed', allowed_actions: ['start_over'],
+    }] });
+    renderPage();
+    await screen.findByRole('button', { name: 'Back to ordinary draft' });
+    const starts = await screen.findAllByRole('button', { name: 'Start over' });
+    expect(starts).toHaveLength(2);
+    starts.forEach(button => expect(button).toBeDisabled());
+    expect(creationStoreState.activeRequestId).toBe('successor');
+    fireEvent.click(screen.getByRole('button', { name: 'Back to ordinary draft' }));
+    await waitFor(() => starts.forEach(button => expect(button).toBeEnabled()));
+    fireEvent.click(starts[0]!);
+    await waitFor(() => expect(screen.getAllByPlaceholderText(composerPlaceholder)[0]).toHaveValue('Other objective'));
+    expect(creationStoreState.records.has('successor')).toBe(true);
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
   it('start over prefills the composer from a recovery row', async () => {
     apiMock.listProductConversationCreations.mockResolvedValueOnce({
       product_creations: [

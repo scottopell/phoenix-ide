@@ -367,6 +367,29 @@ describe('exact-request creation observation', () => {
     expect(creationStoreState.records.get('successor')).toMatchObject({ kind: 'recovery-ready', request, successorRequestId: 'successor' });
   });
 
+  it('blocks unrelated Start over while a recovery-ready submission is open until Back', async () => {
+    const request = { request_id: 'original', cwd: '/checkout', objective: 'Saved objective', model: 'model-1' };
+    const ready = { version: 3, kind: 'recovery-ready', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing', successorRequestId: 'successor' };
+    seedStoredCreation('successor', ready);
+    apiMock.creationRecoveryDestination.mockResolvedValue('managed');
+    const other = { cwd: '/other', objective: 'Other objective', model: 'model-1', effort: null, images: [], llm_language: null };
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(hook.result.current.savedRequest).toEqual(request);
+    act(() => hook.result.current.startOverFromCreation('other', other));
+    expect(apiMock.creationRecoveryDestination).not.toHaveBeenCalled();
+    expect(creationStoreState.activeRequestId).toBe('successor');
+    expect(readManagedRecoveryDraft()).toBeNull();
+    expect(hook.result.current.savedRequest).toEqual(request);
+    act(() => hook.result.current.backFromSavedSubmission());
+    act(() => hook.result.current.startOverFromCreation('other', other));
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(apiMock.creationRecoveryDestination).toHaveBeenCalledWith('other');
+    expect(hook.result.current.draft).toBe('Other objective');
+    expect(readManagedRecoveryDraft()).toEqual({ requestId: 'other', text: 'Other objective' });
+    expect(creationStoreState.records.get('successor')).toEqual(ready);
+  });
+
   it('restores a settled recovery from its successor after reload without resending', async () => {
     const request = { request_id: 'original', cwd: '/checkout', objective: 'Preserved', model: 'model-1', images: [{ media_type: 'image/png', data: 'image' }] };
     const ready = { version: 3, kind: 'recovery-ready', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/checkout']], guidance: 'Missing', successorRequestId: 'successor' };
