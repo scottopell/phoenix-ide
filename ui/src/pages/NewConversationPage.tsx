@@ -590,7 +590,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         )}
         {conv.recoverySelectionRequired && !imageOnlyRecovery && (
           <div role="alert">
-            The original Project selection is not restored. Select a Project above before sending.
+            The original Project selection is not restored. Select a Project above before sending. After a reload, check the settings and reattach any images you need; only the draft text is restored.
           </div>
         )}
         {/* Desktop: workbench card */}

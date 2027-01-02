@@ -1661,7 +1661,7 @@ describe('exact-request creation observation', () => {
     seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
     apiMock.creationRecoveryDestination.mockResolvedValue('managed');
     apiMock.getProductConversationCreation.mockResolvedValue(failed);
-    const hook = mountCreation();
+    let hook = mountCreation();
     await prepareCreation(hook);
     await act(async () => { await hook.result.current.addImages([new File(['ordinary'], 'ordinary.png', { type: 'image/png' })]); });
     const original = { cwd: '/old', objective: 'Original', model: 'model-1', effort: null, images: [{ media_type: 'image/png', data: 'original-image' }], llm_language: null };
@@ -1671,13 +1671,43 @@ describe('exact-request creation observation', () => {
     expect(hook.result.current.error).toContain('Start over was not applied');
     act(() => hook.result.current.setDraft('Ordinary edited after failure'));
     expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Ordinary edited after failure');
-    expect(readManagedRecoveryDraft()).toMatchObject({ requestId: 'request-1', text: 'Original' });
+    expect(readManagedRecoveryDraft()).toBeNull();
+    hook.unmount();
+    hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('Ordinary edited after failure');
     act(() => hook.result.current.startOverFromCreation('request-1', original));
     await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
     expect(hook.result.current.draft).toBe('Original');
     expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Ordinary edited after failure');
     expect(hook.result.current.images).toEqual(original.images);
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
+  });
+
+  it('does not publish a recovery draft if the page reloads during deferred cleanup', async () => {
+    seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    apiMock.creationRecoveryDestination.mockResolvedValue('managed');
+    apiMock.getProductConversationCreation.mockResolvedValue(failed);
+    const cleanup = deferred<void>();
+    creationStoreMock.clearProductCreationRequest.mockReturnValueOnce(cleanup.promise);
+    let hook = mountCreation();
+    await prepareCreation(hook);
+    const original = { cwd: '/old', objective: 'Original', model: 'model-1', effort: null, images: [{ media_type: 'image/png', data: 'original-image' }], llm_language: null };
+    act(() => hook.result.current.startOverFromCreation('request-1', original));
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    act(() => hook.result.current.setDraft('Ordinary while clearing'));
+    expect(readManagedRecoveryDraft()).toBeNull();
+    hook.unmount();
+    await act(async () => { cleanup.resolve(); await cleanup.promise; });
+    expect(readManagedRecoveryDraft()).toBeNull();
+    hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('Ordinary while clearing');
+    act(() => hook.result.current.startOverFromCreation('request-1', original));
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('Original');
+    expect(hook.result.current.images).toEqual(original.images);
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Ordinary while clearing');
   });
 
   it.each([false, true])('does not clobber an active recovery draft on repeat (reload=%s)', async reload => {

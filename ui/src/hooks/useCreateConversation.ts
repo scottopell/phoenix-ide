@@ -110,8 +110,6 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [recoverySelectionVersion, setRecoverySelectionVersion] = useState(0);
   const [freshProjectRecoveries, setFreshProjectRecoveries] = useState<FreshProjectRecovery[]>([]);
   const selectedRecoveryId = useRef<string | null>(null);
-  const editingRecoveryId = useRef<string | null>(readManagedRecoveryDraft()?.requestId ?? null);
-  const pendingRecoveryEntryId = useRef<string | null>(null);
   const selectManagedProject = (project: ManagedProject | null) => {
     const marker = readManagedRecoveryDraft();
     selectedRecoveryId.current = project ? savedRequestRef.current?.request_id ?? marker?.requestId ?? null : null;
@@ -150,7 +148,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     const marker = readManagedRecoveryDraft();
     if (savedRequestRef.current) return;
     if (marker) {
-      try { writeRecoveryDraft(next, pendingRecoveryEntryId.current === marker.requestId ? null : marker.requestId); }
+      try { writeRecoveryDraft(next, marker.requestId); }
       catch (error) { setError(`Unable to save the Project recovery edit. ${error instanceof Error ? error.message : ''}`); return; }
     }
     draftRevision.current += 1;
@@ -872,16 +870,17 @@ export function useCreateConversation(navigate: (path: string) => void) {
         if (destination === 'unsupported_project') throw new Error('This Project recovery cannot be started over here. The original recovery remains available; retry or manage it from the recovery list.');
         const existing = readManagedRecoveryDraft();
         if (existing && existing.requestId !== rowRequestId) throw new Error('Another Project recovery draft is present. Resolve it before starting over.');
-        if (existing && destination === 'managed' && (editingRecoveryId.current === rowRequestId || pendingRecoveryEntryId.current !== rowRequestId)) {
+        if (existing && destination === 'managed') {
           throw new Error('This Project recovery draft is already being edited. Continue editing it instead.');
         }
         const recoveryObjective = existing?.text ?? creation.objective;
-        if (!existing) {
-          writeRecoveryDraft(recoveryObjective, destination === 'managed' ? rowRequestId : null);
-          if (destination === 'managed') pendingRecoveryEntryId.current = rowRequestId;
-        }
+        if (destination === 'ordinary' && !existing) writeRecoveryDraft(recoveryObjective, null);
         await clearProductCreationRequest(rowRequestId);
         if (!mountedRef.current || activeRequestRef.current !== active) return;
+        if (destination === 'managed') {
+          if (readManagedRecoveryDraft()) throw new Error('Another Project recovery draft is present. Resolve it before starting over.');
+          writeRecoveryDraft(recoveryObjective, rowRequestId);
+        }
         selectedRecoveryId.current = null;
         activeRequestRef.current = null;
         setSavedRequest(null);
@@ -896,7 +895,6 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setRecoverySelectionVersion((version) => version + 1);
         if (destination === 'ordinary') setCwd(creation.cwd);
         setSelectedWorkspace('managed_worktree');
-        if (destination === 'managed') { editingRecoveryId.current = rowRequestId; pendingRecoveryEntryId.current = null; }
         setDraft(recoveryObjective);
         {
           setImages(creation.images ?? []);
