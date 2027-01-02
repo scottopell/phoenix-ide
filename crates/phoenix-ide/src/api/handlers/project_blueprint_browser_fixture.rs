@@ -1,3 +1,18 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn private_explorer_runtime(
+    root: &std::path::Path,
+) -> phoenix_core::runtime_env::PhoenixRuntimeEnvironment {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let home = root.join("explorer-private-runtime");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&home)
+        .unwrap();
+    phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(&home)
+}
+
 use super::*;
 use axum::{
     extract::Path,
@@ -11019,11 +11034,7 @@ async fn managed_project_real_browser_first_response() {
         db.clone(),
         provider.clone(),
     );
-    state.runtime_env = std::sync::Arc::new(
-        phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
-            &root.join("explorer-private-runtime"),
-        ),
-    );
+    state.runtime_env = std::sync::Arc::new(private_explorer_runtime(&root));
     crate::api::federation::gate::enable_test_federation(&mut state);
     eprintln!("managed journey: start creation worker");
     phoenix_time::timer::timeout(
@@ -11801,11 +11812,7 @@ async fn managed_single_project_real_browser() {
     let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
     let mut state =
         super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
-    state.runtime_env = std::sync::Arc::new(
-        phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
-            &root.join("explorer-private-runtime"),
-        ),
-    );
+    state.runtime_env = std::sync::Arc::new(private_explorer_runtime(&root));
     crate::api::federation::gate::enable_test_federation(&mut state);
     state.runtime.start_creation_worker().await.unwrap();
     state.runtime.start_direct_turn_worker().await.unwrap();
@@ -11830,6 +11837,10 @@ async fn managed_single_project_real_browser() {
         )
         .env("PHOENIX_PROJECT_GIT_ROOT", &source)
         .env("PHOENIX_PROJECT_ALTERNATE_ROOT", &alternate)
+        .env(
+            "PHOENIX_PROJECT_ORDINARY_HOME",
+            root.join("explorer-private-runtime"),
+        )
         .env("PHOENIX_HISTORY_PRODUCT", &history_product)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -13272,11 +13283,7 @@ async fn supplied_project_browser_journey(two: bool) {
     });
     let mut state =
         super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
-    state.runtime_env = std::sync::Arc::new(
-        phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
-            &root.join("explorer-private-runtime"),
-        ),
-    );
+    state.runtime_env = std::sync::Arc::new(private_explorer_runtime(&root));
     crate::api::federation::gate::enable_test_federation(&mut state);
     state.runtime.start_creation_worker().await.unwrap();
     state.runtime.start_direct_turn_worker().await.unwrap();
@@ -13423,11 +13430,7 @@ async fn supplied_project_browser_journey(two: bool) {
     });
     let mut state =
         super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
-    state.runtime_env = std::sync::Arc::new(
-        phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
-            &root.join("explorer-private-runtime"),
-        ),
-    );
+    state.runtime_env = std::sync::Arc::new(private_explorer_runtime(&root));
     crate::api::federation::gate::enable_test_federation(&mut state);
     state.runtime.start_creation_worker().await.unwrap();
     state.runtime.start_direct_turn_worker().await.unwrap();
