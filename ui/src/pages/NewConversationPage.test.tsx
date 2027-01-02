@@ -133,6 +133,10 @@ describe('NewConversationPage', () => {
     creationStoreState.activeRequestId = 'image-only';
     apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
     renderPage();
+    await waitFor(() => expect(apiMock.getProductConversationCreation).toHaveBeenCalledWith('image-only', expect.any(AbortSignal)));
+    await act(async () => {
+      await expect(apiMock.getProductConversationCreation.mock.results[0]!.value).rejects.toMatchObject({ status: 404 });
+    });
     const link = await screen.findByRole('link', { name: 'Save original attachment 1' });
     expect(link).toHaveAttribute('href', 'data:application/octet-stream;base64,aW1hZ2U=');
     expect(screen.getByText(/cannot be submitted or settled with current validation/)).toBeInTheDocument();
