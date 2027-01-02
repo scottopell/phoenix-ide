@@ -117,57 +117,71 @@ pub fn checkout_metadata_paths(path: &Path) -> Result<[PathBuf; 2], String> {
 /// # Errors
 /// Returns an error when identity cannot be determined on this platform.
 pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
-    observe_checkout(path, false).map(|(identity, _)| identity)
+    #[cfg(unix)]
+    {
+        observe_checkout(path, false, git_dir).map(|(identity, _)| identity)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err("checkout identity is unavailable on this platform".into())
+    }
 }
 
 /// Observe canonical Git administrative locations together with their physical witnesses.
 ///
 /// # Errors
 /// Returns an error if the checkout or its Git registration cannot be observed.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 pub fn checkout_registration(path: &Path) -> Result<(CheckoutIdentity, [PathBuf; 2]), String> {
-    observe_checkout(path, true)
+    checkout_registration_with(path, git_dir)
 }
 
+/// Observe canonical Git metadata paths and their identities using the supplied Git path probe.
+///
+/// # Errors
+/// Returns an error if a probe or directory identity check fails.
+#[cfg(unix)]
+pub fn checkout_registration_with(
+    path: &Path,
+    probe: impl FnMut(&Path, &str) -> Result<PathBuf, String>,
+) -> Result<(CheckoutIdentity, [PathBuf; 2]), String> {
+    observe_checkout(path, true, probe)
+}
+
+#[cfg(unix)]
 fn observe_checkout(
     path: &Path,
     canonical_metadata: bool,
+    mut probe: impl FnMut(&Path, &str) -> Result<PathBuf, String>,
 ) -> Result<(CheckoutIdentity, [PathBuf; 2]), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        fn witness(path: &Path) -> Result<String, String> {
-            let m = std::fs::metadata(path).map_err(|e| e.to_string())?;
-            if !m.is_dir() {
-                return Err("identity target is not a directory".into());
-            }
-            Ok(format!("{}:{}", m.dev(), m.ino()))
+    use std::os::unix::fs::MetadataExt;
+    fn witness(path: &Path) -> Result<String, String> {
+        let m = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        if !m.is_dir() {
+            return Err("identity target is not a directory".into());
         }
-        if std::fs::canonicalize(path).map_err(|e| e.to_string())? != path {
-            return Err("captured checkout path changed".into());
+        Ok(format!("{}:{}", m.dev(), m.ino()))
+    }
+    if std::fs::canonicalize(path).map_err(|e| e.to_string())? != path {
+        return Err("captured checkout path changed".into());
+    }
+    let metadata = ["--absolute-git-dir", "--git-common-dir"].map(|flag| {
+        let metadata = probe(path, flag)?;
+        if canonical_metadata {
+            std::fs::canonicalize(metadata).map_err(|error| error.to_string())
+        } else {
+            Ok(metadata)
         }
-        let metadata = ["--absolute-git-dir", "--git-common-dir"].map(|flag| {
-            let metadata = git_dir(path, flag)?;
-            if canonical_metadata {
-                std::fs::canonicalize(metadata).map_err(|error| error.to_string())
-            } else {
-                Ok(metadata)
-            }
-        });
-        let [git_dir, common_dir] = metadata;
-        let [git_dir, common_dir] = [git_dir?, common_dir?];
-        let identity = CheckoutIdentity {
-            checkout: witness(path)?,
-            git_dir: witness(&git_dir)?,
-            common_dir: witness(&common_dir)?,
-        };
-        Ok((identity, [git_dir, common_dir]))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, canonical_metadata);
-        Err("checkout identity is unavailable on this platform".into())
-    }
+    });
+    let [git_dir, common_dir] = metadata;
+    let [git_dir, common_dir] = [git_dir?, common_dir?];
+    let identity = CheckoutIdentity {
+        checkout: witness(path)?,
+        git_dir: witness(&git_dir)?,
+        common_dir: witness(&common_dir)?,
+    };
+    Ok((identity, [git_dir, common_dir]))
 }
 
 /// Verify a captured checkout before consulting its Git metadata.
@@ -599,7 +613,7 @@ fn inspect_with_command(path: &Path, mut command: Command) -> Result<RootObserva
     }
 }
 
-fn has_git_marker(path: &Path) -> Result<bool, String> {
+pub(crate) fn has_git_marker(path: &Path) -> Result<bool, String> {
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor.join(".git")) {
             Ok(_) => return Ok(true),

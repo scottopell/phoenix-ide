@@ -91,6 +91,7 @@ try {
   assert.deepEqual(first.request().postDataJSON(), original);
   const firstBody = await first.json();
   await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor();
+  const firstUrl = page.url();
   await page.goto('/new');
   await panel.getByRole('combobox').selectOption(project.id);
   await page.locator('textarea.new-conv-textarea:visible').fill('Analyze the managed Project journey.');
@@ -104,23 +105,54 @@ try {
   console.log(JSON.stringify({ phase: 'single-created', identicalRetry: true, twoLaunches: true, first: firstBody, second: secondBody }));
   const { firstCheckout, secondCheckout } = JSON.parse((await waitForHarness()).toString());
   assert.notEqual(firstCheckout, secondCheckout);
-  await verifyProjectFiles(page, {
-    checkouts: [{ path: secondCheckout, name: 'original', text: 'original content' }],
-    ordinaryPath: secondCheckout,
-  });
+  const memberUrl = page.url();
+  async function verifyWorkspaceActions(checkout) {
+    await verifyProjectFiles(page, {
+      checkouts: [{ path: checkout, name: 'original', text: 'original content' }],
+      ordinaryPath: checkout,
+    });
+    const details = page.getByRole('button', { name: 'Details', exact: true });
+    if (await details.getAttribute('aria-expanded') === 'false') await details.click();
+    await page.route('**/api/files/reveal', route => route.fulfill({ status: 204 }));
+    try {
+      const reveal = page.waitForRequest(request => request.url().endsWith('/api/files/reveal') && request.method() === 'POST');
+      await page.getByRole('button', { name: /Show in (Finder|File Manager)/ }).click();
+      assert.deepEqual((await reveal).postDataJSON(), { path: checkout });
+    } finally {
+      await page.unroute('**/api/files/reveal');
+    }
+  }
+  async function sendFollowup(prompt, result) {
+    await page.locator('#message-input').fill(prompt);
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    await page.getByText(result, { exact: false }).first().waitFor();
+  }
+  await verifyWorkspaceActions(secondCheckout);
+  await page.goto(firstUrl);
+  await verifyWorkspaceActions(firstCheckout);
+  await sendFollowup('Read and create in the available checkout.', 'Managed follow-up complete; unsafe operations refused.');
+  assert.equal(readFileSync(`${firstCheckout}/created`, 'utf8'), 'new managed content');
+  assert.equal(readFileSync(`${firstCheckout}/original`, 'utf8'), 'edited managed content');
+  assert.equal(readFileSync(`${secondCheckout}/original`, 'utf8'), 'original content');
+  assert.equal(existsSync(`${secondCheckout}/created`), false);
+  await page.goto(memberUrl);
+  await sendFollowup('Try the edit after the checkout is replaced.', 'Replacement inode edit refused.');
+  console.log(JSON.stringify({ phase: 'single-warm-followup-and-inode-refusal' }));
+  assert.equal((await waitForHarness()).toString().trim(), 'custody-marker');
+  await sendFollowup('Try the edit after custody acquires a Git marker.', 'Git-visible custody edit refused.');
+  console.log(JSON.stringify({ phase: 'single-custody-marker-edit-refused' }));
+  assert.equal((await waitForHarness()).toString().trim(), 'cold');
   await page.reload();
-  await page.locator('#message-input').fill('Read and create in the available checkout.');
-  await page.getByRole('button', { name: 'Send message', exact: true }).click();
-  await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
+  await verifyWorkspaceActions(secondCheckout);
+  await sendFollowup('Read and create in the available checkout.', 'Managed follow-up complete; unsafe operations refused.');
   assert.equal(readFileSync(`${secondCheckout}/created`, 'utf8'), 'new managed content');
   assert.equal(readFileSync(`${secondCheckout}/original`, 'utf8'), 'edited managed content');
   assert.equal(readFileSync(`${source}/original`, 'utf8'), 'original content');
-  assert.equal(readFileSync(`${firstCheckout}/original`, 'utf8'), 'original content');
+  assert.equal(readFileSync(`${firstCheckout}/original`, 'utf8'), 'edited managed content');
   assert.equal(existsSync(`${source}/created`), false);
-  assert.equal(existsSync(`${firstCheckout}/created`), false);
+  assert.equal(readFileSync(`${firstCheckout}/created`, 'utf8'), 'new managed content');
   assert.equal(execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: source, encoding: 'utf8' }), '');
   console.log(JSON.stringify({ phase: 'single-cold-followup' }));
-  const memberUrl = page.url();
   await page.goto('/new');
   await panel.getByRole('combobox').selectOption(project.id);
   await panel.getByRole('button', { name: 'Edit Project' }).click();
@@ -223,7 +255,7 @@ try {
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
   assert.equal(readFileSync(`${secondCheckout}/original`, 'utf8'), 'edited managed content');
-  assert.equal(readFileSync(`${firstCheckout}/original`, 'utf8'), 'original content');
+  assert.equal(readFileSync(`${firstCheckout}/original`, 'utf8'), 'edited managed content');
   console.log(JSON.stringify({ phase: 'single-project-edited-archived', oldRequest: secondBody.request_id, newRequest: newBody.request_id, staleEditRefused: true, explicitReview: true, secondStaleRefused: true, replayAccepted: true, archivedRefused: true, historyRetained: true }));
   await context.close();
 } finally { await browser.close(); }

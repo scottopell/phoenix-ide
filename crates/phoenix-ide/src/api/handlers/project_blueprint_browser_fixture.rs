@@ -10165,6 +10165,64 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             })
             .expect("user turn");
         let turn = &request.messages[start..];
+        let edit_refusal = turn[0].content.iter().find_map(|block| match block {
+            ContentBlock::Text { text }
+                if text == "Try the edit after the checkout is replaced." =>
+            {
+                Some((
+                    "replacement-inode-edit",
+                    "workspace directory changed",
+                    "Replacement inode edit refused.",
+                ))
+            }
+            ContentBlock::Text { text }
+                if text == "Try the edit after custody acquires a Git marker." =>
+            {
+                Some((
+                    "git-custody-edit",
+                    "checkout custody contains a Git marker",
+                    "Git-visible custody edit refused.",
+                ))
+            }
+            _ => None,
+        });
+        if let Some((tool_id, reason, reply)) = edit_refusal {
+            if let Some((is_error, content)) = turn
+                .iter()
+                .flat_map(|message| &message.content)
+                .find_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        is_error,
+                        content,
+                        ..
+                    } if tool_use_id == tool_id => Some((*is_error, content)),
+                    _ => None,
+                })
+            {
+                assert!(is_error, "{content}");
+                assert!(content.contains(reason), "{content}");
+                return Ok(phoenix_llm::LlmResponse::non_streaming(
+                    vec![ContentBlock::Text { text: reply.into() }],
+                    true,
+                    Usage::default(),
+                ));
+            }
+            assert!(request
+                .tool_availability
+                .callable_names()
+                .iter()
+                .any(|name| name == "managed_edit"));
+            return Ok(phoenix_llm::LlmResponse::non_streaming(
+                vec![ContentBlock::ToolUse {
+                    id: tool_id.into(),
+                    name: "managed_edit".into(),
+                    input: json!({"checkout": self.checkout.as_deref().unwrap(), "name":"original", "expected":"original content", "content":"must not be written"}),
+                }],
+                false,
+                Usage::default(),
+            ));
+        }
         let followup = turn[0].content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Read and create in checkout two." || text == "Read and create in the available checkout." || text == "Read and edit in the named first and second checkouts."));
         if !followup {
             assert!(request.tool_availability.declarations().is_empty());
@@ -11745,8 +11803,29 @@ async fn seed_disposable_history(db: &phoenix_db::Database, root: &std::path::Pa
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn managed_single_project_real_browser() {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    struct EditInodeSwap {
+        checkout: std::path::PathBuf,
+        displaced: std::path::PathBuf,
+    }
+    impl Drop for EditInodeSwap {
+        fn drop(&mut self) {
+            // Only remove fixture-owned paths; preserve unexpected entries as evidence.
+            let _ = std::fs::remove_file(self.checkout.join("original"));
+            let _ = std::fs::remove_dir(&self.checkout);
+            let _ = std::fs::rename(&self.displaced, &self.checkout);
+        }
+    }
+    struct GitMarker(std::path::PathBuf);
+    impl Drop for GitMarker {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     if std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -11809,9 +11888,14 @@ async fn managed_single_project_real_browser() {
     #[cfg(target_os = "macos")]
     let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
     let history_product = seed_disposable_history(&db, &root).await;
-    let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
-    let mut state =
-        super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
+    let provider = std::sync::Arc::new(ManagedJourneyLlm {
+        checkout: Some("solo-source".into()),
+        ..Default::default()
+    });
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
     state.runtime_env = std::sync::Arc::new(private_explorer_runtime(&root));
     crate::api::federation::gate::enable_test_federation(&mut state);
     state.runtime.start_creation_worker().await.unwrap();
@@ -11882,6 +11966,9 @@ async fn managed_single_project_real_browser() {
     println!("{marker}");
     let mut checkouts = Vec::new();
     let mut checkout_names = Vec::new();
+    let mut checkout_identities = Vec::new();
+    let mut checkout_custodies = Vec::new();
+    let mut runtime_ids = Vec::new();
     for key in ["first", "second"] {
         let request = marker[key]["request_id"].as_str().unwrap();
         let job = db.get_product_creation_job(request).await.unwrap().unwrap();
@@ -11913,26 +12000,72 @@ async fn managed_single_project_real_browser() {
             panic!("single root must be a checkout");
         };
         checkout_names.push(source.file_name().unwrap().to_str().unwrap().to_owned());
-        checkouts.push(std::path::Path::new(&destination).join(plan.roots()[0].exposure()));
-        state
-            .runtime
-            .evict_runtime(
-                runtime_id,
-                crate::runtime::EvictionReason::SteeringReconciliation,
-            )
-            .await;
-        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+        let checkout = std::path::PathBuf::from(destination);
+        assert_eq!(checkout.parent(), Some(parent.as_path()));
+        assert_eq!(checkout, checkout.canonicalize().unwrap());
+        assert!(checkout.join(".git").is_file());
+        assert!(!checkout.join(plan.roots()[0].exposure()).exists());
+        let roots = db.published_project_browser_roots(request).await.unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, checkout);
+        let cwd = db.get_conversation(runtime_id).await.unwrap().cwd;
+        assert_eq!(std::path::Path::new(&cwd), checkout);
+        let metadata = std::fs::symlink_metadata(&checkout).unwrap();
+        let identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        assert_eq!(roots[0].identity, identity);
+        let custody = db
+            .parent_first_checkout_custody(request)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("persisted checkout-root custody");
+        let custody_path = std::path::Path::new(&custody.0);
+        assert_eq!(custody_path.parent(), checkout.parent());
+        assert_ne!(custody_path, checkout.as_path());
+        assert_ne!(custody.1, identity);
+        let physical = std::fs::symlink_metadata(custody_path).unwrap();
+        assert!(physical.is_dir());
+        assert_eq!(custody.1, format!("{}:{}", physical.dev(), physical.ino()));
+        checkout_custodies.push(custody);
+        checkout_identities.push(identity);
+        runtime_ids.push(runtime_id.to_owned());
+        checkouts.push(checkout);
     }
     assert_ne!(checkouts[0], checkouts[1]);
     let request = marker["second"]["request_id"].as_str().unwrap();
     let displaced = checkouts[1].with_extension("displaced");
     std::fs::rename(&checkouts[1], &displaced).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&checkouts[1])
+        .unwrap();
     assert!(db
         .verify_published_managed_project_workspace(request)
         .await
         .is_err());
+    assert!(db.published_project_browser_roots(request).await.is_err());
+    let second_job = db.get_product_creation_job(request).await.unwrap().unwrap();
+    let second_runtime = second_job.published_conversation_id.as_deref().unwrap();
+    let rejected_message = uuid::Uuid::new_v4().to_string();
+    let rejected = state
+        .runtime
+        .prepare_managed_followup(second_runtime, request, &rejected_message)
+        .await;
+    assert!(matches!(rejected, Err(ref error) if error.contains("workspace directory changed")));
+    let turns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM durable_turns WHERE conversation_id=?1 AND client_turn_key=?2",
+    )
+    .bind(second_runtime)
+    .bind(&rejected_message)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(turns, 0);
+    assert_eq!(std::fs::read_dir(&checkouts[1]).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read(displaced.join("original")).unwrap(),
+        b"original content"
+    );
+    std::fs::remove_dir(&checkouts[1]).unwrap();
     std::fs::rename(&displaced, &checkouts[1]).unwrap();
     db.verify_published_managed_project_workspace(request)
         .await
@@ -11944,6 +12077,162 @@ async fn managed_single_project_real_browser() {
     .execute(db.pool())
     .await
     .is_err());
+    let checkout = checkouts[1].clone();
+    let edit_probe_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished = edit_probe_finished.clone();
+    let _edit_probe = crate::runtime::traits::probe_managed_edit_resolution(
+        second_runtime.to_owned(),
+        Box::new(move || {
+            let displaced = checkout.with_extension("edit-displaced");
+            std::fs::rename(&checkout, &displaced).unwrap();
+            let swap = EditInodeSwap {
+                checkout,
+                displaced,
+            };
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&swap.checkout)
+                .unwrap();
+            std::fs::write(swap.checkout.join("original"), "original content").unwrap();
+            Box::new(move || {
+                assert_eq!(
+                    std::fs::read(swap.checkout.join("original")).unwrap(),
+                    b"original content"
+                );
+                assert_eq!(
+                    std::fs::read(swap.displaced.join("original")).unwrap(),
+                    b"original content"
+                );
+                assert_eq!(std::fs::read_dir(&swap.checkout).unwrap().count(), 1);
+                drop(swap);
+                finished.store(true, std::sync::atomic::Ordering::Release);
+            })
+        }),
+    );
+    let paths = format!(
+        "{}\n",
+        serde_json::json!({"firstCheckout": checkouts[0], "secondCheckout": checkouts[1]})
+    );
+    input.write_all(paths.as_bytes()).await.unwrap();
+    line.clear();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        output.read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let warm: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(warm["phase"], "single-warm-followup-and-inode-refusal");
+    assert!(edit_probe_finished.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(
+        std::fs::read(checkouts[1].join("original")).unwrap(),
+        b"original content"
+    );
+    db.verify_published_managed_project_workspace(request)
+        .await
+        .unwrap();
+    println!("{warm}");
+    let edits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM managed_direct_turn_edits WHERE request_id=?1")
+            .bind(request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(edits, 0, "replacement edit must never enter custody");
+    let (custody_path, _) = &checkout_custodies[1];
+    let custody_path = std::path::PathBuf::from(custody_path);
+    let kept_entries = |path: &std::path::Path| -> Vec<_> {
+        let mut entries: Vec<_> = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort_unstable();
+        entries
+    };
+    let before = kept_entries(&custody_path);
+    let checkout_before = kept_entries(&checkouts[1]);
+    let marker_probe_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished = marker_probe_finished.clone();
+    let probe_path = custody_path.clone();
+    let _marker_probe = crate::runtime::traits::probe_managed_edit_resolution(
+        second_runtime.to_owned(),
+        Box::new(move || {
+            let marker = GitMarker(probe_path.join(".git"));
+            assert!(!marker.0.exists());
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&marker.0)
+                .unwrap()
+                .write_all(b"gitdir: ../fixture-gitdir\n")
+                .unwrap();
+            Box::new(move || {
+                drop(marker);
+                finished.store(true, std::sync::atomic::Ordering::Release);
+            })
+        }),
+    );
+    input.write_all(b"custody-marker\n").await.unwrap();
+    line.clear();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        output.read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let custody_refusal: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        custody_refusal["phase"],
+        "single-custody-marker-edit-refused"
+    );
+    assert!(marker_probe_finished.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(
+        kept_entries(&custody_path),
+        before,
+        "no new edit or observation evidence"
+    );
+    assert_eq!(kept_entries(&checkouts[1]), checkout_before);
+    assert_eq!(
+        std::fs::read(checkouts[1].join("original")).unwrap(),
+        b"original content"
+    );
+    let edits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM managed_direct_turn_edits WHERE request_id=?1")
+            .bind(request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        edits, 0,
+        "Git-visible custody must be refused before edit admission"
+    );
+    for runtime_id in &runtime_ids {
+        let handle = state
+            .runtime
+            .private_project_test_handle(runtime_id)
+            .await
+            .unwrap();
+        let mut phases = handle.state_rx.clone();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+            while phases.borrow_and_update().phase != crate::state_machine::ConvState::Idle {
+                phases.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        state
+            .runtime
+            .evict_runtime(
+                runtime_id,
+                crate::runtime::EvictionReason::SteeringReconciliation,
+            )
+            .await;
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+            .await
+            .unwrap();
+    }
     state.runtime.external_effect_shutdown().cancel();
     state
         .runtime
@@ -11961,9 +12250,42 @@ async fn managed_single_project_real_browser() {
     #[cfg(target_os = "macos")]
     let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
     for key in ["first", "second"] {
-        db.verify_published_managed_project_workspace(marker[key]["request_id"].as_str().unwrap())
+        let request = marker[key]["request_id"].as_str().unwrap();
+        let index = usize::from(key == "second");
+        let checkout = &checkouts[index];
+        let (custody_path, _) = &checkout_custodies[index];
+        let git_marker = std::path::Path::new(custody_path).join(".git");
+        std::fs::create_dir(&git_marker).unwrap();
+        let refused = db
+            .verify_published_managed_project_workspace(request)
+            .await
+            .unwrap_err();
+        std::fs::remove_dir(&git_marker).unwrap();
+        assert!(
+            refused
+                .to_string()
+                .contains("checkout custody contains a Git marker"),
+            "{refused}"
+        );
+        assert_eq!(
+            db.parent_first_checkout_custody(request)
+                .await
+                .unwrap()
+                .unwrap(),
+            checkout_custodies[index]
+        );
+        let destination = db
+            .verify_published_managed_project_workspace(request)
             .await
             .unwrap();
+        assert_eq!(std::path::Path::new(&destination), checkout);
+        let roots = db.published_project_browser_roots(request).await.unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(&roots[0].path, checkout);
+        assert_eq!(
+            roots[0].identity,
+            checkout_identities[usize::from(key == "second")]
+        );
     }
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
@@ -11985,16 +12307,7 @@ async fn managed_single_project_real_browser() {
         .await
         .unwrap();
     });
-    input
-        .write_all(
-            format!(
-                "{}\n",
-                serde_json::json!({"firstCheckout": checkouts[0], "secondCheckout": checkouts[1]})
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
+    input.write_all(b"cold\n").await.unwrap();
     line.clear();
     phoenix_time::timer::timeout(
         std::time::Duration::from_secs(180),
@@ -13593,7 +13906,7 @@ mod checkout_inspection {
     use serde_json::{json, Value};
     use std::{
         fs,
-        os::unix::fs::DirBuilderExt,
+        os::unix::fs::{DirBuilderExt, MetadataExt},
         path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
@@ -13845,6 +14158,7 @@ mod checkout_inspection {
         request: &str,
         workspace: ProductCreationWorkspace,
         sources: &[PathBuf],
+        legacy_wrapper: bool,
     ) -> PublishedLayout {
         let parent = db.project_custody_parent().unwrap();
         match workspace {
@@ -13863,18 +14177,54 @@ mod checkout_inspection {
                         let phoenix_db::ManagedProjectRoot::Checkout { .. } = entry else {
                             return None;
                         };
-                        Some(destination.join(entry.exposure()))
+                        Some(if sources.len() == 1 && !legacy_wrapper {
+                            assert!(!destination.join(entry.exposure()).exists());
+                            destination.clone()
+                        } else {
+                            destination.join(entry.exposure())
+                        })
                     })
                     .collect();
                 assert_eq!(checkouts.len(), sources.len());
-                for (checkout, source) in checkouts.iter().zip(sources) {
+                let browser = db.published_project_browser_roots(request).await.unwrap();
+                for ((checkout, source), exposed) in checkouts
+                    .iter()
+                    .zip(sources)
+                    .zip(browser.iter().filter(|root| root.git_checkout))
+                {
+                    assert_eq!(&exposed.path, checkout);
                     assert!(checkout.is_dir());
                     assert_ne!(checkout.canonicalize().unwrap(), *source);
                 }
-                PublishedLayout {
-                    checkouts,
-                    custody: destination,
-                }
+                let custody = if sources.len() == 1 && !legacy_wrapper {
+                    let (path, identity) = db
+                        .parent_first_checkout_custody(request)
+                        .await
+                        .unwrap()
+                        .expect("persisted checkout-root custody");
+                    let path = PathBuf::from(path);
+                    assert_eq!(path.parent(), destination.parent());
+                    assert_ne!(path, destination);
+                    let physical = fs::symlink_metadata(&path).unwrap();
+                    assert!(physical.is_dir());
+                    assert_eq!(identity, format!("{}:{}", physical.dev(), physical.ino()));
+                    assert_ne!(
+                        identity,
+                        browser
+                            .iter()
+                            .find(|root| root.git_checkout)
+                            .unwrap()
+                            .identity
+                    );
+                    path
+                } else {
+                    assert_eq!(
+                        db.parent_first_checkout_custody(request).await.unwrap(),
+                        None
+                    );
+                    destination
+                };
+                PublishedLayout { checkouts, custody }
             }
             ProductCreationWorkspace::UseThisCheckout => {
                 let destination = PathBuf::from(
@@ -14081,8 +14431,30 @@ mod checkout_inspection {
         };
         assert!(crate::runtime::managed_projects_enabled());
         let available = inspect::available();
-        inspect_project(shape, ProductCreationWorkspace::ManagedWorktree, available).await;
-        inspect_project(shape, ProductCreationWorkspace::UseThisCheckout, available).await;
+        inspect_project(
+            shape,
+            ProductCreationWorkspace::ManagedWorktree,
+            available,
+            false,
+        )
+        .await;
+        inspect_project(
+            shape,
+            ProductCreationWorkspace::UseThisCheckout,
+            available,
+            false,
+        )
+        .await;
+        if matches!(shape, Shape::Single) {
+            inspect_project(
+                shape,
+                ProductCreationWorkspace::ManagedWorktree,
+                available,
+                true,
+            )
+            .await;
+            println!("MANAGED_LEGACY_WRAPPER_COMPLETE phases=warm,cold");
+        }
         fs::write(
             completed,
             if available {
@@ -14095,7 +14467,12 @@ mod checkout_inspection {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn inspect_project(shape: Shape, workspace: ProductCreationWorkspace, available: bool) {
+    async fn inspect_project(
+        shape: Shape,
+        workspace: ProductCreationWorkspace,
+        available: bool,
+        legacy_wrapper: bool,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         #[cfg(target_os = "linux")]
@@ -14168,6 +14545,12 @@ mod checkout_inspection {
                 );
             state.runtime.start_direct_turn_worker().await.unwrap();
             if member.is_none() {
+                let historical_preparation = legacy_wrapper.then(|| {
+                    db.qualification_pause_parent_first(
+                        &request,
+                        phoenix_db::ParentFirstTestPoint::BeforeDirectoryAdmission,
+                    )
+                });
                 state.runtime.start_creation_worker().await.unwrap();
                 db.insert_project_blueprint(&project, "Checkout inspection", &roots)
                     .await
@@ -14205,6 +14588,31 @@ mod checkout_inspection {
                 )
                 .await
                 .unwrap();
+                if let Some((reached, resume)) = historical_preparation {
+                    phoenix_time::timer::timeout(Duration::from_secs(60), reached)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let parent = db.project_custody_parent().unwrap();
+                    let product: String = sqlx::query_scalar("SELECT product_conversation_id FROM product_creation_jobs WHERE request_id=?1")
+                        .bind(&request).fetch_one(db.pool()).await.unwrap();
+                    let destination = parent.join(product);
+                    fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&destination)
+                        .unwrap();
+                    let identity = |path: &Path| {
+                        let metadata = fs::symlink_metadata(path).unwrap();
+                        assert!(metadata.is_dir());
+                        format!("{}:{}", metadata.dev(), metadata.ino())
+                    };
+                    // Use the pre-layout INSERT shape so SQLite supplies the migrated default.
+                    let inserted = sqlx::query("INSERT INTO project_parent_first_preparations(request_id,destination,parent_identity,directory_identity,generation,worker_id,claim_token) SELECT request_id,?2,?3,?4,claim_generation,claim_worker_id,claim_token FROM product_creation_jobs WHERE request_id=?1 AND status='claimed'")
+                        .bind(&request).bind(destination.to_str().unwrap()).bind(identity(parent))
+                        .bind(identity(&destination)).execute(db.pool()).await.unwrap();
+                    assert_eq!(inserted.rows_affected(), 1);
+                    resume.send(()).unwrap();
+                }
                 let id = wait_for_publication(&db, &request).await;
                 let job = db
                     .get_product_creation_job(&request)
@@ -14216,14 +14624,19 @@ mod checkout_inspection {
                 member = Some(id);
             }
             let id = member.as_deref().unwrap();
-            let layout = published_layout(&db, &request, workspace, &sources).await;
+            let layout = published_layout(&db, &request, workspace, &sources, legacy_wrapper).await;
             let observed = || {
                 let snapshots: Vec<_> = layout
                     .checkouts
                     .iter()
                     .map(|path| checkout_snapshot(path))
                     .collect();
-                (snapshots, custody_entries(&layout.custody))
+                let physical = fs::symlink_metadata(&layout.custody).unwrap();
+                (
+                    snapshots,
+                    (physical.dev(), physical.ino()),
+                    custody_entries(&layout.custody),
+                )
             };
             if phase == "warm" && workspace == ProductCreationWorkspace::ManagedWorktree {
                 fs::write(layout.checkouts[0].join("src/lib.rs"), MANAGED_FIRST).unwrap();

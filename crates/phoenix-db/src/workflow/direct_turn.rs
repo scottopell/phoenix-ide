@@ -2412,7 +2412,7 @@ impl WorkflowRepository {
                  OR (project.git_policy='direct' AND captured.resolved_path = ?12 AND captured.checkout_identity = ?13
                      AND EXISTS (SELECT 1 FROM project_supplied_preparations supplied JOIN valid_project_workspace_bindings binding ON binding.request_id=supplied.request_id WHERE supplied.request_id=j.request_id)))
                AND NOT EXISTS (SELECT 1 FROM managed_direct_turn_file_effects effect WHERE (effect.checkout_identity = ?13 AND effect.outcome IN ('admitted','uncertain')) OR (effect.conversation_id = ?3 AND effect.turn_id = ?4 AND effect.tool_use_id = ?11))
-               AND ((project.git_policy='managed' AND EXISTS (SELECT 1 FROM project_parent_first_preparations prep WHERE prep.request_id = j.request_id AND prep.destination = ?18 AND prep.directory_identity = ?19))
+               AND ((project.git_policy='managed' AND EXISTS (SELECT 1 FROM project_parent_first_preparations prep WHERE prep.request_id = j.request_id AND ((prep.checkout_is_root=0 AND prep.destination = ?18 AND prep.directory_identity = ?19) OR (prep.checkout_is_root=1 AND prep.destination || '-custody' = ?18 AND prep.custody_identity = ?19))))
                  OR (project.git_policy='direct' AND EXISTS (SELECT 1 FROM project_supplied_preparations prep WHERE prep.request_id=j.request_id AND ((prep.directory_identity IS NOT NULL AND prep.destination=?18 AND prep.directory_identity=?19) OR (prep.custody_identity IS NOT NULL AND prep.custody_destination=?18 AND prep.custody_identity=?19)))))
                AND receipt.attempt_id = ?9 AND receipt.generation = ?7 AND receipt.declared_workflow_version = ?6 AND receipt.process_incarnation = ?10
                AND delivery.status = 'Accepted' AND delivery.runtime_acceptance_status = 'Accepted' AND transition.transition_id = ?15",
@@ -2440,7 +2440,7 @@ impl WorkflowRepository {
         &self,
         request_id: &str,
     ) -> DbResult<Option<(String, String)>> {
-        Ok(sqlx::query_as("SELECT destination,directory_identity FROM project_parent_first_preparations WHERE request_id=?1 AND directory_identity IS NOT NULL")
+        Ok(sqlx::query_as("SELECT destination,directory_identity FROM project_parent_first_preparations WHERE request_id=?1 AND checkout_is_root=0 AND directory_identity IS NOT NULL")
             .bind(request_id).fetch_optional(&self.pool).await?)
     }
 

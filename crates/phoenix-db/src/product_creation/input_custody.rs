@@ -134,8 +134,23 @@ impl ReservationSnapshot {
         let legacy_reservations = sqlx::query_as(
             "SELECT id, job_id, generation, resource_identity, status, updated_at FROM conversation_creation_resource_reservations WHERE status <> 'released' ORDER BY id",
         ).fetch_all(&mut *connection).await?;
-        let parent_first = sqlx::query_as("SELECT p.request_id,p.destination FROM project_parent_first_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE j.published_conversation_id IS NULL ORDER BY p.request_id")
-            .fetch_all(&mut *connection).await?;
+        let parent_first_sql = "SELECT p.request_id,p.destination FROM project_parent_first_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE j.published_conversation_id IS NULL UNION ALL SELECT p.request_id,p.destination || '-custody' FROM project_parent_first_preparations p WHERE p.checkout_is_root=1 ORDER BY 1,2";
+        // Only migration tests can open a database without applying migration 248.
+        #[cfg(test)]
+        let parent_first_sql = {
+            let checkout_root_migrated: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _migrations WHERE version = 248)")
+                    .fetch_one(&mut *connection)
+                    .await?;
+            if checkout_root_migrated {
+                parent_first_sql
+            } else {
+                "SELECT p.request_id,p.destination FROM project_parent_first_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE j.published_conversation_id IS NULL ORDER BY p.request_id"
+            }
+        };
+        let parent_first = sqlx::query_as(parent_first_sql)
+            .fetch_all(&mut *connection)
+            .await?;
         let reservation_events = sqlx::query_scalar(
             "SELECT reservation_events FROM product_creation_custody_epoch WHERE singleton = 1",
         )
@@ -272,9 +287,9 @@ impl ReferenceSnapshot {
                         OR sum(CASE WHEN r.kind = 'directory' AND length(trim(r.directory_identity)) > 0 THEN 1 ELSE 0 END) <> CASE WHEN p.expected_root_count = 1 THEN 0 ELSE 1 END \
                         OR (p.expected_root_count = 1 AND EXISTS (SELECT 1 FROM project_parent_first_preparations f WHERE f.request_id = p.request_id AND (f.shared_link_attempted <> 0 OR f.shared_link_identity IS NOT NULL))) \
                         OR sum(CASE WHEN r.kind = 'git_checkout' AND (coalesce(length(trim(r.checkout_identity)), 0) = 0 OR coalesce(length(trim(r.git_dir_identity)), 0) = 0 OR coalesce(length(trim(r.common_dir_identity)), 0) = 0) THEN 1 ELSE 0 END) > 0 \
-                        OR EXISTS (SELECT 1 FROM project_parent_first_preparations f JOIN product_creation_project_root_starts st ON st.request_id = f.request_id LEFT JOIN product_creation_project_roots g ON g.request_id = st.request_id AND g.ordinal = st.ordinal AND g.kind = 'git_checkout' LEFT JOIN product_creation_resource_reservations q ON q.id = st.reservation_id AND q.request_id = st.request_id WHERE f.request_id = p.request_id AND (g.ordinal IS NULL OR q.id IS NULL OR q.resource_identity <> f.destination || '/' || st.ordinal || '-managed' OR q.repository_identity <> g.resolved_path OR q.generation > j.claim_generation)) \
+                        OR EXISTS (SELECT 1 FROM project_parent_first_preparations f JOIN product_creation_project_root_starts st ON st.request_id = f.request_id LEFT JOIN product_creation_project_roots g ON g.request_id = st.request_id AND g.ordinal = st.ordinal AND g.kind = 'git_checkout' LEFT JOIN product_creation_resource_reservations q ON q.id = st.reservation_id AND q.request_id = st.request_id WHERE f.request_id = p.request_id AND (g.ordinal IS NULL OR q.id IS NULL OR ((f.checkout_is_root=0 AND q.resource_identity <> f.destination || '/' || st.ordinal || '-managed') OR (f.checkout_is_root=1 AND (p.expected_root_count IS NOT 1 OR st.ordinal<>0 OR q.resource_identity<>f.destination))) OR q.repository_identity <> g.resolved_path OR q.generation > j.claim_generation)) \
                         OR EXISTS (SELECT 1 FROM product_creation_resource_reservations q LEFT JOIN product_creation_project_root_starts st ON st.reservation_id = q.id AND st.request_id = q.request_id WHERE q.request_id = p.request_id AND st.reservation_id IS NULL) \
-                        OR EXISTS (SELECT 1 FROM product_creation_resource_reservations q JOIN product_creation_project_root_starts st ON st.reservation_id = q.id JOIN product_creation_project_roots g ON g.request_id = st.request_id AND g.ordinal = st.ordinal LEFT JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id WHERE q.request_id = p.request_id AND ((q.status = 'present' AND e.reservation_id IS NULL) OR (e.reservation_id IS NOT NULL AND (q.status NOT IN ('present', 'cleanup_required', 'released') OR e.common_identity <> g.common_dir_identity)))) \
+                        OR EXISTS (SELECT 1 FROM product_creation_resource_reservations q JOIN product_creation_project_root_starts st ON st.reservation_id = q.id JOIN product_creation_project_roots g ON g.request_id = st.request_id AND g.ordinal = st.ordinal LEFT JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id WHERE q.request_id = p.request_id AND ((q.status = 'present' AND e.reservation_id IS NULL) OR (e.reservation_id IS NOT NULL AND (q.status NOT IN ('present', 'cleanup_required', 'released') OR e.common_identity <> g.common_dir_identity OR EXISTS (SELECT 1 FROM project_parent_first_preparations f WHERE f.request_id=q.request_id AND f.checkout_is_root=1 AND f.directory_identity IS NOT e.checkout_identity))))) \
                         OR (EXISTS (SELECT 1 FROM work_scopes scope WHERE scope.lifecycle = 'active' AND scope.project_mapping_request_id = p.request_id) AND NOT EXISTS (SELECT 1 FROM valid_project_workspace_custody v JOIN work_scopes scope ON scope.id = v.work_scope_id WHERE scope.lifecycle = 'active' AND v.request_id = p.request_id)) \
                     )) \
                     OR (p.expected_root_count IS NULL AND NOT ( \

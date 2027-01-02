@@ -4485,6 +4485,37 @@ async fn managed_create_worker_panic_keeps_drain_until_settlement() {
     drain.await;
 }
 
+#[cfg(all(test, unix))]
+type EditResolutionProbe = Box<dyn FnOnce() -> Box<dyn FnOnce() + Send> + Send>;
+
+#[cfg(all(test, unix))]
+static EDIT_RESOLUTION_PROBES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, EditResolutionProbe>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(all(test, unix))]
+pub(crate) struct EditResolutionProbeRegistration(String);
+
+#[cfg(all(test, unix))]
+impl Drop for EditResolutionProbeRegistration {
+    fn drop(&mut self) {
+        EDIT_RESOLUTION_PROBES.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn probe_managed_edit_resolution(
+    conversation_id: String,
+    probe: EditResolutionProbe,
+) -> EditResolutionProbeRegistration {
+    assert!(EDIT_RESOLUTION_PROBES
+        .lock()
+        .unwrap()
+        .insert(conversation_id.clone(), probe)
+        .is_none());
+    EditResolutionProbeRegistration(conversation_id)
+}
+
 #[cfg(unix)]
 impl PrivateProjectToolExecutor {
     #[allow(clippy::too_many_lines)]
@@ -4546,7 +4577,11 @@ impl PrivateProjectToolExecutor {
                         let plan = manager.db().managed_project_plan(&request).await.map_err(|error| error.to_string())?;
                         let root = resolve_managed_checkout(plan.roots(), &checkout)?;
                         let ordinal = root.ordinal();
-                        let expected = std::path::Path::new(&workspace).join(root.exposure());
+                        let expected = if manager.db().parent_first_checkout_is_root(&request).await.map_err(|error| error.to_string())? {
+                            std::path::PathBuf::from(&workspace)
+                        } else {
+                            std::path::Path::new(&workspace).join(root.exposure())
+                        };
                         let (path, identity): (String, String) = sqlx::query_as("SELECT r.resource_identity, e.checkout_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE s.request_id=?1 AND s.ordinal=?2")
                             .bind(&request).bind(ordinal).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
                         if std::path::Path::new(&path) != expected { return Err("managed checkout mapping changed".into()); }
@@ -4567,7 +4602,19 @@ impl PrivateProjectToolExecutor {
             if inspect && !inspection_available {
                 return Err("nested Project checkout inspection is unavailable".into());
             }
-            let (ordinal, path, identity, expected, managed_workspace) = resolve().await.map_err(|error| {
+            #[cfg(test)]
+            let finish_probe = if name == "managed_edit" {
+                let probe = EDIT_RESOLUTION_PROBES.lock().unwrap().remove(&self.conversation_id);
+                probe.map(|start| start())
+            } else {
+                None
+            };
+            let resolved = resolve().await;
+            #[cfg(test)]
+            if let Some(finish) = finish_probe {
+                finish();
+            }
+            let (ordinal, path, identity, expected, managed_workspace) = resolved.map_err(|error| {
                 if inspect {
                     "Project checkout is unknown, ambiguous, or no longer verified".to_owned()
                 } else {
@@ -4669,11 +4716,17 @@ impl PrivateProjectToolExecutor {
                         return Err("edit refused: content exceeds managed file size limit".to_owned());
                     }
                     let repository = manager.db().workflow_repository();
+                    let checkout_custody = if policy == "managed" {
+                        manager.db().parent_first_checkout_custody(&request).await.map_err(|error| format!("edit refused: managed checkout custody: {error}"))?
+                    } else { None };
                     let (workspace, workspace_identity) = if policy == "direct" {
                         manager.db().supplied_project_effect_custody(&request).await.map_err(|error| format!("edit refused: supplied custody: {error}"))?
+                    } else if let Some(custody) = &checkout_custody {
+                        custody.clone()
                     } else {
                         repository.managed_edit_workspace(&request).await.map_err(|error| format!("edit refused: workspace unavailable: {error}"))?.ok_or("edit refused: workspace custody unavailable")?
                     };
+                    let checkout_custody_db = checkout_custody.as_ref().map(|_| manager.db().clone());
                     let digest = |bytes: &[u8]| -> String {
                         let mut output = String::with_capacity(64);
                         for byte in Sha256::digest(bytes) { write!(output, "{byte:02x}").expect("writing to a string cannot fail"); }
@@ -4722,10 +4775,28 @@ impl PrivateProjectToolExecutor {
                         let work_workspace = workspace.clone();
                         let work_path = path.clone();
                         let work_token = token.clone();
+                        let runtime = tokio::runtime::Handle::current();
+                        let recheck_cancel = cancel.clone();
                         let write = managed_create_with_custody(Arc::clone(&custody.owner), guard, cancel, move || {
+                            if let Some(db) = checkout_custody_db {
+                                match runtime.block_on(db.parent_first_checkout_custody(&request_id)) {
+                                    Ok(current) if current == checkout_custody => {},
+                                    Ok(_) => return EditOutcome::Refused(std::io::Error::other("managed checkout custody binding changed")),
+                                    Err(error) => return EditOutcome::Refused(std::io::Error::other(format!("managed checkout custody: {error}"))),
+                                }
+                                if recheck_cancel.is_cancelled() {
+                                    return EditOutcome::Refused(std::io::Error::new(std::io::ErrorKind::Interrupted, "edit cancelled during custody verification"));
+                                }
+                            }
                             crate::tools::managed_project_files::edit::exchange_retaining_displaced(
                                 std::path::Path::new(&work_workspace), std::path::Path::new(&work_path), &identity,
-                                &workspace_identity, &work_token, &args.name, args.expected.as_bytes(), args.content.as_bytes())
+                                &workspace_identity,
+                                if checkout_custody.is_some() {
+                                    crate::tools::managed_project_files::edit::CustodyLayout::CheckoutSibling
+                                } else {
+                                    crate::tools::managed_project_files::edit::CustodyLayout::Workspace
+                                },
+                                &work_token, &args.name, args.expected.as_bytes(), args.content.as_bytes())
                         }).await;
                         let (outcome, message) = match write {
                             Ok(None) => (phoenix_db::workflow::ManagedEditOutcome::Refused("cancelled before filesystem dispatch"), Some("edit cancelled before dispatch; no edit occurred".to_owned())),

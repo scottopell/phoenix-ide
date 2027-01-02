@@ -2650,7 +2650,7 @@ fn owned_checkout_substitution_does_not_write_foreign_directory() {
 #[allow(clippy::too_many_lines)]
 fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_isolation() {
     use std::io::Write as _;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     const CHILD: &str = "PHOENIX_ISOLATED_CHECKOUT_CHILD";
     if let Some(root) = std::env::var_os(CHILD) {
@@ -2668,12 +2668,79 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
         std::fs::write(source.join(".git/info/attributes"), "* filter=hostile\n").unwrap();
         assert!(validate_local_project_source(&source, &pin).is_err());
         std::fs::remove_file(source.join(".git/info/attributes")).unwrap();
+        for phase in ["checkout-installation", "registration"] {
+            let area = tempfile::tempdir_in(&root).unwrap();
+            let destination = area.path().join("checkout");
+            let custody = area.path().join("checkout-custody");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&custody)
+                .unwrap();
+            let fingerprint = |path: &Path| {
+                let metadata = path.metadata().unwrap();
+                format!("{}:{}", metadata.dev(), metadata.ino())
+            };
+            let displaced = area.path().join("displaced");
+            let registration_before = std::fs::read_dir(source.join(".git/worktrees"))
+                .map(Iterator::count)
+                .unwrap_or(0);
+            let error = create_owned_project_checkout(
+                &source,
+                &destination,
+                &pin,
+                "owner",
+                &fingerprint(area.path()),
+                Some(&(custody.display().to_string(), fingerprint(&custody))),
+                &identity,
+                |_| {},
+                |effect| {
+                    if phase == effect {
+                        if phase == "registration" {
+                            std::fs::rename(&destination, &displaced).unwrap();
+                        }
+                        std::fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&destination)
+                            .unwrap();
+                        std::fs::write(destination.join("foreign"), b"foreign").unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.contains(if phase == "registration" {
+                    "owned checkout replaced"
+                } else {
+                    "cannot exclusively install checkout"
+                }),
+                "{error}"
+            );
+            assert_eq!(
+                std::fs::read(destination.join("foreign")).unwrap(),
+                b"foreign"
+            );
+            assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
+            let unregistered = if phase == "registration" {
+                displaced
+            } else {
+                custody.join("checkout-staging")
+            };
+            assert_eq!(std::fs::read_dir(unregistered).unwrap().count(), 0);
+            assert_eq!(
+                std::fs::read_dir(source.join(".git/worktrees"))
+                    .map(Iterator::count)
+                    .unwrap_or(0),
+                registration_before
+            );
+        }
         create_owned_project_checkout(
             &source,
             &checkout,
             &pin,
             "owner",
             &parent,
+            None,
             &identity,
             |_| {
                 std::fs::write(source.join(".git/info/attributes"), "* filter=hostile\n").unwrap();
@@ -2858,6 +2925,25 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
 }
 
 #[cfg(unix)]
+fn bounded_checkout_registration(
+    path: &Path,
+) -> Result<
+    (
+        crate::project_root_observation::CheckoutIdentity,
+        [PathBuf; 2],
+    ),
+    String,
+> {
+    crate::project_root_observation::checkout_registration_with(path, |path, flag| {
+        isolated_git_path_output(
+            path,
+            &["rev-parse", "--path-format=absolute", flag],
+            Duration::from_secs(30),
+        )
+    })
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn create_owned_project_checkout(
     source: &Path,
@@ -2865,6 +2951,7 @@ fn create_owned_project_checkout(
     pin: &str,
     token: &str,
     expected_parent: &str,
+    custody: Option<&(String, String)>,
     expected: &crate::project_root_observation::CheckoutIdentity,
     before_git: impl FnOnce(&Path),
     mut authorize: impl FnMut(&str) -> Result<(), String>,
@@ -2874,7 +2961,20 @@ fn create_owned_project_checkout(
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     let _lock = RepositoryMutationLock::acquire_project(source).map_err(|error| error.0)?;
-    crate::project_root_observation::verify_checkout_identity(source, expected)?;
+    let verify_source = || -> Result<PathBuf, String> {
+        let metadata = std::fs::metadata(source).map_err(|error| error.to_string())?;
+        if !metadata.is_dir()
+            || format!("{}:{}", metadata.dev(), metadata.ino()) != expected.checkout
+        {
+            return Err("Project checkout identity changed".into());
+        }
+        let (identity, [git_dir, _]) = bounded_checkout_registration(source)?;
+        if &identity != expected {
+            return Err("Project checkout identity changed".into());
+        }
+        Ok(git_dir)
+    };
+    verify_source()?;
     validate_local_project_source(source, pin)?;
     let parent = destination.parent().ok_or("missing checkout parent")?;
     let name = destination.file_name().ok_or("missing checkout name")?;
@@ -2900,29 +3000,90 @@ fn create_owned_project_checkout(
         }
         Ok(())
     };
-    verify_parent()?;
-    authorize("checkout-directory")?;
-    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-        return Err(format!(
-            "cannot exclusively create checkout: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let raw = unsafe {
-        libc::openat(
-            parent_fd.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
+    let open_child = |directory: &std::fs::File, name: &std::ffi::CStr| {
+        let raw = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(unsafe { std::fs::File::from_raw_fd(raw) })
+        }
     };
-    if raw < 0 {
-        return Err(format!(
-            "cannot open owned checkout: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let child = unsafe { std::fs::File::from_raw_fd(raw) };
-    let child_identity = child.metadata().map_err(|e| e.to_string())?;
+    let mkdir_child = |directory: &std::fs::File, name: &std::ffi::CStr| {
+        if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            Err(format!(
+                "cannot exclusively create checkout: {}",
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            open_child(directory, name)
+        }
+    };
+    authorize("checkout-directory")?;
+    verify_parent()?;
+    let (child, child_identity) = if let Some((custody_path, custody_identity)) = custody {
+        let verify_custody = || -> Result<std::fs::Metadata, String> {
+            verify_parent()?;
+            let current = std::fs::symlink_metadata(custody_path).map_err(|e| e.to_string())?;
+            if !current.is_dir()
+                || current.mode() & 0o7777 != 0o700
+                || current.uid() != unsafe { libc::geteuid() }
+                || current.dev() != parent_identity.dev()
+                || format!("{}:{}", current.dev(), current.ino()) != *custody_identity
+            {
+                return Err("checkout staging custody changed".into());
+            }
+            Ok(current)
+        };
+        let custody_path = Path::new(custody_path);
+        if custody_path.parent() != Some(parent) || custody_path == destination {
+            return Err("checkout staging custody is not a distinct sibling".into());
+        }
+        let custody_name = custody_path.file_name().ok_or("missing custody name")?;
+        let custody_name =
+            std::ffi::CString::new(custody_name.as_bytes()).map_err(|_| "invalid custody name")?;
+        let custody_fd = open_child(&parent_fd, &custody_name)?;
+        let opened = custody_fd.metadata().map_err(|e| e.to_string())?;
+        let current = verify_custody()?;
+        if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+            return Err("checkout staging custody was replaced".into());
+        }
+        let staged = c"checkout-staging";
+        let child = mkdir_child(&custody_fd, staged)?;
+        let identity = child.metadata().map_err(|e| e.to_string())?;
+        authorize("checkout-installation")?;
+        verify_custody()?;
+        let staged_identity = open_child(&custody_fd, staged)?
+            .metadata()
+            .map_err(|e| e.to_string())?;
+        if (staged_identity.dev(), staged_identity.ino()) != (identity.dev(), identity.ino()) {
+            return Err("staged checkout replaced".into());
+        }
+        if unsafe {
+            super::exclusive_rename::renameat_exclusive(
+                custody_fd.as_raw_fd(),
+                staged.as_ptr(),
+                parent_fd.as_raw_fd(),
+                name.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(format!(
+                "cannot exclusively install checkout: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        (child, identity)
+    } else {
+        let child = mkdir_child(&parent_fd, &name)?;
+        let identity = child.metadata().map_err(|e| e.to_string())?;
+        (child, identity)
+    };
     let verify_child = || -> Result<(), String> {
         verify_parent()?;
         let current = std::fs::symlink_metadata(destination).map_err(|e| e.to_string())?;
@@ -2934,58 +3095,53 @@ fn create_owned_project_checkout(
         }
         Ok(())
     };
-    let source_git_dir = isolated_git_path_output(
-        source,
-        &["rev-parse", "--absolute-git-dir"],
-        Duration::from_secs(30),
-    )?;
+    let source_git_dir = verify_source()?;
     verify_child()?;
     run_owned_project_checkout(&child, &source_git_dir, pin, || {
         before_git(parent);
-        authorize("registration")
+        authorize("registration")?;
+        if verify_source()? != source_git_dir {
+            return Err("source checkout changed before Git registration".into());
+        }
+        verify_child()
     })?;
     verify_child()?;
-    crate::project_root_observation::verify_checkout_identity(source, expected)?;
-    let git_dir = isolated_git_path_output(
-        destination,
-        &["rev-parse", "--absolute-git-dir"],
-        Duration::from_secs(30),
-    )?;
-    let common_dir = isolated_git_path_output(
-        source,
-        &["rev-parse", "--git-common-dir"],
-        Duration::from_secs(30),
-    )?;
-    let common_dir =
-        std::fs::canonicalize(source.join(common_dir)).map_err(|error| error.to_string())?;
-    let identity = crate::project_root_observation::checkout_identity(destination)?;
-    if identity.common_dir != expected.common_dir {
-        return Err("checkout repository changed".into());
+    verify_source()?;
+    let (identity, [git_dir, common_dir]) = bounded_checkout_registration(destination)?;
+    if identity.common_dir != expected.common_dir
+        || git_dir.parent() != Some(common_dir.join("worktrees").as_path())
+        || identity.checkout != format!("{}:{}", child_identity.dev(), child_identity.ino())
+    {
+        return Err("checkout repository or registration changed".into());
     }
-    if phoenix_core::git::observe_linked_worktree_fingerprint(destination).is_none() {
-        return Err("linked checkout registration missing".into());
-    }
+    let registration = phoenix_core::git::observe_linked_worktree_fingerprint(destination)
+        .ok_or("linked checkout registration missing")?;
+    let verify_registration = || -> Result<(), String> {
+        verify_child()?;
+        verify_source()?;
+        let (current, paths) = bounded_checkout_registration(destination)?;
+        if current != identity
+            || paths[0] != git_dir
+            || paths[1] != common_dir
+            || phoenix_core::git::observe_linked_worktree_fingerprint(destination).as_ref()
+                != Some(&registration)
+        {
+            return Err("owned checkout registration changed".into());
+        }
+        verify_child()
+    };
     populate_owned_project_checkout(
         &child,
         &git_dir,
         &common_dir.join("objects"),
         pin,
-        &mut authorize,
-    )?;
-    verify_child()?;
-    crate::project_root_observation::verify_checkout_identity(source, expected)?;
-    let identity = crate::project_root_observation::checkout_identity(destination)?;
-    if identity.common_dir != expected.common_dir {
-        return Err("checkout repository changed".into());
-    }
-    let registration = phoenix_core::git::observe_linked_worktree_fingerprint(destination)
-        .ok_or("linked checkout registration missing")?;
-    let git_dir = isolated_git_path_output(
-        destination,
-        &["rev-parse", "--absolute-git-dir"],
-        Duration::from_secs(30),
+        &mut |phase| {
+            authorize(phase)?;
+            verify_registration()
+        },
     )?;
     authorize("marker")?;
+    verify_registration()?;
     let mut marker = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3159,6 +3315,17 @@ async fn stage_parent_first_project(
     {
         return Err("workspace authority changed".into());
     }
+    let checkout_is_root = db
+        .parent_first_checkout_is_root(request)
+        .await
+        .map_err(|e| e.to_string())?;
+    let checkout_destination = |root: &phoenix_db::ManagedProjectRoot| {
+        if checkout_is_root {
+            workspace.clone()
+        } else {
+            workspace.join(root.exposure())
+        }
+    };
     for root in plan.roots() {
         let phoenix_db::ManagedProjectRoot::Checkout { ordinal, .. } = root else {
             continue;
@@ -3170,7 +3337,7 @@ async fn stage_parent_first_project(
         {
             continue;
         }
-        let destination = workspace.join(root.exposure());
+        let destination = checkout_destination(root);
         prepare_project_root_start_at(db, claimed, *ordinal, Some(&destination)).await?;
     }
     let ProjectStageHooks {
@@ -3193,7 +3360,7 @@ async fn stage_parent_first_project(
         {
             continue;
         }
-        let managed_destination = workspace.join(root.exposure());
+        let managed_destination = checkout_destination(root);
         let (oid, _, checkout) =
             prepare_project_root_start_at(db, claimed, ordinal, Some(&managed_destination)).await?;
         let (repository, expected) = db
@@ -3203,7 +3370,11 @@ async fn stage_parent_first_project(
         let owner = format!("project:{request}:{ordinal}");
         let effect = format!("project-effect:{request}:{ordinal}");
         let expected_parent = db
-            .parent_first_directory_identity(request, &claimed.claim)
+            .parent_first_checkout_parent_identity(request, &claimed.claim)
+            .await
+            .map_err(|e| e.to_string())?;
+        let custody = db
+            .parent_first_checkout_custody(request)
             .await
             .map_err(|e| e.to_string())?;
         if !db
@@ -3230,6 +3401,7 @@ async fn stage_parent_first_project(
                 &pin,
                 &token,
                 &expected_parent,
+                custody.as_ref(),
                 &expected,
                 before_git,
                 |phase| {
@@ -3242,11 +3414,20 @@ async fn stage_parent_first_project(
                             &fence_effect,
                         ))
                         .map_err(|error| error.to_string())?;
-                    if live {
-                        Ok(())
-                    } else {
-                        Err(format!("Project checkout authority lost before {phase}"))
+                    if !live {
+                        return Err(format!("Project checkout authority lost before {phase}"));
                     }
+                    if let Some(custody) = &custody {
+                        if runtime
+                            .block_on(fence_db.parent_first_checkout_custody(&fence_request))
+                            .map_err(|error| error.to_string())?
+                            .as_ref()
+                            != Some(custody)
+                        {
+                            return Err("Project checkout staging custody lost".into());
+                        }
+                    }
+                    Ok(())
                 },
             )?;
             Ok::<_, String>((evidence, before_effect))
