@@ -1670,12 +1670,12 @@ describe('exact-request creation observation', () => {
     await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
     expect(hook.result.current.error).toContain('Start over was not applied');
     act(() => hook.result.current.setDraft('Ordinary edited after failure'));
-    expect(localStorage.getItem(DRAFT_KEY)).toBe('Ordinary edited after failure');
-    expect(JSON.parse(sessionStorage.getItem(MANAGED_RECOVERY_KEY)!)).toMatchObject({ requestId: 'request-1', text: 'Original' });
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Ordinary edited after failure');
+    expect(readManagedRecoveryDraft()).toMatchObject({ requestId: 'request-1', text: 'Original' });
     act(() => hook.result.current.startOverFromCreation('request-1', original));
     await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
     expect(hook.result.current.draft).toBe('Original');
-    expect(localStorage.getItem(DRAFT_KEY)).toBe('Ordinary edited after failure');
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Ordinary edited after failure');
     expect(hook.result.current.images).toEqual(original.images);
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
   });

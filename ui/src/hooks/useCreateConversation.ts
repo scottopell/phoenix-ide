@@ -896,8 +896,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setRecoverySelectionVersion((version) => version + 1);
         if (destination === 'ordinary') setCwd(creation.cwd);
         setSelectedWorkspace('managed_worktree');
-        setDraft(recoveryObjective);
         if (destination === 'managed') { editingRecoveryId.current = rowRequestId; pendingRecoveryEntryId.current = null; }
+        setDraft(recoveryObjective);
         {
           setImages(creation.images ?? []);
           setFiles([]);
