@@ -150,7 +150,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     const marker = readManagedRecoveryDraft();
     if (savedRequestRef.current) return;
     if (marker) {
-      try { writeRecoveryDraft(next, marker.requestId); }
+      try { writeRecoveryDraft(next, pendingRecoveryEntryId.current === marker.requestId ? null : marker.requestId); }
       catch (error) { setError(`Unable to save the Project recovery edit. ${error instanceof Error ? error.message : ''}`); return; }
     }
     draftRevision.current += 1;

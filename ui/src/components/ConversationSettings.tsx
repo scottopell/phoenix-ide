@@ -74,7 +74,7 @@ export function ConversationSettings({
   const model = findModel(models, selectedModel);
   return (
     <>
-      <LlmStatusBanner models={models} selectedPlan={savedSubmissionReadOnly ? savedRequest?.access_plan : selectedAccessPlan ?? defaultAccessPlan(model)} />
+      <LlmStatusBanner models={models} selectedPlan={savedSubmissionReadOnly ? savedRequest?.access_plan ?? null : selectedAccessPlan ?? defaultAccessPlan(model)} />
       {error && <div className="new-conv-error">{error}</div>}
       {rootFreshness === 'stale_cached' && (
         <div className="new-conversation-status">Using cached default branch while the remote is unavailable.</div>

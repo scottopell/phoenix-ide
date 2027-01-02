@@ -54,11 +54,11 @@ describe('SettingsFields Project directory', () => {
       models={models} showAllModels={false} setShowAllModels={vi.fn()} projectDirectory hideModelSettings />;
     const { rerender } = render(fields);
     expect(screen.getByTestId('directory-picker')).toBeInTheDocument();
-    expect(screen.queryByLabelText('Model')).not.toBeInTheDocument();
+    expect(screen.queryByText('Model', { exact: true })).not.toBeInTheDocument();
     rerender(<SettingsFields cwd="/project" setCwd={vi.fn()} onDirStatusChange={vi.fn()}
       selectedModel="multi" setSelectedModel={vi.fn()} selectedEffort={null} setSelectedEffort={vi.fn()}
       models={models} showAllModels={false} setShowAllModels={vi.fn()} />);
-    expect(screen.getByLabelText('Model')).toBeInTheDocument();
+    expect(screen.getByText('Model', { exact: true })).toBeInTheDocument();
   });
 
   it('locks the selected Project checkout', () => {

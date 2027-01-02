@@ -134,6 +134,10 @@ describe('NewConversationPage', () => {
     const link = await screen.findByRole('link', { name: 'Save original attachment 1' });
     expect(link).toHaveAttribute('href', 'data:application/octet-stream;base64,aW1hZ2U=');
     expect(screen.getByText(/cannot be submitted or settled with current validation/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry original request' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Choose a Project instead' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Settle original request' })).toBeNull();
+    expect(apiMock.getProductConversationCreation).toHaveBeenCalledWith('image-only', expect.anything());
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
 

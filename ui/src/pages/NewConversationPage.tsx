@@ -539,7 +539,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             <p>Saved Project submission — objective and attachments are read-only.</p>
             {displayedSavedRequest && <><p>Original objective: {displayedSavedRequest.objective}</p><p>Original model: {displayedSavedRequest.model}</p><p>Original attachments: {displayedSavedRequest.images?.length ?? 0}</p>
               {imageOnlyRecovery && <div>
-                <p>This saved image-only request cannot be submitted or settled with current validation. Save the attachments below. Check the original request’s outcome before starting a separate new conversation with a text objective; the original may still complete.</p>
+                <p>This saved image-only request cannot be submitted or settled with current validation. Save the attachments below. The original request is checked automatically while this recovery is open and may still complete. Before starting a separate new conversation with a text objective, confirm its outcome.</p>
                 {displayedSavedRequest.images!.map((image, index) => <p key={index}><a href={`data:application/octet-stream;base64,${image.data}`} download={`saved-attachment-${index + 1}.${({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' } as Record<string, string>)[image.media_type] ?? 'bin'}`}>Save original attachment {index + 1}</a></p>)}
               </div>}
             </>}
@@ -569,7 +569,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             <p>Original Project: {conv.missingRootRecovery.managedProjectId}</p>
             <p>Original workspace: {conv.missingRootRecovery.request.workspace === 'use_this_checkout' ? 'Use these checkouts (shared, not isolated)' : 'Create managed worktrees'}</p>
             <p>Saved roots: {conv.missingRootRecovery.expectedRoots.map((root) => root[1]).join(' · ')}</p>
-            <ManagedProjectRecoveryReview projectId={conv.missingRootRecovery.managedProjectId} expectedRoots={conv.missingRootRecovery.expectedRoots} />
+            {!imageOnlyRecovery && <ManagedProjectRecoveryReview projectId={conv.missingRootRecovery.managedProjectId} expectedRoots={conv.missingRootRecovery.expectedRoots} />}
             {!imageOnlyRecovery && <><button type="button" disabled={conv.creating} onClick={() => void conv.retryMissingRoot()}>Retry original request</button>
             <button type="button" disabled={conv.creating} onClick={() => void conv.settlePausedCreation()}>Choose a Project instead</button></>}
           </section>
@@ -629,7 +629,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             models={conv.models}
             showAllModels={conv.showAllModels}
             setShowAllModels={conv.setShowAllModels}
-            error={conv.error}
+            error={imageOnlyRecovery && conv.error === conv.missingRootRecovery?.guidance ? null : conv.error}
             recentPaths={conv.recentManagementRootSuggestions.map((suggestion) => suggestion.path)}
             rootFreshness={null}
             languages={languages}
@@ -727,7 +727,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             models={conv.models}
             showAllModels={conv.showAllModels}
             setShowAllModels={conv.setShowAllModels}
-            error={conv.error}
+            error={imageOnlyRecovery && conv.error === conv.missingRootRecovery?.guidance ? null : conv.error}
             recentPaths={conv.recentManagementRootSuggestions.map((suggestion) => suggestion.path)}
             rootFreshness={null}
             languages={languages}
