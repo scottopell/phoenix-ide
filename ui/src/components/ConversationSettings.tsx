@@ -1,7 +1,7 @@
 import { LlmStatusBanner } from './LlmStatusBanner';
 import { SettingsFields } from './SettingsFields';
 import type { DirStatus } from './SettingsFields';
-import type { LlmLanguageCatalogEntry, ModelEffort, ModelsResponse } from '../api';
+import type { CreateProductConversationRequest, LlmLanguageCatalogEntry, ModelEffort, ModelsResponse } from '../api';
 import { defaultAccessPlan, findModel } from '../accessPlans';
 import type { ProductCreationWorkspace } from '../generated/ProductCreationWorkspace';
 import { WorkspaceChoice } from './WorkspaceChoice';
@@ -36,6 +36,8 @@ interface ConversationSettingsProps {
   workspaceDisabled?: boolean;
   projectWorkspace?: boolean;
   projectCheckoutPaths?: string[];
+  savedSubmissionReadOnly?: boolean;
+  savedRequest?: CreateProductConversationRequest | null;
 }
 
 export function ConversationSettings({
@@ -62,21 +64,24 @@ export function ConversationSettings({
   workspaceDisabled = false,
   projectWorkspace = false,
   projectCheckoutPaths = [],
+  savedSubmissionReadOnly = false,
+  savedRequest = null,
 }: ConversationSettingsProps) {
-  if (models && !models.llm_configured) {
+  if (models && !models.llm_configured && !savedSubmissionReadOnly) {
     return <LlmStatusBanner models={models} />;
   }
 
   const model = findModel(models, selectedModel);
   return (
     <>
-      <LlmStatusBanner models={models} selectedPlan={selectedAccessPlan ?? defaultAccessPlan(model)} />
+      <LlmStatusBanner models={models} selectedPlan={savedSubmissionReadOnly ? savedRequest?.access_plan : selectedAccessPlan ?? defaultAccessPlan(model)} />
       {error && <div className="new-conv-error">{error}</div>}
       {rootFreshness === 'stale_cached' && (
         <div className="new-conversation-status">Using cached default branch while the remote is unavailable.</div>
       )}
       <SettingsFields
         projectDirectory={projectWorkspace}
+        hideModelSettings={savedSubmissionReadOnly}
         cwd={cwd}
         setCwd={setCwd}
         onDirStatusChange={onDirStatusChange}
@@ -95,6 +100,12 @@ export function ConversationSettings({
       {isGitDir === true && setWorkspace && (
         <WorkspaceChoice workspace={workspace} setWorkspace={setWorkspace} disabled={workspaceDisabled} project={projectWorkspace} paths={projectCheckoutPaths} />
       )}
+      {savedSubmissionReadOnly ? (savedRequest && <div aria-label="Saved submission settings">
+        <p>Model: {savedRequest.model || 'Not specified'}</p>
+        <p>Access plan: {savedRequest.access_plan ?? 'Model default (omitted)'}</p>
+        <p>Effort: {savedRequest.effort ?? 'Model default'}</p>
+        <p>Language: {savedRequest.llm_language ?? 'Default (omitted)'}</p>
+      </div>) : <>
       <label className="settings-field">
         <span className="settings-field-label">Language</span>
         <select className="settings-select" aria-label="Language" value={selectedLanguage} onChange={(event) => setSelectedLanguage(event.target.value)}
@@ -111,6 +122,7 @@ export function ConversationSettings({
         </span>
       </label>
       {languageError && <div className="settings-section__error">{languageError}</div>}
+      </>}
     </>
   );
 }

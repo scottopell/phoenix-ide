@@ -48,6 +48,19 @@ function renderFields(selectedModel: string, selectedAccessPlan: string | null =
 }
 
 describe('SettingsFields Project directory', () => {
+  it('keeps the Project directory while hiding saved submission model controls', () => {
+    const fields = <SettingsFields cwd="/project" setCwd={vi.fn()} onDirStatusChange={vi.fn()}
+      selectedModel="multi" setSelectedModel={vi.fn()} selectedEffort={null} setSelectedEffort={vi.fn()}
+      models={models} showAllModels={false} setShowAllModels={vi.fn()} projectDirectory hideModelSettings />;
+    const { rerender } = render(fields);
+    expect(screen.getByTestId('directory-picker')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Model')).not.toBeInTheDocument();
+    rerender(<SettingsFields cwd="/project" setCwd={vi.fn()} onDirStatusChange={vi.fn()}
+      selectedModel="multi" setSelectedModel={vi.fn()} selectedEffort={null} setSelectedEffort={vi.fn()}
+      models={models} showAllModels={false} setShowAllModels={vi.fn()} />);
+    expect(screen.getByLabelText('Model')).toBeInTheDocument();
+  });
+
   it('locks the selected Project checkout', () => {
     render(<SettingsFields cwd="/project" setCwd={vi.fn()} onDirStatusChange={vi.fn()}
       selectedModel="multi" setSelectedModel={vi.fn()} selectedEffort={null} setSelectedEffort={vi.fn()}

@@ -125,6 +125,18 @@ describe('NewConversationPage', () => {
     vi.restoreAllMocks();
   });
 
+  it('offers the original attachment from a legacy image-only paused Project request without resending', async () => {
+    const request = { request_id: 'image-only', cwd: '/missing', objective: '', model: 'model-1', images: [{ media_type: 'image/png', data: 'aW1hZ2U=' }] };
+    creationStoreState.records.set('image-only', { version: 3, kind: 'paused', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/missing']], guidance: 'Restore first' });
+    creationStoreState.activeRequestId = 'image-only';
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    renderPage();
+    const link = await screen.findByRole('link', { name: 'Save original attachment 1' });
+    expect(link).toHaveAttribute('href', 'data:application/octet-stream;base64,aW1hZ2U=');
+    expect(screen.getByText(/cannot be submitted or settled with current validation/)).toBeInTheDocument();
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
   function renderPage() {
     return render(
       <MemoryRouter>

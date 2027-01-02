@@ -1657,6 +1657,52 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation.mock.calls.at(-1)?.[0]).not.toHaveProperty('workspace');
   });
 
+  it('retries initial failed cleanup without mixing ordinary attachments with the recovery', async () => {
+    seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    apiMock.creationRecoveryDestination.mockResolvedValue('managed');
+    apiMock.getProductConversationCreation.mockResolvedValue(failed);
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    await act(async () => { await hook.result.current.addImages([new File(['ordinary'], 'ordinary.png', { type: 'image/png' })]); });
+    const original = { cwd: '/old', objective: 'Original', model: 'model-1', effort: null, images: [{ media_type: 'image/png', data: 'original-image' }], llm_language: null };
+    creationStoreMock.clearProductCreationRequest.mockRejectedValueOnce(new Error('storage failed'));
+    act(() => hook.result.current.startOverFromCreation('request-1', original));
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    expect(hook.result.current.error).toContain('Start over was not applied');
+    act(() => hook.result.current.startOverFromCreation('request-1', original));
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    expect(hook.result.current.draft).toBe('Original');
+    expect(hook.result.current.images).toEqual(original.images);
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+  });
+
+  it.each([false, true])('does not clobber an active recovery draft on repeat (reload=%s)', async reload => {
+    seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    apiMock.creationRecoveryDestination.mockResolvedValue('managed');
+    apiMock.getProductConversationCreation.mockResolvedValue(failed);
+    let hook = mountCreation();
+    await prepareCreation(hook);
+    const original = { cwd: '/old', objective: 'Original', model: 'model-1', effort: null, images: [{ media_type: 'image/png', data: 'original-image' }], llm_language: null };
+    act(() => hook.result.current.startOverFromCreation('request-1', original));
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    act(() => hook.result.current.setDraft('Edited'));
+    if (reload) { hook.unmount(); hook = mountCreation(); await prepareCreation(hook); }
+    else act(() => hook.result.current.removeImage(0));
+    vi.mocked(processImageFiles).mockResolvedValueOnce([{ media_type: 'image/png', data: 'replacement' }]);
+    await act(async () => { await hook.result.current.addImages([new File(['new'], 'new.png', { type: 'image/png' })]); });
+    act(() => { hook.result.current.setSelectedModel('other-model'); hook.result.current.setSelectedEffort('low'); hook.result.current.selectManagedProject({ id: 'selected-project', name: 'Project', checkout_one: '/selected', checkout_two: null, shared_folder: null }); hook.result.current.setWorkspace('use_this_checkout'); });
+    act(() => hook.result.current.startOverFromCreation('request-1', original));
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    expect(hook.result.current.error).toContain('already being edited');
+    expect(hook.result.current.draft).toBe('Edited');
+    expect(hook.result.current.images).toEqual([{ media_type: 'image/png', data: 'replacement' }]);
+    expect(hook.result.current.selectedModel).toBe('other-model');
+    expect(hook.result.current.selectedEffort).toBe('low');
+    expect(hook.result.current.cwd).toBe('/selected');
+    expect(hook.result.current.workspace).toBe('use_this_checkout');
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
   it.each(['failed', 'cancelled'] as const)('permits another managed Start over after retry %s and reload', async (kind) => {
     vi.mocked(generateUUID).mockReturnValue('request-2');
     seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });

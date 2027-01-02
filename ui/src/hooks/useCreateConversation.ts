@@ -110,6 +110,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [recoverySelectionVersion, setRecoverySelectionVersion] = useState(0);
   const [freshProjectRecoveries, setFreshProjectRecoveries] = useState<FreshProjectRecovery[]>([]);
   const selectedRecoveryId = useRef<string | null>(null);
+  const editingRecoveryId = useRef<string | null>(readManagedRecoveryDraft()?.requestId ?? null);
+  const pendingRecoveryEntryId = useRef<string | null>(null);
   const selectManagedProject = (project: ManagedProject | null) => {
     const marker = readManagedRecoveryDraft();
     selectedRecoveryId.current = project ? savedRequestRef.current?.request_id ?? marker?.requestId ?? null : null;
@@ -870,8 +872,14 @@ export function useCreateConversation(navigate: (path: string) => void) {
         if (destination === 'unsupported_project') throw new Error('This Project recovery cannot be started over here. The original recovery remains available; retry or manage it from the recovery list.');
         const existing = readManagedRecoveryDraft();
         if (existing && existing.requestId !== rowRequestId) throw new Error('Another Project recovery draft is present. Resolve it before starting over.');
+        if (existing && destination === 'managed' && (editingRecoveryId.current === rowRequestId || pendingRecoveryEntryId.current !== rowRequestId)) {
+          throw new Error('This Project recovery draft is already being edited. Continue editing it instead.');
+        }
         const recoveryObjective = existing?.text ?? creation.objective;
-        if (!existing) writeRecoveryDraft(recoveryObjective, destination === 'managed' ? rowRequestId : null);
+        if (!existing) {
+          writeRecoveryDraft(recoveryObjective, destination === 'managed' ? rowRequestId : null);
+          if (destination === 'managed') pendingRecoveryEntryId.current = rowRequestId;
+        }
         await clearProductCreationRequest(rowRequestId);
         if (!mountedRef.current || activeRequestRef.current !== active) return;
         selectedRecoveryId.current = null;
@@ -889,20 +897,23 @@ export function useCreateConversation(navigate: (path: string) => void) {
         if (destination === 'ordinary') setCwd(creation.cwd);
         setSelectedWorkspace('managed_worktree');
         setDraft(recoveryObjective);
-        setImages(creation.images ?? []);
-        setFiles([]);
-        setSelectedLlmLanguage(creation.llm_language ?? 'phoenix-native');
-        selectModel(creation.model);
-        selectedAccessPlanRef.current = creation.access_plan ?? null;
-        setSelectedAccessPlan(creation.access_plan ?? null);
-        selectEffort(creation.effort);
-        try {
-          if (creation.llm_language) {
-            localStorage.setItem(DRAFT_LLM_LANGUAGE_KEY, creation.llm_language);
-          } else {
-            localStorage.removeItem(DRAFT_LLM_LANGUAGE_KEY);
-          }
-        } catch { /* replay still retains the pinned language in memory */ }
+        if (destination === 'managed') { editingRecoveryId.current = rowRequestId; pendingRecoveryEntryId.current = null; }
+        {
+          setImages(creation.images ?? []);
+          setFiles([]);
+          setSelectedLlmLanguage(creation.llm_language ?? 'phoenix-native');
+          selectModel(creation.model);
+          selectedAccessPlanRef.current = creation.access_plan ?? null;
+          setSelectedAccessPlan(creation.access_plan ?? null);
+          selectEffort(creation.effort);
+          try {
+            if (creation.llm_language) {
+              localStorage.setItem(DRAFT_LLM_LANGUAGE_KEY, creation.llm_language);
+            } else {
+              localStorage.removeItem(DRAFT_LLM_LANGUAGE_KEY);
+            }
+          } catch { /* replay still retains the pinned language in memory */ }
+        }
         setError(null);
       })
       .catch((storageError: unknown) => {

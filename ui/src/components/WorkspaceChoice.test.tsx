@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ConversationSettings } from './ConversationSettings';
 import { SHARED_CHECKOUT_WARNING, WorkspaceChoice } from './WorkspaceChoice';
 
-vi.mock('./SettingsFields', () => ({ SettingsFields: ({ projectDirectory }: { projectDirectory?: boolean }) => <div data-testid="settings-fields" data-project-directory={String(!!projectDirectory)} /> }));
+vi.mock('./SettingsFields', () => ({ SettingsFields: ({ projectDirectory, hideModelSettings }: { projectDirectory?: boolean; hideModelSettings?: boolean }) => <div data-testid="settings-fields" data-project-directory={String(!!projectDirectory)} data-hide-model-settings={String(!!hideModelSettings)} /> }));
 vi.mock('./LlmStatusBanner', () => ({ LlmStatusBanner: () => null }));
 
 afterEach(() => { cleanup(); });
@@ -62,6 +62,25 @@ describe('ConversationSettings workspace choice', () => {
   it.each([true, false])('passes the Project directory state to shared settings (project=%s)', projectWorkspace => {
     render(<ConversationSettings {...props} projectWorkspace={projectWorkspace} />);
     expect(screen.getByTestId('settings-fields')).toHaveAttribute('data-project-directory', String(projectWorkspace));
+  });
+
+  it('shows saved intent instead of editable model and language settings, then restores ordinary controls', () => {
+    const request = { request_id: 'saved', cwd: '/repo', objective: 'Saved', model: 'saved-model', access_plan: 'saved-plan', effort: 'high' as const, llm_language: 'saved-language' };
+    const view = render(<ConversationSettings {...props} isGitDir savedSubmissionReadOnly savedRequest={request} />);
+    expect(screen.getByTestId('settings-fields')).toHaveAttribute('data-hide-model-settings', 'true');
+    expect(screen.getByLabelText('Saved submission settings')).toHaveTextContent('Model: saved-model');
+    expect(screen.getByLabelText('Saved submission settings')).toHaveTextContent('Access plan: saved-plan');
+    expect(screen.getByLabelText('Saved submission settings')).toHaveTextContent('Effort: high');
+    expect(screen.getByLabelText('Saved submission settings')).toHaveTextContent('Language: saved-language');
+    expect(screen.queryByLabelText('Language')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('radio')).toHaveLength(2);
+    view.rerender(<ConversationSettings {...props} savedSubmissionReadOnly savedRequest={{ request_id: 'saved', cwd: '/repo', objective: 'Saved', model: 'saved-model' }} />);
+    expect(screen.getByLabelText('Saved submission settings')).toHaveTextContent('Access plan: Model default (omitted)');
+    expect(screen.getByLabelText('Saved submission settings')).toHaveTextContent('Effort: Model default');
+    expect(screen.getByLabelText('Saved submission settings')).toHaveTextContent('Language: Default (omitted)');
+    view.rerender(<ConversationSettings {...props} />);
+    expect(screen.getByTestId('settings-fields')).toHaveAttribute('data-hide-model-settings', 'false');
+    expect(screen.getByLabelText('Language')).toBeInTheDocument();
   });
 
   it.each([[true, 1], [false, 0], [null, 0]])('offers the choice only for a known Git directory (isGitDir=%s)', (isGitDir, count) => {

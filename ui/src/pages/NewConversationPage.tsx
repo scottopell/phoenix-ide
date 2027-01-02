@@ -512,6 +512,8 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
   );
   const visibleRecoveryRows = recoveryRows.filter((row) => row.request_id !== exactObservation?.request_id);
 
+  const displayedSavedRequest = conv.savedRequest ?? conv.missingRootRecovery?.request ?? null;
+  const imageOnlyRecovery = !!displayedSavedRequest && !displayedSavedRequest.objective.trim() && !!displayedSavedRequest.images?.length;
   const inputPlaceholder = 'What would you like to work on? (@ to link a conversation)';
 
   return (
@@ -535,8 +537,13 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         <div role="status">
           <section aria-label="Saved Project submission">
             <p>Saved Project submission — objective and attachments are read-only.</p>
-            {conv.savedRequest && <><p>Original objective: {conv.savedRequest.objective}</p><p>Original model: {conv.savedRequest.model}</p><p>Original attachments: {conv.savedRequest.images?.length ?? 0}</p></>}
-            {!conv.missingRootRecovery && <button type="button" onClick={() => void conv.handleSend()} disabled={!conv.canSend}>Submit saved request</button>}
+            {displayedSavedRequest && <><p>Original objective: {displayedSavedRequest.objective}</p><p>Original model: {displayedSavedRequest.model}</p><p>Original attachments: {displayedSavedRequest.images?.length ?? 0}</p>
+              {imageOnlyRecovery && <div>
+                <p>This saved image-only request cannot be submitted or settled with current validation. Save the attachments below. Check the original request’s outcome before starting a separate new conversation with a text objective; the original may still complete.</p>
+                {displayedSavedRequest.images!.map((image, index) => <p key={index}><a href={`data:application/octet-stream;base64,${image.data}`} download={`saved-attachment-${index + 1}.${({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' } as Record<string, string>)[image.media_type] ?? 'bin'}`}>Save original attachment {index + 1}</a></p>)}
+              </div>}
+            </>}
+            {!conv.missingRootRecovery && !imageOnlyRecovery && <button type="button" onClick={() => void conv.handleSend()} disabled={!conv.canSend}>Submit saved request</button>}
           </section>
           {!conv.savedSubmissionReady && <span> Finishing recovery storage before leaving.</span>}
           <button type="button" disabled={!conv.savedSubmissionReady} onClick={conv.backFromSavedSubmission}>Back to ordinary draft</button>
@@ -551,11 +558,11 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
 
       <main className="new-conv-main" data-app-scroll-owner>
         <ProjectBlueprintQualification />
-        <ManagedProjects key={conv.recoverySelectionVersion} onSelect={conv.selectManagedProject} onInvalidate={conv.invalidateManagedProject} />
+        {!imageOnlyRecovery && <ManagedProjects key={conv.recoverySelectionVersion} onSelect={conv.selectManagedProject} onInvalidate={conv.invalidateManagedProject} />}
         {conv.missingRootRecovery && (
           <section role="status" aria-label="Project restoration recovery">
-            <p>{conv.missingRootRecovery.guidance}</p>
-            <p>Retry uses the original saved request, regardless of changes to the controls below. Choose a Project and workspace to submit the same saved objective and attachments.</p>
+            {!imageOnlyRecovery && <><p>{conv.missingRootRecovery.guidance}</p>
+            <p>Retry uses the original saved request, regardless of changes to the controls below. Choose a Project and workspace to submit the same saved objective and attachments.</p></>}
             <p>Original objective: {conv.missingRootRecovery.request.objective}</p>
             <p>Original model: {conv.missingRootRecovery.request.model}</p>
             <p>Original attachments: {conv.missingRootRecovery.request.images?.length ?? 0}</p>
@@ -563,8 +570,8 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             <p>Original workspace: {conv.missingRootRecovery.request.workspace === 'use_this_checkout' ? 'Use these checkouts (shared, not isolated)' : 'Create managed worktrees'}</p>
             <p>Saved roots: {conv.missingRootRecovery.expectedRoots.map((root) => root[1]).join(' · ')}</p>
             <ManagedProjectRecoveryReview projectId={conv.missingRootRecovery.managedProjectId} expectedRoots={conv.missingRootRecovery.expectedRoots} />
-            <button type="button" disabled={conv.creating} onClick={() => void conv.retryMissingRoot()}>Retry original request</button>
-            <button type="button" disabled={conv.creating} onClick={() => void conv.settlePausedCreation()}>Choose a Project instead</button>
+            {!imageOnlyRecovery && <><button type="button" disabled={conv.creating} onClick={() => void conv.retryMissingRoot()}>Retry original request</button>
+            <button type="button" disabled={conv.creating} onClick={() => void conv.settlePausedCreation()}>Choose a Project instead</button></>}
           </section>
         )}
         {conv.freshProjectRecoveries.length > 0 && (
@@ -581,7 +588,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             })}
           </section>
         )}
-        {conv.recoverySelectionRequired && (
+        {conv.recoverySelectionRequired && !imageOnlyRecovery && (
           <div role="alert">
             The original Project selection is not restored. Select a Project above before sending.
           </div>
@@ -600,6 +607,8 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             onLoadMore={() => void loadMoreRecoveryRows()}
           />
           <ConversationSettings
+            savedSubmissionReadOnly={conv.savedSubmissionReadOnly}
+            savedRequest={displayedSavedRequest}
             cwd={conv.cwd}
             setCwd={conv.setCwd}
             dirStatus={conv.dirStatus}
@@ -696,6 +705,8 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             onLoadMore={() => void loadMoreRecoveryRows()}
           />
           <ConversationSettings
+            savedSubmissionReadOnly={conv.savedSubmissionReadOnly}
+            savedRequest={displayedSavedRequest}
             cwd={conv.cwd}
             setCwd={conv.setCwd}
             dirStatus={conv.dirStatus}
