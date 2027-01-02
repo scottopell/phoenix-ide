@@ -11803,8 +11803,29 @@ async fn seed_disposable_history(db: &phoenix_db::Database, root: &std::path::Pa
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn managed_single_project_real_browser() {
+    use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    struct EditInodeSwap {
+        checkout: std::path::PathBuf,
+        displaced: std::path::PathBuf,
+    }
+    impl Drop for EditInodeSwap {
+        fn drop(&mut self) {
+            // Only remove fixture-owned paths; preserve unexpected entries as evidence.
+            let _ = std::fs::remove_file(self.checkout.join("original"));
+            let _ = std::fs::remove_dir(&self.checkout);
+            let _ = std::fs::rename(&self.displaced, &self.checkout);
+        }
+    }
+    struct GitMarker(std::path::PathBuf);
+    impl Drop for GitMarker {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     if std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -12056,18 +12077,6 @@ async fn managed_single_project_real_browser() {
     .execute(db.pool())
     .await
     .is_err());
-    struct EditInodeSwap {
-        checkout: std::path::PathBuf,
-        displaced: std::path::PathBuf,
-    }
-    impl Drop for EditInodeSwap {
-        fn drop(&mut self) {
-            // Only remove fixture-owned paths; preserve unexpected entries as evidence.
-            let _ = std::fs::remove_file(self.checkout.join("original"));
-            let _ = std::fs::remove_dir(&self.checkout);
-            let _ = std::fs::rename(&self.displaced, &self.checkout);
-        }
-    }
     let checkout = checkouts[1].clone();
     let edit_probe_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let finished = edit_probe_finished.clone();
@@ -12146,18 +12155,11 @@ async fn managed_single_project_real_browser() {
     let marker_probe_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let finished = marker_probe_finished.clone();
     let probe_path = custody_path.clone();
-    struct GitMarker(std::path::PathBuf);
-    impl Drop for GitMarker {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
     let _marker_probe = crate::runtime::traits::probe_managed_edit_resolution(
         second_runtime.to_owned(),
         Box::new(move || {
             let marker = GitMarker(probe_path.join(".git"));
             assert!(!marker.0.exists());
-            use std::io::Write as _;
             std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)

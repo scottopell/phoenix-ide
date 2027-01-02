@@ -2650,7 +2650,7 @@ fn owned_checkout_substitution_does_not_write_foreign_directory() {
 #[allow(clippy::too_many_lines)]
 fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_isolation() {
     use std::io::Write as _;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     const CHILD: &str = "PHOENIX_ISOLATED_CHECKOUT_CHILD";
     if let Some(root) = std::env::var_os(CHILD) {
@@ -2668,7 +2668,6 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
         std::fs::write(source.join(".git/info/attributes"), "* filter=hostile\n").unwrap();
         assert!(validate_local_project_source(&source, &pin).is_err());
         std::fs::remove_file(source.join(".git/info/attributes")).unwrap();
-        use std::os::unix::fs::DirBuilderExt;
         for phase in ["checkout-installation", "registration"] {
             let area = tempfile::tempdir_in(&root).unwrap();
             let destination = area.path().join("checkout");
@@ -2683,7 +2682,7 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
             };
             let displaced = area.path().join("displaced");
             let registration_before = std::fs::read_dir(source.join(".git/worktrees"))
-                .map(|entries| entries.count())
+                .map(Iterator::count)
                 .unwrap_or(0);
             let error = create_owned_project_checkout(
                 &source,
@@ -2730,7 +2729,7 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
             assert_eq!(std::fs::read_dir(unregistered).unwrap().count(), 0);
             assert_eq!(
                 std::fs::read_dir(source.join(".git/worktrees"))
-                    .map(|entries| entries.count())
+                    .map(Iterator::count)
                     .unwrap_or(0),
                 registration_before
             );

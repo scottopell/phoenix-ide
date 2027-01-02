@@ -148,6 +148,38 @@ fn protected_runtime_paths(
 type CapturedRoot = (String, Option<String>, Option<String>, Option<String>);
 type ManagedCheckout = (String, String, String, String);
 
+async fn managed_inspection_layout(
+    manager: &RuntimeManager,
+    request: &str,
+    managed: bool,
+) -> Result<(Vec<(String, String, String, String)>, bool), String> {
+    let settled_checkouts: Vec<ManagedCheckout> = if managed {
+        sqlx::query_as(
+            "SELECT r.resource_identity, e.checkout_identity, e.registration_identity, e.common_identity \
+             FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r \
+             ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present' \
+             JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id \
+             WHERE s.request_id=?1 ORDER BY s.ordinal",
+        )
+        .bind(request)
+        .fetch_all(manager.db().pool())
+        .await
+        .map_err(|_| REFUSED)?
+    } else {
+        Vec::new()
+    };
+    let checkout_is_root = if managed {
+        manager
+            .db()
+            .parent_first_checkout_is_root(request)
+            .await
+            .map_err(|_| REFUSED)?
+    } else {
+        false
+    };
+    Ok((settled_checkouts, checkout_is_root))
+}
+
 pub(super) async fn check(
     manager: &RuntimeManager,
     request: &str,
@@ -165,30 +197,8 @@ pub(super) async fn check(
     if source.is_empty() {
         return Err(REFUSED.into());
     }
-    let settled_checkouts: Vec<ManagedCheckout> = if managed_workspace.is_some() {
-        sqlx::query_as(
-            "SELECT r.resource_identity, e.checkout_identity, e.registration_identity, e.common_identity \
-             FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r \
-             ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present' \
-             JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id \
-             WHERE s.request_id=?1 ORDER BY s.ordinal",
-        )
-        .bind(request)
-        .fetch_all(manager.db().pool())
-        .await
-        .map_err(|_| REFUSED)?
-    } else {
-        Vec::new()
-    };
-    let checkout_is_root = if managed_workspace.is_some() {
-        manager
-            .db()
-            .parent_first_checkout_is_root(request)
-            .await
-            .map_err(|_| REFUSED)?
-    } else {
-        false
-    };
+    let (settled_checkouts, checkout_is_root) =
+        managed_inspection_layout(manager, request, managed_workspace.is_some()).await?;
     let parent = manager.db().project_custody_parent().map(Path::to_owned);
     let workspace = managed_workspace.map(Path::to_owned);
     let env = manager.project_inspection_env.clone();
