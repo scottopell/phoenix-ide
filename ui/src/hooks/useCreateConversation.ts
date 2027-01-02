@@ -29,6 +29,7 @@ const LAST_MODEL_KEY = 'phoenix-last-model';
 const DRAFT_LLM_LANGUAGE_KEY = 'phoenix-create-llm-language';
 const CREATION_OBSERVATION_INTERVAL_MS = 2000;
 const deletionAckKey = (requestId: string) => `phoenix-creation-deletion-ack:${requestId}`;
+const LEGACY_DELETION_ACK_KEY = 'phoenix-creation-deletion-ack';
 
 function effortSupportedByModel(
   models: ModelsResponse | null,
@@ -505,10 +506,26 @@ export function useCreateConversation(navigate: (path: string) => void) {
         }
         if (err instanceof ApiResponseError && err.status === 404) {
           const active = activeRequestRef.current;
-          if (sessionStorage.getItem(deletionAckKey(observedRequestId)) === '1') {
+          let scopedAck: boolean;
+          let legacyAck: boolean;
+          try {
+            scopedAck = sessionStorage.getItem(deletionAckKey(observedRequestId)) === '1';
+            legacyAck = sessionStorage.getItem(LEGACY_DELETION_ACK_KEY) === observedRequestId;
+          } catch (storageError) {
+            setError(`Unable to read the deletion receipt; checking again. ${storageError instanceof Error ? storageError.message : ''}`);
+            timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
+            return;
+          }
+          if (scopedAck || legacyAck) {
             const released = await releaseCreation('This conversation creation was deleted. You can start a new conversation.');
-            if (released) sessionStorage.removeItem(deletionAckKey(observedRequestId));
-            else timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
+            if (released) {
+              try {
+                if (scopedAck && sessionStorage.getItem(deletionAckKey(observedRequestId)) === '1') sessionStorage.removeItem(deletionAckKey(observedRequestId));
+              } catch { /* the request has already been released */ }
+              try {
+                if (legacyAck && sessionStorage.getItem(LEGACY_DELETION_ACK_KEY) === observedRequestId) sessionStorage.removeItem(LEGACY_DELETION_ACK_KEY);
+              } catch { /* the request has already been released */ }
+            } else timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
             return;
           }
           if (active?.kind === 'managed-accepted') {

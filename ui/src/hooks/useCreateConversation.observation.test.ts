@@ -1452,6 +1452,147 @@ describe('exact-request creation observation', () => {
     expect(sessionStorage.getItem('phoenix-creation-deletion-ack:another-request')).toBe('1');
   });
 
+  it('honors an exact legacy deletion receipt on 404 and retries an aborted local release', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    seedStoredCreation('request-1', { version: 3, kind: 'managed-accepted', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/first']], productConversationId: 'product-1' });
+    localStorage.setItem('phoenix-new-conversation-draft', 'Unrelated draft');
+    sessionStorage.setItem('phoenix-creation-deletion-ack', 'request-1');
+    sessionStorage.setItem('phoenix-creation-deletion-ack:other', '1');
+    creationStoreMock.clearProductCreationRequest.mockRejectedValueOnce(new Error('IndexedDB abort'));
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(storedCreation()).not.toBeNull();
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack')).toBe('request-1');
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack:request-1')).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(storedCreation()).toBeNull();
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack')).toBeNull();
+    expect(hook.result.current.activeCreationRequestId).toBeNull();
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack:request-1')).toBeNull();
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack:other')).toBe('1');
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Unrelated draft');
+  });
+
+  it.each([
+    { status: 404, receipt: null },
+    { status: 404, receipt: 'other' },
+    { status: 403, receipt: 'request-1' },
+  ])('does not release managed creation on HTTP $status with legacy receipt $receipt', async ({ status, receipt }) => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    seedStoredCreation('request-1', { version: 3, kind: 'managed-accepted', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/first']], productConversationId: 'product-1' });
+    if (receipt) sessionStorage.setItem('phoenix-creation-deletion-ack', receipt);
+    sessionStorage.setItem('phoenix-creation-deletion-ack:other', '1');
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Unavailable', status));
+    const hook = mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(storedCreation()).not.toBeNull();
+    expect(hook.result.current.activeCreationRequestId).toBe('request-1');
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack')).toBe(receipt);
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack:other')).toBe('1');
+    expect(creationStoreMock.clearProductCreationRequest).not.toHaveBeenCalled();
+  });
+
+  it('preserves an unrelated legacy receipt when a per-request receipt releases the active request', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    seedStoredCreation('request-1', { version: 3, kind: 'managed-accepted', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/first']], productConversationId: 'product-1' });
+    sessionStorage.setItem('phoenix-creation-deletion-ack', 'other');
+    sessionStorage.setItem('phoenix-creation-deletion-ack:request-1', '1');
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(storedCreation()).toBeNull();
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack')).toBe('other');
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack:request-1')).toBeNull();
+  });
+
+  it('does not resubmit an ordinary uncertain request with an exact legacy receipt and 404', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    seedStoredCreation('request-1', { version: 3, kind: 'uncertain', request });
+    sessionStorage.setItem('phoenix-creation-deletion-ack', 'request-1');
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(storedCreation()).toBeNull();
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack')).toBeNull();
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+  });
+
+  it('retries a temporary receipt read failure without resubmitting', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    seedStoredCreation('request-1', { version: 3, kind: 'uncertain', request });
+    sessionStorage.setItem('phoenix-creation-deletion-ack', 'request-1');
+    const original = sessionStorage;
+    let fail = true;
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => {
+        if (fail && key === 'phoenix-creation-deletion-ack') throw new Error('storage unavailable');
+        return original.getItem(key);
+      },
+      setItem: original.setItem.bind(original), removeItem: original.removeItem.bind(original),
+    });
+    try {
+      apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+      const hook = mountCreation();
+      await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+      expect(storedCreation()).not.toBeNull();
+      expect(original.getItem('phoenix-creation-deletion-ack')).toBe('request-1');
+      expect(hook.result.current.error).toContain('checking again');
+      expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+      fail = false;
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(storedCreation()).toBeNull();
+      expect(original.getItem('phoenix-creation-deletion-ack')).toBeNull();
+      expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('tolerates receipt cleanup failure after release without resubmitting', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    seedStoredCreation('request-1', { version: 3, kind: 'uncertain', request });
+    sessionStorage.setItem('phoenix-creation-deletion-ack', 'request-1');
+    const original = sessionStorage;
+    vi.stubGlobal('sessionStorage', {
+      getItem: original.getItem.bind(original), setItem: original.setItem.bind(original),
+      removeItem: (key: string) => {
+        if (key === 'phoenix-creation-deletion-ack') throw new Error('storage unavailable');
+        original.removeItem(key);
+      },
+    });
+    try {
+      apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+      const hook = mountCreation();
+      await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+      expect(storedCreation()).toBeNull();
+      expect(hook.result.current.activeCreationRequestId).toBeNull();
+      expect(original.getItem('phoenix-creation-deletion-ack')).toBe('request-1');
+      expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('does not erase a legacy receipt replaced while release is pending', async () => {
+    const request = { request_id: 'request-1', cwd: '/first', objective: 'Original', model: 'model-1' };
+    seedStoredCreation('request-1', { version: 3, kind: 'managed-accepted', request, managedProjectId: 'project-1', expectedRoots: [['git_checkout', '/first']], productConversationId: 'product-1' });
+    sessionStorage.setItem('phoenix-creation-deletion-ack', 'request-1');
+    const cleanup = deferred<void>();
+    const started = deferred<void>();
+    creationStoreMock.clearProductCreationRequest.mockImplementationOnce(async (id: string) => {
+      started.resolve();
+      await cleanup.promise;
+      creationStoreState.records.delete(id);
+      if (creationStoreState.activeRequestId === id) creationStoreState.activeRequestId = null;
+    });
+    apiMock.getProductConversationCreation.mockRejectedValue(new ApiResponseError('Not found', 404));
+    mountCreation();
+    await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(creationStoreMock.clearProductCreationRequest).toHaveBeenCalledWith('request-1');
+    await started.promise;
+    sessionStorage.setItem('phoenix-creation-deletion-ack', 'other');
+    await act(async () => { cleanup.resolve(); await cleanup.promise; });
+    expect(storedCreation()).toBeNull();
+    expect(sessionStorage.getItem('phoenix-creation-deletion-ack')).toBe('other');
+  });
+
   it('honors deletion of an inactive listed recovery without touching the open request', async () => {
     const open: Extract<FreshProjectRecovery, { kind: 'managed-accepted' }> = { version: 3, kind: 'managed-accepted', request: { request_id: 'open', cwd: '/open', objective: 'Open', model: 'model-1' }, managedProjectId: 'open-project', productConversationId: 'open-product' };
     const deleted: Extract<FreshProjectRecovery, { kind: 'managed-accepted' }> = { ...open, request: { ...open.request, request_id: 'deleted' } };
