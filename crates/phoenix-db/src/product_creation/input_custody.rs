@@ -134,8 +134,23 @@ impl ReservationSnapshot {
         let legacy_reservations = sqlx::query_as(
             "SELECT id, job_id, generation, resource_identity, status, updated_at FROM conversation_creation_resource_reservations WHERE status <> 'released' ORDER BY id",
         ).fetch_all(&mut *connection).await?;
-        let parent_first = sqlx::query_as("SELECT p.request_id,p.destination FROM project_parent_first_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE j.published_conversation_id IS NULL UNION ALL SELECT p.request_id,p.destination || '-custody' FROM project_parent_first_preparations p WHERE p.checkout_is_root=1 ORDER BY 1,2")
-            .fetch_all(&mut *connection).await?;
+        let parent_first_sql = "SELECT p.request_id,p.destination FROM project_parent_first_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE j.published_conversation_id IS NULL UNION ALL SELECT p.request_id,p.destination || '-custody' FROM project_parent_first_preparations p WHERE p.checkout_is_root=1 ORDER BY 1,2";
+        // Only migration tests can open a database without applying migration 248.
+        #[cfg(test)]
+        let parent_first_sql = {
+            let checkout_root_migrated: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _migrations WHERE version = 248)")
+                    .fetch_one(&mut *connection)
+                    .await?;
+            if checkout_root_migrated {
+                parent_first_sql
+            } else {
+                "SELECT p.request_id,p.destination FROM project_parent_first_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE j.published_conversation_id IS NULL ORDER BY p.request_id"
+            }
+        };
+        let parent_first = sqlx::query_as(parent_first_sql)
+            .fetch_all(&mut *connection)
+            .await?;
         let reservation_events = sqlx::query_scalar(
             "SELECT reservation_events FROM product_creation_custody_epoch WHERE singleton = 1",
         )
