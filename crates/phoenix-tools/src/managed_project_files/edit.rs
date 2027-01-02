@@ -376,6 +376,47 @@ fn observe(_dir: &File, _name: &CString) -> io::Result<(std::fs::Metadata, Vec<u
     ))
 }
 
+/// Git visibility rules for the identity-pinned edit custody directory.
+#[derive(Clone, Copy)]
+pub enum CustodyLayout {
+    Workspace,
+    CheckoutSibling,
+}
+
+fn verify_git_visibility(layout: CustodyLayout, path: &Path, dir: &File) -> io::Result<()> {
+    if matches!(layout, CustodyLayout::Workspace) {
+        return Ok(());
+    }
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c".git".as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Err(io::Error::other("checkout custody contains a Git marker"));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::ENOENT) {
+        return Err(error);
+    }
+    for ancestor in path.ancestors().skip(1) {
+        match std::fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "checkout custody ancestor contains a Git marker",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Exchanges a staged edit while retaining the displaced entry in the identity-pinned workspace.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
@@ -384,6 +425,7 @@ pub fn exchange_retaining_displaced(
     root: &Path,
     identity: &str,
     workspace_identity: &str,
+    layout: CustodyLayout,
     token: &str,
     name: &str,
     expected: &[u8],
@@ -394,6 +436,7 @@ pub fn exchange_retaining_displaced(
         root,
         identity,
         workspace_identity,
+        layout,
         token,
         name,
         expected,
@@ -408,6 +451,7 @@ fn exchange_retaining_displaced_with_hook(
     root: &Path,
     identity: &str,
     workspace_identity: &str,
+    layout: CustodyLayout,
     token: &str,
     name: &str,
     expected: &[u8],
@@ -426,6 +470,7 @@ fn exchange_retaining_displaced_with_hook(
         let target_name = leaf(name)?;
         let root_dir = pinned_root(root, identity)?;
         let custody = private_directory(workspace, workspace_identity, root_dir.metadata()?.dev())?;
+        verify_git_visibility(layout, workspace, &custody)?;
         #[cfg(target_os = "linux")]
         let (metadata, before) = observe(&root_dir, &target_name)?;
         #[cfg(target_os = "macos")]
@@ -441,6 +486,7 @@ fn exchange_retaining_displaced_with_hook(
         if before != expected {
             return Err(io::Error::other("stale managed edit"));
         }
+        verify_git_visibility(layout, workspace, &custody)?;
         let staged_name = CString::new(format!(".phoenix-edit-{token}")).unwrap();
         let mut staged = open_at(
             &custody,
@@ -478,14 +524,13 @@ fn exchange_retaining_displaced_with_hook(
             }
         }
     };
+    let verify_bindings = || -> io::Result<()> {
+        pinned_root(root, identity)?;
+        let current = private_directory(workspace, workspace_identity, root_dir.metadata()?.dev())?;
+        verify_git_visibility(layout, workspace, &current)
+    };
     exchange_hook(false);
-    if let Err(error) = private_directory(
-        workspace,
-        workspace_identity,
-        root_dir.metadata().map(|m| m.dev()).unwrap_or(0),
-    )
-    .and_then(|_| pinned_root(root, identity).map(|_| ()))
-    {
+    if let Err(error) = verify_bindings() {
         return EditOutcome::Uncertain(error);
     }
     if let Err(error) = exchange(&custody, &staged_name, &root_dir, &target_name) {
@@ -495,13 +540,7 @@ fn exchange_retaining_displaced_with_hook(
     if let Err(error) = custody.sync_all().and_then(|()| root_dir.sync_all()) {
         return EditOutcome::Uncertain(error);
     }
-    if let Err(error) = private_directory(
-        workspace,
-        workspace_identity,
-        root_dir.metadata().map(|m| m.dev()).unwrap_or(0),
-    )
-    .and_then(|_| pinned_root(root, identity).map(|_| ()))
-    {
+    if let Err(error) = verify_bindings() {
         return EditOutcome::Uncertain(error);
     }
     #[cfg(target_os = "linux")]
@@ -536,13 +575,7 @@ fn exchange_retaining_displaced_with_hook(
         }
     }
     let conflict = bytes != expected || actual.mode() & 0o700 != expected_identity.mode() & 0o700;
-    if let Err(error) = private_directory(
-        workspace,
-        workspace_identity,
-        root_dir.metadata().map(|m| m.dev()).unwrap_or(0),
-    )
-    .and_then(|_| pinned_root(root, identity).map(|_| ()))
-    {
+    if let Err(error) = verify_bindings() {
         return EditOutcome::Uncertain(error);
     }
     EditOutcome::Exchanged { conflict }
@@ -710,6 +743,7 @@ mod tests {
             &root,
             &identity,
             &workspace_identity,
+            CustodyLayout::Workspace,
             "11111111111111111111111111111111",
             "target",
             b"old",
@@ -747,6 +781,7 @@ mod tests {
                 &root,
                 &identity,
                 &workspace_identity,
+                CustodyLayout::Workspace,
                 "22222222222222222222222222222222",
                 "target",
                 b"old",
@@ -781,6 +816,7 @@ mod tests {
                 workspace.path().metadata().unwrap().dev(),
                 workspace.path().metadata().unwrap().ino()
             ),
+            CustodyLayout::Workspace,
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "target",
             b"stale",
@@ -804,6 +840,7 @@ mod tests {
             &root,
             &identity,
             &workspace_identity,
+            CustodyLayout::Workspace,
             "33333333333333333333333333333333",
             "target",
             b"old",
@@ -867,6 +904,7 @@ mod tests {
             &root,
             &identity,
             &workspace_identity,
+            CustodyLayout::Workspace,
             "55555555555555555555555555555555",
             "target",
             b"old",
@@ -930,6 +968,7 @@ mod tests {
                 &root,
                 &identity,
                 &workspace_identity,
+                CustodyLayout::Workspace,
                 "44444444444444444444444444444444",
                 "target",
                 b"old",
@@ -955,6 +994,7 @@ mod tests {
             &root,
             &identity,
             &workspace_identity,
+            CustodyLayout::Workspace,
             "dddddddddddddddddddddddddddddddd",
             "target",
             b"old",
@@ -978,6 +1018,7 @@ mod tests {
                 workspace.path().metadata().unwrap().dev(),
                 workspace.path().metadata().unwrap().ino()
             ),
+            CustodyLayout::Workspace,
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "target",
             b"old",
@@ -1003,6 +1044,139 @@ mod tests {
     }
 
     #[test]
+    fn checkout_sibling_git_marker_during_exchange_retains_evidence() {
+        for ancestor in [false, true] {
+            for after_exchange in [false, true] {
+                let (parent, root, identity) = fixture();
+                let parent_path = parent.path().canonicalize().unwrap();
+                let root = root.canonicalize().unwrap();
+                let custody = parent_path.join("checkout-custody");
+                std::fs::create_dir(&custody).unwrap();
+                std::fs::set_permissions(&custody, std::fs::Permissions::from_mode(0o700)).unwrap();
+                let metadata = custody.metadata().unwrap();
+                let custody_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+                let marker = if ancestor { &parent_path } else { &custody }.join(".git");
+                let token = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+                let outcome = exchange_retaining_displaced_with_hook(
+                    &custody,
+                    &root,
+                    &identity,
+                    &custody_identity,
+                    CustodyLayout::CheckoutSibling,
+                    token,
+                    "target",
+                    b"old",
+                    b"new",
+                    |after| {
+                        if after == after_exchange {
+                            std::fs::write(&marker, b"gitdir: ../not-a-repository\n").unwrap();
+                        }
+                    },
+                );
+                assert!(
+                    matches!(outcome, EditOutcome::Uncertain(error) if error.to_string().contains("contains a Git marker"))
+                );
+                let evidence =
+                    std::fs::read(custody.join(format!(".phoenix-edit-{token}"))).unwrap();
+                let target = std::fs::read(root.join("target")).unwrap();
+                if after_exchange {
+                    assert_eq!(evidence, b"old");
+                    assert_eq!(target, b"new");
+                } else {
+                    assert_eq!(evidence, b"new");
+                    assert_eq!(target, b"old");
+                }
+                assert_eq!(
+                    std::fs::read(&marker).unwrap(),
+                    b"gitdir: ../not-a-repository\n"
+                );
+                assert_eq!(
+                    std::fs::read_dir(&custody)
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry
+                            .file_name()
+                            .as_encoded_bytes()
+                            .starts_with(b".phoenix-observe-"))
+                        .count(),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checkout_root_git_index_excludes_retained_sibling_evidence() {
+        let (parent, root, identity) = fixture();
+        let custody = parent.path().join("checkout-custody");
+        std::fs::create_dir(&custody).unwrap();
+        std::fs::set_permissions(&custody, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let meta = custody.metadata().unwrap();
+        let custody_identity = format!("{}:{}", meta.dev(), meta.ino());
+        let git = |args: &[&str]| {
+            let output = phoenix_core::git::isolated_command(&[])
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        git(&["init", "-q", "--template=/dev/null"]);
+        git(&["add", "-A"]);
+        let token = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let outcome = exchange_retaining_displaced_with_hook(
+            &custody,
+            &root,
+            &identity,
+            &custody_identity,
+            CustodyLayout::CheckoutSibling,
+            token,
+            "target",
+            b"old",
+            b"new",
+            |after| {
+                if !after {
+                    std::fs::write(root.join("external"), b"displaced bytes").unwrap();
+                    std::fs::rename(root.join("external"), root.join("target")).unwrap();
+                }
+            },
+        );
+        assert!(matches!(outcome, EditOutcome::Uncertain(_)));
+        assert_eq!(
+            std::fs::read(custody.join(format!(".phoenix-edit-{token}"))).unwrap(),
+            b"displaced bytes"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let name = ".phoenix-observe-retained-target";
+            let retained = custody.join(".phoenix-observe-retained-evidence");
+            let may_remain = std::cell::Cell::new(false);
+            let result = observe_with_pin(
+                &pinned_root(&root, &identity).unwrap(),
+                &leaf("target").unwrap(),
+                &File::open(&custody).unwrap(),
+                &CString::new(name).unwrap(),
+                &may_remain,
+                || {},
+                || std::fs::rename(custody.join(name), &retained).unwrap(),
+            );
+            assert!(result.is_err());
+            assert!(may_remain.get());
+            assert_eq!(std::fs::read(retained).unwrap(), b"new");
+        }
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
+        assert!(git(&["ls-files", "--others", "-z"]).is_empty());
+        git(&["add", "-A"]);
+        assert_eq!(git(&["ls-files", "-z"]), b"target\0");
+    }
+
+    #[test]
     fn crossing_symlink_is_retained_without_following_it() {
         use std::os::unix::fs::symlink;
         let (workspace, root, identity) = fixture();
@@ -1015,6 +1189,7 @@ mod tests {
             &root,
             &identity,
             &workspace_identity,
+            CustodyLayout::Workspace,
             "ffffffffffffffffffffffffffffffff",
             "target",
             b"old",
@@ -1060,6 +1235,7 @@ mod tests {
                 &root,
                 &root_identity,
                 &workspace_identity,
+                CustodyLayout::Workspace,
                 "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
                 "target",
                 b"old",
@@ -1114,6 +1290,7 @@ mod tests {
             &root,
             &identity,
             &workspace_identity,
+            CustodyLayout::Workspace,
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "target",
             b"old",
@@ -1136,6 +1313,7 @@ mod tests {
             &root,
             &identity,
             &workspace_identity,
+            CustodyLayout::Workspace,
             "dddddddddddddddddddddddddddddddd",
             "target",
             b"old",
@@ -1182,6 +1360,7 @@ mod tests {
                 workspace.path().metadata().unwrap().dev(),
                 workspace.path().metadata().unwrap().ino()
             ),
+            CustodyLayout::Workspace,
             "cccccccccccccccccccccccccccccccc",
             "target",
             b"old",

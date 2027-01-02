@@ -19,7 +19,7 @@ async fn fixture_with_pool(
         CREATE TABLE product_creation_projects (request_id TEXT, git_policy TEXT);
         CREATE TABLE project_supplied_preparations (request_id TEXT, destination TEXT, directory_identity TEXT, custody_destination TEXT, custody_identity TEXT);
         CREATE TABLE valid_project_workspace_bindings (request_id TEXT);
-        CREATE TABLE project_parent_first_preparations (request_id TEXT, destination TEXT, directory_identity TEXT);
+        CREATE TABLE project_parent_first_preparations (request_id TEXT, destination TEXT, directory_identity TEXT, checkout_is_root INTEGER NOT NULL DEFAULT 0, custody_identity TEXT);
         CREATE TABLE product_creation_project_root_starts (request_id TEXT, ordinal INTEGER, reservation_id TEXT);
         CREATE TABLE product_creation_project_roots (request_id TEXT, ordinal INTEGER, kind TEXT, resolved_path TEXT, checkout_identity TEXT);
         CREATE TABLE product_creation_resource_reservations (id TEXT, request_id TEXT, status TEXT, resource_identity TEXT);
@@ -36,7 +36,7 @@ async fn fixture_with_pool(
         INSERT INTO product_creation_jobs VALUES ('request', 'conv', 'published');
         INSERT INTO managed_project_members VALUES ('request');
         INSERT INTO product_creation_projects VALUES ('request', 'managed');
-        INSERT INTO project_parent_first_preparations VALUES ('request', '/workspace', 'workspace-identity');
+        INSERT INTO project_parent_first_preparations (request_id, destination, directory_identity) VALUES ('request', '/workspace', 'workspace-identity');
         INSERT INTO product_creation_project_root_starts VALUES ('request', 1, 'root');
         INSERT INTO product_creation_project_roots (request_id, ordinal, kind) VALUES ('request', 1, 'git_checkout');
         INSERT INTO product_creation_resource_reservations VALUES ('root', 'request', 'present', '/checkout');
@@ -141,6 +141,29 @@ async fn selected_checkout_edit_rejects_mismatch_shared_and_cross_selector_repla
     edit.effect.checkout_identity = "shared-id";
     edit.effect.tool_use_id = "another-call";
     assert!(!repo.admit_managed_edit(&edit).await.unwrap());
+}
+
+#[tokio::test]
+async fn checkout_root_edit_requires_the_distinct_settled_custody() {
+    let (repo, pool, authority) = fixture().await;
+    sqlx::query("UPDATE project_parent_first_preparations SET destination='/checkout', directory_identity='identity', checkout_is_root=1, custody_identity='private'")
+        .execute(&pool).await.unwrap();
+    let mut edit = ManagedEditAdmission {
+        effect: admission(&authority),
+        custody_workspace: "/checkout",
+        custody_workspace_identity: "identity",
+        expected_sha256: "expected",
+        expected_length: 3,
+    };
+    assert!(!repo.admit_managed_edit(&edit).await.unwrap());
+    edit.custody_workspace = "/checkout-custody";
+    edit.custody_workspace_identity = "replacement";
+    assert!(!repo.admit_managed_edit(&edit).await.unwrap());
+    edit.custody_workspace_identity = "private";
+    assert!(repo.admit_managed_edit(&edit).await.unwrap());
+    let persisted: (String, String) = sqlx::query_as("SELECT custody_workspace,custody_workspace_identity FROM managed_direct_turn_edits WHERE effect_token='effect'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(persisted, ("/checkout-custody".into(), "private".into()));
 }
 
 #[tokio::test]

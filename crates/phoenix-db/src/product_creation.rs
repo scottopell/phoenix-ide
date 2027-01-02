@@ -2963,6 +2963,13 @@ impl Database {
                 "Project destination conflicts with parent-first workspace custody".into(),
             ));
         }
+        let invalid_checkout_root: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id=?1 AND p.checkout_is_root=1 AND NOT (?2=0 AND p.destination=?3 AND p.directory_identity IS NULL AND p.custody_identity IS NOT NULL AND p.generation=?4 AND p.worker_id=?5 AND p.claim_token=?6))")
+            .bind(request_id).bind(ordinal).bind(path).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).fetch_one(&mut *tx).await?;
+        if invalid_checkout_root {
+            return Err(DbError::Serialization(
+                "Project checkout root does not match preparation".into(),
+            ));
+        }
         let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions WHERE resource_identity = ?1) OR EXISTS(SELECT 1 FROM project_unowned_preparations WHERE destination = ?1 OR request_id = ?2)")
             .bind(path).bind(request_id).fetch_one(&mut *tx).await?;
         if occupied {
@@ -4699,6 +4706,10 @@ impl Database {
                AND j.status = 'claimed' AND j.claim_generation = ?3
                AND j.claim_worker_id = ?4 AND j.claim_token = ?5
                AND j.claim_lease_until_unix_micros > ?7
+               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p
+                 WHERE p.request_id = ?1 AND p.checkout_is_root = 1
+                   AND NOT (s.ordinal = 0 AND p.destination = r.resource_identity AND p.directory_identity IS NULL
+                     AND p.generation = ?3 AND p.worker_id = ?4 AND p.claim_token = ?5))
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?1 OR a.resource_identity = r.resource_identity)
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = ?1 OR u.destination = r.resource_identity)
                AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations other WHERE other.id <> r.id AND other.resource_identity = r.resource_identity AND other.status <> 'released')
@@ -4781,6 +4792,22 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         };
+        let layout: Option<bool> = sqlx::query_scalar(
+            "SELECT checkout_is_root FROM project_parent_first_preparations WHERE request_id=?1",
+        )
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if layout == Some(true) {
+            let updated = sqlx::query("UPDATE project_parent_first_preparations SET directory_identity=?1 WHERE request_id=?2 AND checkout_is_root=1 AND directory_identity IS NULL AND generation=?3 AND worker_id=?4 AND claim_token=?5 AND destination=(SELECT resource_identity FROM product_creation_resource_reservations WHERE id=?6)")
+                .bind(evidence.checkout_identity).bind(request_id).bind(claim.generation)
+                .bind(&claim.worker_id).bind(&claim.token).bind(&reservation_id)
+                .execute(&mut *tx).await?;
+            if ordinal != 0 || updated.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
         sqlx::query("INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity) VALUES (?1, ?2, ?3, ?4)")
             .bind(&reservation_id).bind(evidence.checkout_identity).bind(evidence.registration_identity).bind(evidence.common_identity)
             .execute(&mut *tx).await?;
@@ -9877,6 +9904,138 @@ mod product_creation_tests {
         assert!(input_custody::ReferenceSnapshot::read(&mut connection)
             .await
             .is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn checkout_root_upgrade_preserves_prepared_and_published_single_wrappers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let db_path = root.join("upgrade.db");
+        let db_path = db_path.to_str().unwrap();
+        let parent = root.join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let src = root.join("source");
+        std::fs::create_dir(&src).unwrap();
+        let git = |args: &[&str]| {
+            let output = phoenix_core::git::test_command(&[
+                ("user.name", "Test"),
+                ("user.email", "test@example.invalid"),
+            ])
+            .current_dir(&src)
+            .args(args)
+            .output()
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "--template=/dev/null"]);
+        git(&["commit", "-qm", "fixture", "--allow-empty"]);
+        let pin = git(&["rev-parse", "HEAD"]);
+        let identity = crate::project_root_observation::checkout_identity(&src).unwrap();
+        let id = |path: &std::path::Path| {
+            crate::project_root_observation::directory_identity(path).unwrap()
+        };
+        let prepared = parent.join("prepared-product");
+        let published = parent.join("published-product-fixture");
+        for wrapper in [&prepared, &published] {
+            std::fs::create_dir(wrapper).unwrap();
+        }
+        let published_child = published.join("0-managed");
+        git(&[
+            "worktree",
+            "add",
+            "--detach",
+            published_child.to_str().unwrap(),
+            &pin,
+        ]);
+        let child = crate::project_root_observation::checkout_identity(&published_child).unwrap();
+        let registration =
+            phoenix_core::git::observe_linked_worktree_fingerprint(&published_child).unwrap();
+        let db = Database::open_prefix_for_test(db_path, 246).await.unwrap();
+        db.create_conversation(
+            "legacy-member",
+            "member",
+            published.to_str().unwrap(),
+            true,
+            None,
+            Some("gpt-5"),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql("INSERT INTO named_projects (id, name, created_at_us) VALUES ('legacy-single', 'Legacy', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros) VALUES ('prepared', 'prepared-product', 'legacy-single', '', 'phoenix-native', 'claimed', 0, 0, 1, 'worker', 'token', 9999999999999999);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, published_product_id, published_conversation_id) SELECT 'published', product_conversation_id, 'legacy-single', '', 'phoenix-native', 'published', 0, 0, 1, product_conversation_id, id FROM conversations WHERE id='legacy-member';
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES ('prepared', 'legacy-single', 'managed', 1), ('published', 'legacy-single', 'managed', 1);")
+            .execute(db.pool()).await.unwrap();
+        for (request, wrapper) in [("prepared", &prepared), ("published", &published)] {
+            sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, 0, 'git_checkout', ?2, ?2, ?3, ?4, ?5)")
+                .bind(request).bind(src.to_str().unwrap()).bind(&identity.checkout).bind(&identity.git_dir).bind(&identity.common_dir).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO project_parent_first_preparations (request_id, destination, parent_identity, directory_identity, generation, worker_id, claim_token) VALUES (?1, ?2, ?3, ?4, 1, 'worker', 'token')")
+                .bind(request).bind(wrapper.to_str().unwrap()).bind(id(&parent)).bind(id(wrapper)).execute(db.pool()).await.unwrap();
+        }
+        sqlx::query("INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros) VALUES ('legacy-reservation', 'published', 1, ?1, ?2, 'present', 0, 0)")
+            .bind(src.to_str().unwrap()).bind(published_child.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_root_starts (request_id, ordinal, exact_checkout_oid, logical_base, reservation_id) VALUES ('published', 0, ?1, 'main', 'legacy-reservation')")
+            .bind(&pin).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity) VALUES ('legacy-reservation', ?1, ?2, ?3)")
+            .bind(&child.checkout).bind(format!("{}:{registration}", child.git_dir)).bind(&child.common_dir).execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE work_scopes SET project_mapping_request_id='published' WHERE id=(SELECT work_scope_id FROM conversations WHERE id='legacy-member')")
+            .execute(db.pool()).await.unwrap();
+        let valid = "SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings WHERE request_id='published' AND destination=?1)";
+        assert!(sqlx::query_scalar::<_, bool>(valid)
+            .bind(published.to_str().unwrap())
+            .fetch_one(db.pool())
+            .await
+            .unwrap());
+        let prepared_identity = id(&prepared);
+        db.pool().close().await;
+        let mut db = Database::open(db_path).await.unwrap();
+        crate::migrations::run_pending_migrations(db.pool())
+            .await
+            .unwrap();
+        db.external_composition_parent =
+            Some(workspace_preparation::ExternalCompositionParent::observe(&parent).unwrap());
+        let claim = ProductCreationClaim {
+            worker_id: "worker".into(),
+            token: "token".into(),
+            generation: 1,
+            lease_until: phoenix_time::utc_now() + chrono::Duration::minutes(5),
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                db.prepare_parent_first_project_directory("prepared", &claim)
+                    .await
+                    .unwrap(),
+                prepared
+            );
+            assert_eq!(id(&prepared), prepared_identity);
+        }
+        assert_eq!(
+            db.verify_published_managed_project_workspace("published")
+                .await
+                .unwrap(),
+            published.to_str().unwrap()
+        );
+        for request in ["prepared", "published"] {
+            assert!(!db.parent_first_checkout_is_root(request).await.unwrap());
+            assert_eq!(
+                db.parent_first_checkout_custody(request).await.unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            crate::project_root_observation::checkout_identity(&published_child).unwrap(),
+            child
+        );
     }
 
     #[tokio::test]

@@ -180,6 +180,15 @@ pub(super) async fn check(
     } else {
         Vec::new()
     };
+    let checkout_is_root = if managed_workspace.is_some() {
+        manager
+            .db()
+            .parent_first_checkout_is_root(request)
+            .await
+            .map_err(|_| REFUSED)?
+    } else {
+        false
+    };
     let parent = manager.db().project_custody_parent().map(Path::to_owned);
     let workspace = managed_workspace.map(Path::to_owned);
     let env = manager.project_inspection_env.clone();
@@ -196,12 +205,14 @@ pub(super) async fn check(
         }
         match workspace {
             Some(workspace)
-                if root.parent() == Some(workspace.as_path())
-                    && settled_checkouts
-                        .iter()
-                        .any(|(path, ..)| Path::new(path) == root) =>
+                if (if checkout_is_root {
+                    root == workspace
+                } else {
+                    root.parent() == Some(workspace.as_path())
+                }) && settled_checkouts
+                    .iter()
+                    .any(|(path, ..)| Path::new(path) == root) =>
             {
-                // Only the verified child of this published workspace is readable.
                 if let Some(parent) = parent {
                     if boundary.overlaps(&parent)? && workspace.parent() != Some(parent.as_path()) {
                         return Err(REFUSED.into());
