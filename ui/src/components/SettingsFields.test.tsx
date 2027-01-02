@@ -3,7 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { SettingsFields } from './SettingsFields';
 import type { ModelsResponse } from '../api';
 
-vi.mock('./DirectoryPicker', () => ({ DirectoryPicker: () => null }));
+vi.mock('./DirectoryPicker', () => ({ DirectoryPicker: ({ readOnly }: { readOnly?: boolean }) => <div data-testid="directory-picker" data-readonly={String(!!readOnly)} /> }));
 
 const models: ModelsResponse = {
   models: [
@@ -46,6 +46,28 @@ function renderFields(selectedModel: string, selectedAccessPlan: string | null =
   );
   return setSelectedAccessPlan;
 }
+
+describe('SettingsFields Project directory', () => {
+  it('keeps the Project directory while hiding saved submission model controls', () => {
+    const fields = <SettingsFields cwd="/project" setCwd={vi.fn()} onDirStatusChange={vi.fn()}
+      selectedModel="multi" setSelectedModel={vi.fn()} selectedEffort={null} setSelectedEffort={vi.fn()}
+      models={models} showAllModels={false} setShowAllModels={vi.fn()} projectDirectory hideModelSettings />;
+    const { rerender } = render(fields);
+    expect(screen.getByTestId('directory-picker')).toBeInTheDocument();
+    expect(screen.queryByText('Model', { exact: true })).not.toBeInTheDocument();
+    rerender(<SettingsFields cwd="/project" setCwd={vi.fn()} onDirStatusChange={vi.fn()}
+      selectedModel="multi" setSelectedModel={vi.fn()} selectedEffort={null} setSelectedEffort={vi.fn()}
+      models={models} showAllModels={false} setShowAllModels={vi.fn()} />);
+    expect(screen.getByText('Model', { exact: true })).toBeInTheDocument();
+  });
+
+  it('locks the selected Project checkout', () => {
+    render(<SettingsFields cwd="/project" setCwd={vi.fn()} onDirStatusChange={vi.fn()}
+      selectedModel="multi" setSelectedModel={vi.fn()} selectedEffort={null} setSelectedEffort={vi.fn()}
+      models={models} showAllModels={false} setShowAllModels={vi.fn()} projectDirectory />);
+    expect(screen.getByTestId('directory-picker')).toHaveAttribute('data-readonly', 'true');
+  });
+});
 
 describe('SettingsFields access plan', () => {
   it('shows the only access plan without a selector', () => {

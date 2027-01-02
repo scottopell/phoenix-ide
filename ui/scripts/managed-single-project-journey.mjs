@@ -5,7 +5,8 @@ import { chromium } from 'playwright';
 import { randomUUID } from 'node:crypto';
 import { verifyProjectFiles } from './project-files-witness.mjs';
 
-const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password, PHOENIX_PROJECT_GIT_ROOT: source, PHOENIX_PROJECT_ALTERNATE_ROOT: alternate } = process.env;
+const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password, PHOENIX_PROJECT_GIT_ROOT: source, PHOENIX_PROJECT_ALTERNATE_ROOT: alternate, PHOENIX_PROJECT_ORDINARY_HOME: ordinaryHome } = process.env;
+assert.ok(ordinaryHome, 'fixture must provide a real ordinary home');
 const waitForHarness = () => new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
 const browser = await chromium.launch({ headless: true });
 try {
@@ -190,6 +191,11 @@ try {
   await page.locator('textarea.new-conv-textarea:visible').fill('Ordinary draft remains available.');
   assert.equal(await page.locator('button.new-conv-send:visible').isDisabled(), true);
   await panel.getByRole('button', { name: 'Use ordinary creation' }).click();
+  const ordinarySettings = page.locator('.new-conv-card');
+  assert.equal(await ordinarySettings.getByLabel('Directory', { exact: true }).inputValue(), ordinaryHome);
+  assert.notEqual(ordinaryHome, source);
+  assert.notEqual(ordinaryHome, alternate);
+  await ordinarySettings.locator('[title="Directory exists"]').waitFor();
   await page.waitForFunction(() => !!document.querySelector('button.new-conv-send:not([disabled])'));
   assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), 'Ordinary draft remains available.');
   const staleAfterArchive = await context.request.put(`/api/managed-projects/${project.id}`, { data: { expected: newerRecipe, replacement: originalRecipe }, headers: { origin: baseURL } });

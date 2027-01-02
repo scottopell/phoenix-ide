@@ -6,13 +6,16 @@ const REQUEST_STORE = 'requests';
 const ACTIVE_REQUEST_KEY = 'phoenix-active-product-create-request';
 
 export type PendingCreationRequest =
-  | { readonly version: 3; readonly kind: 'uncertain'; readonly request: CreateProductConversationRequest; readonly managedProjectId?: string; readonly expectedRoots?: [string, string][] }
+  | { readonly version: 3; readonly kind: 'uncertain'; readonly request: CreateProductConversationRequest; readonly managedProjectId?: string; readonly expectedRoots?: [string, string][]; readonly recoveryOriginalRequestId?: string; readonly recoveryOriginalRequest?: CreateProductConversationRequest }
   | { readonly version: 3; readonly kind: 'paused'; readonly request: CreateProductConversationRequest; readonly managedProjectId: string; readonly expectedRoots: [string, string][]; readonly guidance: string }
+  | { readonly version: 3; readonly kind: 'recovery-ready'; readonly request: CreateProductConversationRequest; readonly managedProjectId: string; readonly expectedRoots: [string, string][]; readonly guidance: string; readonly successorRequestId: string }
   | { readonly version: 3; readonly kind: 'managed-accepted'; readonly request: CreateProductConversationRequest; readonly managedProjectId: string; readonly expectedRoots?: [string, string][]; readonly productConversationId: string }
   | { readonly version: 3; readonly kind: 'accepted'; readonly requestId: string; readonly productConversationId: string };
 
+export type FreshProjectRecovery = Extract<PendingCreationRequest, { kind: 'paused' | 'recovery-ready' | 'managed-accepted' }> | (Extract<PendingCreationRequest, { kind: 'uncertain' }> & { readonly managedProjectId: string });
+
 export function creationRequestId(pending: PendingCreationRequest): string {
-  return pending.kind !== 'accepted' ? pending.request.request_id : pending.requestId;
+  return pending.kind === 'accepted' ? pending.requestId : pending.kind === 'recovery-ready' ? pending.successorRequestId : pending.request.request_id;
 }
 
 function isCreateRequest(value: unknown): value is CreateProductConversationRequest {
@@ -35,8 +38,8 @@ function isCreateRequest(value: unknown): value is CreateProductConversationRequ
 export function parsePendingCreationRequest(value: unknown): PendingCreationRequest | null {
   if (!value || typeof value !== 'object') return null;
   const stored = value as Record<string, unknown>;
-  if (stored['version'] !== 3 || (stored['kind'] !== 'uncertain' && stored['kind'] !== 'accepted' && stored['kind'] !== 'managed-accepted' && stored['kind'] !== 'paused')) return null;
-  if ((stored['kind'] === 'uncertain' || stored['kind'] === 'paused' || stored['kind'] === 'managed-accepted') && isCreateRequest(stored['request'])
+  if (stored['version'] !== 3 || (stored['kind'] !== 'uncertain' && stored['kind'] !== 'accepted' && stored['kind'] !== 'managed-accepted' && stored['kind'] !== 'paused' && stored['kind'] !== 'recovery-ready')) return null;
+  if ((stored['kind'] === 'uncertain' || stored['kind'] === 'paused' || stored['kind'] === 'managed-accepted' || stored['kind'] === 'recovery-ready') && isCreateRequest(stored['request'])
     && (stored['managedProjectId'] === undefined || (typeof stored['managedProjectId'] === 'string' && stored['managedProjectId'].length > 0))) {
     const roots = stored['expectedRoots'];
     if (roots !== undefined) {
@@ -51,9 +54,17 @@ export function parsePendingCreationRequest(value: unknown): PendingCreationRequ
       if (!stored['managedProjectId'] || typeof stored['productConversationId'] !== 'string' || !stored['productConversationId']) return null;
       return { version: 3, kind: 'managed-accepted', request: stored['request'], managedProjectId: stored['managedProjectId'] as string, ...(roots ? { expectedRoots: roots as [string, string][] } : {}), productConversationId: stored['productConversationId'] };
     }
+    if (stored['kind'] === 'recovery-ready') {
+      if (typeof stored['guidance'] !== 'string' || !stored['managedProjectId'] || !roots
+        || typeof stored['successorRequestId'] !== 'string' || !stored['successorRequestId']
+        || stored['request'].request_id === stored['successorRequestId']) return null;
+      return { version: 3, kind: 'recovery-ready', request: stored['request'], managedProjectId: stored['managedProjectId'] as string, expectedRoots: roots as [string, string][], guidance: stored['guidance'], successorRequestId: stored['successorRequestId'] as string };
+    }
     if (stored['kind'] === 'paused' && (typeof stored['guidance'] !== 'string' || !stored['managedProjectId'] || !roots)) return null;
     if (stored['kind'] === 'paused') return { version: 3, kind: 'paused', request: stored['request'], managedProjectId: stored['managedProjectId'] as string, expectedRoots: roots as [string, string][], guidance: stored['guidance'] as string };
-    return { version: 3, kind: 'uncertain', request: stored['request'], ...(stored['managedProjectId'] ? { managedProjectId: stored['managedProjectId'] as string, ...(roots ? { expectedRoots: roots as [string, string][] } : {}) } : {}) };
+    if (stored['recoveryOriginalRequestId'] !== undefined && (typeof stored['recoveryOriginalRequestId'] !== 'string' || !stored['recoveryOriginalRequestId'])) return null;
+    if (stored['recoveryOriginalRequest'] !== undefined && !isCreateRequest(stored['recoveryOriginalRequest'])) return null;
+    return { version: 3, kind: 'uncertain', request: stored['request'], ...(stored['managedProjectId'] ? { managedProjectId: stored['managedProjectId'] as string, ...(roots ? { expectedRoots: roots as [string, string][] } : {}) } : {}), ...(stored['recoveryOriginalRequestId'] ? { recoveryOriginalRequestId: stored['recoveryOriginalRequestId'] as string } : {}), ...(stored['recoveryOriginalRequest'] ? { recoveryOriginalRequest: stored['recoveryOriginalRequest'] as CreateProductConversationRequest } : {}) };
 
   }
   if (stored['kind'] === 'accepted'
@@ -164,6 +175,80 @@ export async function storeProductCreationRequest(pending: PendingCreationReques
   const transaction = database.transaction(REQUEST_STORE, 'readwrite');
   transaction.objectStore(REQUEST_STORE).put(pending, requestId);
   await transactionComplete(transaction);
+}
+
+export async function listFreshProjectRecoveries(): Promise<FreshProjectRecovery[]> {
+  const database = await openDatabase();
+  const transaction = database.transaction(REQUEST_STORE, 'readonly');
+  const values = await new Promise<unknown[]>((resolve, reject) => {
+    const request = transaction.objectStore(REQUEST_STORE).getAll();
+    request.onsuccess = () => resolve(request.result as unknown[]);
+    request.onerror = () => reject(request.error ?? new Error('Unable to list Project recovery state.'));
+  });
+  await transactionComplete(transaction);
+  const records = values.map(parsePendingCreationRequest);
+  const superseded = new Set(records.flatMap(item => item?.kind === 'recovery-ready' ? [item.request.request_id]
+    : item?.kind === 'uncertain' && item.recoveryOriginalRequestId ? [item.recoveryOriginalRequestId] : []));
+  return records.filter((item): item is FreshProjectRecovery =>
+    (item?.kind === 'paused' && !superseded.has(item.request.request_id))
+    || item?.kind === 'recovery-ready' || item?.kind === 'managed-accepted' || (item?.kind === 'uncertain' && item.managedProjectId !== undefined));
+}
+
+export async function saveFreshProjectRecovery(pending: Extract<PendingCreationRequest, { kind: 'recovery-ready' }>): Promise<void> {
+  const database = await openDatabase();
+  const transaction = database.transaction(REQUEST_STORE, 'readwrite');
+  const store = transaction.objectStore(REQUEST_STORE);
+  let allowed = false;
+  const existing = store.get(pending.successorRequestId);
+  existing.onsuccess = () => {
+    if (existing.result !== undefined) {
+      const previous = parsePendingCreationRequest(existing.result);
+      if (previous?.kind === 'recovery-ready' && previous.successorRequestId === pending.successorRequestId
+        && JSON.stringify(previous.request) === JSON.stringify(pending.request)
+        && previous.managedProjectId === pending.managedProjectId
+        && JSON.stringify(previous.expectedRoots) === JSON.stringify(pending.expectedRoots)) allowed = true;
+      return;
+    }
+    const original = store.get(pending.request.request_id);
+    original.onsuccess = () => {
+      const previous = parsePendingCreationRequest(original.result);
+      if (previous?.kind !== 'paused' || JSON.stringify(previous.request) !== JSON.stringify(pending.request)
+        || previous.managedProjectId !== pending.managedProjectId
+        || JSON.stringify(previous.expectedRoots) !== JSON.stringify(pending.expectedRoots)) return;
+      store.add(pending, pending.successorRequestId);
+      store.delete(pending.request.request_id);
+      allowed = true;
+    };
+  };
+  await transactionComplete(transaction);
+  if (!allowed) throw new Error('Another tab has saved a different recovery for this Project. No request was sent.');
+}
+
+export async function bindFreshProjectIntent(
+  successorRequestId: string,
+  pending: Extract<PendingCreationRequest, { kind: 'uncertain' }>,
+): Promise<void> {
+  const database = await openDatabase();
+  const transaction = database.transaction(REQUEST_STORE, 'readwrite');
+  const store = transaction.objectStore(REQUEST_STORE);
+  let allowed = false;
+  const existing = store.get(successorRequestId);
+  existing.onsuccess = () => {
+    const previous = parsePendingCreationRequest(existing.result);
+    if (!previous || pending.request.request_id !== successorRequestId) return;
+    if (previous.kind === 'recovery-ready'
+      && previous.successorRequestId === successorRequestId
+      && JSON.stringify((previous.request.images ?? []).map(image => [image.media_type, image.data]))
+        === JSON.stringify((pending.request.images ?? []).map(image => [image.media_type, image.data]))) {
+      store.put({ ...pending, recoveryOriginalRequestId: previous.request.request_id, recoveryOriginalRequest: previous.request }, successorRequestId);
+      allowed = true;
+    } else if ((previous.kind === 'uncertain' || previous.kind === 'paused')
+      && JSON.stringify(previous.request) === JSON.stringify(pending.request)
+      && previous.managedProjectId === pending.managedProjectId
+      && JSON.stringify(previous.expectedRoots) === JSON.stringify(pending.expectedRoots)) allowed = true;
+  };
+  await transactionComplete(transaction);
+  if (!allowed) throw new Error('Another tab already bound a different intent to this recovery. No request was sent.');
 }
 
 export async function pauseProductCreationRequest(pending: Extract<PendingCreationRequest, { kind: 'paused' }>): Promise<void> {

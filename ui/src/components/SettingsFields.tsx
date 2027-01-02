@@ -36,12 +36,14 @@ export const DIR_STATUS_CONFIG = {
 } as const;
 
 export function SettingsFields({
-  cwd, setCwd, onDirStatusChange, onGitStatusChange,
+  cwd, setCwd, onDirStatusChange, onGitStatusChange, projectDirectory = false, hideModelSettings = false,
   selectedModel, setSelectedModel, selectedEffort, setSelectedEffort, models,
   showAllModels, setShowAllModels, recentPaths = [],
   selectedAccessPlan = null, setSelectedAccessPlan,
 }: {
   cwd: string;
+  projectDirectory?: boolean;
+  hideModelSettings?: boolean;
   setCwd: (v: string) => void;
   onDirStatusChange: (status: DirStatus) => void;
   onGitStatusChange?: (isGit: boolean | null) => void;
@@ -94,8 +96,10 @@ export function SettingsFields({
           onGitStatusChange={onGitStatusChange}
           recentPaths={recentPaths}
           className="settings-input"
+          readOnly={projectDirectory}
         />
       </div>
+      {!hideModelSettings && <>
       <label className="settings-field">
         <span className="settings-field-label">Model</span>
         <select
@@ -165,6 +169,7 @@ export function SettingsFields({
           </select>
         </label>
       )}
+      </>}
     </>
   );
 }

@@ -81,6 +81,10 @@ pub(super) fn routes() -> RecordedRouter<AppState> {
             super::post(create_member),
         )
         .route(
+            "/api/managed-projects/{project_id}/members/settle",
+            super::post(settle_member),
+        )
+        .route(
             "/api/managed-projects/conversations/{conversation_id}/edit-recovery",
             get(edit_recovery),
         )
@@ -342,7 +346,107 @@ struct ManagedMemberRequest {
     expected_roots: Vec<(String, String)>,
 }
 
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SettlementResponse {
+    Accepted {
+        request_id: String,
+        product_conversation_id: String,
+    },
+    Successor {
+        request_id: String,
+        successor_request_id: String,
+    },
+}
+
 #[cfg(unix)]
+fn validate_managed_creation_intent(
+    request: &crate::api::types::CreateProductConversationRequest,
+) -> Result<(), super::AppError> {
+    use super::AppError;
+    if uuid::Uuid::parse_str(&request.request_id).is_err()
+        || request.objective.trim().is_empty()
+        || request
+            .model
+            .as_ref()
+            .is_some_and(|model| model.trim().is_empty())
+        || request
+            .access_plan
+            .as_ref()
+            .is_some_and(|plan| plan.trim().is_empty())
+        || request.images.len() > 20
+        || request
+            .images
+            .iter()
+            .any(|image| image.media_type.trim().is_empty() || image.data.trim().is_empty())
+        || request
+            .images
+            .iter()
+            .map(|image| image.data.len())
+            .sum::<usize>()
+            > 35_000_000
+    {
+        return Err(AppError::BadRequest(
+            "Invalid Project creation intent".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn settle_member(
+    _owner: OwnerAuthenticated,
+    State(state): State<AppState>,
+    axum::extract::Path(project_id): axum::extract::Path<String>,
+    Json(input): Json<ManagedMemberRequest>,
+) -> Result<Json<SettlementResponse>, super::AppError> {
+    use super::AppError;
+    if enabled().is_err() {
+        return Err(AppError::NotFound("managed Projects are disabled".into()));
+    }
+    let roots = &input.expected_roots;
+    let supported_shape = matches!(roots.as_slice(), [first] if first.0 == "git_checkout")
+        || matches!(roots.as_slice(), [first, second, shared] if first.0 == "git_checkout" && second.0 == "git_checkout" && shared.0 == "directory");
+    if !supported_shape || roots[0].1 != input.creation.cwd {
+        return Err(AppError::BadRequest(
+            "Invalid expected Project recipe".into(),
+        ));
+    }
+    validate_managed_creation_intent(&input.creation)?;
+    let request_id = input.creation.request_id.clone();
+    let outcome = crate::conversation_actions::settle_managed_project_request(
+        state.runtime.as_ref(),
+        &project_id,
+        &input.creation,
+        roots,
+    )
+    .await?;
+    Ok(Json(match outcome {
+        phoenix_db::PausedProjectSettlement::Accepted(product_conversation_id) => {
+            SettlementResponse::Accepted {
+                request_id,
+                product_conversation_id,
+            }
+        }
+        phoenix_db::PausedProjectSettlement::Successor(successor_request_id) => {
+            SettlementResponse::Successor {
+                request_id,
+                successor_request_id,
+            }
+        }
+        phoenix_db::PausedProjectSettlement::Conflict => {
+            return Err(AppError::Conflict(Box::new(
+                crate::api::ConflictErrorResponse::new(
+                    "request_id conflicts with settled creation intent",
+                    "product_creation_request_conflict",
+                ),
+            )))
+        }
+    }))
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 async fn create_member(
     _owner: OwnerAuthenticated,
     State(state): State<AppState>,
@@ -358,6 +462,10 @@ async fn create_member(
     use super::AppError;
     let request = input.creation;
     let expected_roots = input.expected_roots;
+    if enabled().is_err() {
+        return Err(AppError::NotFound("managed Projects are disabled".into()));
+    }
+    validate_managed_creation_intent(&request)?;
     let supported_shape = matches!(expected_roots.as_slice(), [first] if first.0 == "git_checkout")
         || matches!(expected_roots.as_slice(), [first, second, shared] if first.0 == "git_checkout" && second.0 == "git_checkout" && shared.0 == "directory");
     if !supported_shape || expected_roots[0].1 != request.cwd {
@@ -365,8 +473,17 @@ async fn create_member(
             "Invalid expected Project recipe".into(),
         ));
     }
-    if enabled().is_err() {
-        return Err(AppError::NotFound("managed Projects are disabled".into()));
+    match crate::conversation_actions::bind_managed_project_successor(
+        state.runtime.as_ref(), &project_id, &request, &expected_roots,
+    ).await? {
+        phoenix_db::ProjectSubmissionBinding::Proceed => {},
+        phoenix_db::ProjectSubmissionBinding::Settled => return Err(AppError::TypedBadRequest {
+            message: "This request has already been settled. Return to Project recovery and select the saved successor; do not retry this request.".into(),
+            error_type: "managed_request_settled".into(),
+        }),
+        phoenix_db::ProjectSubmissionBinding::Conflict => return Err(AppError::Conflict(Box::new(
+            crate::api::ConflictErrorResponse::new("request_id conflicts with the saved Project request", "product_creation_request_conflict"),
+        ))),
     }
     let existing = state
         .db
@@ -417,7 +534,7 @@ async fn create_member(
                 let unavailable = || project.roots.iter().enumerate().find_map(|(index, root)| {
                     if std::fs::metadata(&root.location).is_ok_and(|metadata| metadata.is_dir()) { return None; }
                     let role = ["Git checkout 1", "Git checkout 2", "shared folder"][index];
-                    Some(AppError::TypedBadRequest { message: format!("{role} is unavailable on the server. Restore {} and retry this same request.", root.location), error_type: "managed_root_unavailable".into() })
+                    Some(AppError::TypedBadRequest { message: format!("{role} is unavailable on the server: {}. Check Project recovery first; this request may already have been settled. If it is still unresolved, restore this root before retrying.", root.location), error_type: "managed_root_unavailable".into() })
                 });
                 if let Some(error) = unavailable() { return Err(error); }
                 crate::project_root_observation::validate_project_capture(&project)
@@ -459,7 +576,7 @@ fn unavailable_root_error(project: &ProjectBlueprint) -> Option<super::AppError>
         let role = ["Git checkout 1", "Git checkout 2", "shared folder"][index];
         AppError::TypedBadRequest {
             message: format!(
-                "{role} is unavailable on the server. Restore {} and retry this same request.",
+                "{role} is unavailable on the server: {}. Check Project recovery first; this request may already have been settled. If it is still unresolved, restore this root before retrying.",
                 project.roots[index].location
             ),
             error_type: "managed_root_unavailable".into(),
@@ -480,13 +597,18 @@ fn unavailable_root_index(
         .roots
         .iter()
         .position(|configured| configured.location == root.configured_location)?;
-    if reason.starts_with("read root directory: ") {
+    if reason.starts_with("resolve root: ") || reason.starts_with("read root directory: ") {
         return Some(index);
     }
     let observed = crate::project_root_observation::observe_blueprint(project);
     (project.roots[index].kind == ProjectRootKind::GitCheckout
         && observed[index].observation == RootObservation::NonGitDirectory)
         .then_some(index)
+}
+
+#[cfg(not(unix))]
+async fn settle_member() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 #[cfg(not(unix))]
@@ -531,6 +653,25 @@ mod tests {
             .ends_with("token-0"));
         assert!(older.next_before.is_none());
         assert!(newest.guidance.contains("?before=<next_before>"));
+    }
+
+    #[test]
+    fn invalid_managed_intent_is_rejected_before_successor_binding() {
+        let request = |objective: &str, model: Option<&str>| {
+            serde_json::from_value::<crate::api::types::CreateProductConversationRequest>(
+                serde_json::json!({
+                    "request_id": "6e9405d3-4cb4-49a8-b1fc-72a4c20f6971",
+                    "cwd": "/checkout",
+                    "objective": objective,
+                    "model": model,
+                    "images": [{"media_type": "image/png", "data": "aW1hZ2U="}]
+                }),
+            )
+            .unwrap()
+        };
+        assert!(validate_managed_creation_intent(&request(" ", None)).is_err());
+        assert!(validate_managed_creation_intent(&request("objective", Some(" "))).is_err());
+        assert!(validate_managed_creation_intent(&request("objective", None)).is_ok());
     }
 
     #[test]
@@ -604,14 +745,19 @@ mod tests {
             .unwrap()
             .success());
         for (index, root) in project.roots.iter().enumerate() {
-            let error = BlueprintValidationError::Root {
-                root: RootDiagnostic {
-                    configured_location: root.location.clone(),
-                    resolved_path: None,
-                },
-                reason: "read root directory: injected permission denied".into(),
-            };
-            assert_eq!(unavailable_root_index(&project, &error), Some(index));
+            for reason in [
+                "resolve root: injected permission denied",
+                "read root directory: injected permission denied",
+            ] {
+                let error = BlueprintValidationError::Root {
+                    root: RootDiagnostic {
+                        configured_location: root.location.clone(),
+                        resolved_path: None,
+                    },
+                    reason: reason.into(),
+                };
+                assert_eq!(unavailable_root_index(&project, &error), Some(index));
+            }
         }
         let invalid = BlueprintValidationError::Root {
             root: RootDiagnostic {
@@ -621,6 +767,17 @@ mod tests {
             reason: "configured non-Git directory is a Git checkout".into(),
         };
         assert_eq!(unavailable_root_index(&project, &invalid), None);
+        project.roots[2].location = temp.path().join("missing").to_string_lossy().into_owned();
+        let Some(crate::api::handlers::AppError::TypedBadRequest {
+            message,
+            error_type,
+        }) = unavailable_root_error(&project)
+        else {
+            panic!("expected unavailable-root guidance");
+        };
+        assert_eq!(error_type, "managed_root_unavailable");
+        assert!(message.contains("may already have been settled"));
+        assert!(message.contains("If it is still unresolved"));
         project.roots[2].location = first.to_str().unwrap().into();
         assert!(unavailable_root_error(&project).is_none());
     }

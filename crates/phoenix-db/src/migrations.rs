@@ -1383,6 +1383,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_supplied_workspace",
         sql: include_str!("migrations/project_supplied_workspace.sql"),
     },
+    Migration {
+        version: 247,
+        name: "project_paused_settlement",
+        sql: include_str!("migrations/project_paused_settlement.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -18022,6 +18027,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (247, "project_paused_settlement"),
         (246, "project_supplied_workspace"),
         (245, "hosted_tool_discovery"),
         (244, "managed_single_checkout"),
@@ -24216,6 +24222,34 @@ pub(crate) mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn paused_settlement_upgrade_fences_deletion_of_prior_managed_member() {
+        let db = crate::Database::open_in_memory_prefix_for_test(246)
+            .await
+            .unwrap();
+        let pool = db.pool();
+        sqlx::raw_sql(r"
+            INSERT INTO named_projects (id, name, created_at_us) VALUES ('legacy-project', 'Legacy', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros)
+                VALUES ('legacy-request', 'legacy-product', '/workspace', 'objective', 'phoenix-native', 'accepted', 0, 0);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('legacy-request', 'legacy-project', 'managed');
+            INSERT INTO managed_project_members (request_id) VALUES ('legacy-request');
+        ").execute(pool).await.unwrap();
+        run_pending_migrations(pool).await.unwrap();
+        sqlx::query("DELETE FROM product_creation_jobs WHERE request_id = 'legacy-request'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let fenced: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_managed_project_requests WHERE request_id = 'legacy-request')")
+            .fetch_one(pool).await.unwrap();
+        assert!(fenced);
+        let error = sqlx::query("INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros) VALUES ('legacy-request', 'replacement', '/workspace', 'objective', 'phoenix-native', 'accepted', 0, 0)")
+            .execute(pool).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("deleted managed project creation request"));
     }
 
     #[tokio::test]

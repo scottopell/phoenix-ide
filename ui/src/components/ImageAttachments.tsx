@@ -4,9 +4,10 @@ import './ImageAttachments.css';
 interface ImageAttachmentsProps {
   images: ImageData[];
   onRemove: (index: number) => void;
+  disabled?: boolean;
 }
 
-export function ImageAttachments({ images, onRemove }: ImageAttachmentsProps) {
+export function ImageAttachments({ images, onRemove, disabled = false }: ImageAttachmentsProps) {
   if (images.length === 0) return null;
 
   return (
@@ -19,6 +20,7 @@ export function ImageAttachments({ images, onRemove }: ImageAttachmentsProps) {
             className="image-thumbnail"
           />
           <button
+            disabled={disabled}
             className="image-remove"
             onClick={() => onRemove(idx)}
             aria-label="Remove image"
