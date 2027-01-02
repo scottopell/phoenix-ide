@@ -534,9 +534,10 @@ async function successorJourney(workspace) {
     await page.evaluate(() => {
       const originalTransaction = IDBDatabase.prototype.transaction;
       IDBDatabase.prototype.transaction = function (...args) {
-        if (args[1] === 'readwrite') {
+        const stores = Array.isArray(args[0]) ? args[0] : [args[0]];
+        if (this.name === 'phoenix-product-creation' && stores.includes('requests') && args[1] === 'readwrite') {
           IDBDatabase.prototype.transaction = originalTransaction;
-          window.__settlementFailureStack = new Error('injected readwrite transaction').stack;
+          window.__settlementFailureInjected = true;
           throw new DOMException('injected settlement storage failure', 'QuotaExceededError');
         }
         return originalTransaction.apply(this, args);
@@ -544,22 +545,18 @@ async function successorJourney(workspace) {
     });
     const failedSettlement = page.waitForResponse(r => new URL(r.url()).pathname === settlePath && r.request().method() === 'POST');
     await page.getByRole('button', { name: 'Choose a Project instead' }).click();
-    assert.equal((await failedSettlement).status(), 200);
-    try {
-      await page.getByText(/injected settlement storage failure/).and(page.locator(':visible')).waitFor();
-    } catch (error) {
-      console.error('settlement failure diagnostics:', JSON.stringify(await page.evaluate(() => ({
-        injectedAt: window.__settlementFailureStack ?? null,
-        visibleText: document.body.innerText,
-      }))));
-      throw error;
-    }
+    const firstSettlement = await failedSettlement;
+    assert.equal(firstSettlement.status(), 200, await firstSettlement.text());
+    const firstDecision = await firstSettlement.json();
+    await page.getByText(/injected settlement storage failure/).and(page.locator(':visible')).waitFor();
+    assert.equal(await page.evaluate(() => window.__settlementFailureInjected), true);
     assert.equal(posts.length, 2, 'failed storage must not send the original or a successor');
     const settling = page.waitForResponse(r => new URL(r.url()).pathname === settlePath && r.request().method() === 'POST');
     await page.getByRole('button', { name: 'Choose a Project instead' }).click();
     const settled = await settling;
     assert.equal(settled.status(), 200, await settled.text());
     const decision = await settled.json();
+    assert.deepEqual(firstDecision, decision, 'settlement retry must replay the first decision');
     assert.equal(decision.kind, 'successor');
     assert.equal(decision.request_id, original.creation.request_id);
     assert.notEqual(decision.successor_request_id, original.creation.request_id);

@@ -1523,8 +1523,8 @@ describe('exact-request creation observation', () => {
     expect(storedCreation()).toMatchObject({ kind: 'paused', request: { request_id: 'request-2', objective: 'Edited recovery objective' } });
     expect(hook.result.current.savedRequest?.objective).toBe('Edited recovery objective');
     expect(hook.result.current.savedSubmissionReadOnly).toBe(true);
-    expect(hook.result.current.draft).toBe('');
-    expect(localStorage.getItem('phoenix-new-conversation-draft')).not.toBe('Edited recovery objective');
+    expect(hook.result.current.draft).toBe('Create the original objective');
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Create the original objective');
     if (status === 400) expect(hook.result.current.error).toBe(guidance);
     expect(hook.result.current.recoverySelectionRequired).toBe(true);
     expect(readManagedRecoveryDraft()).toBeNull();
