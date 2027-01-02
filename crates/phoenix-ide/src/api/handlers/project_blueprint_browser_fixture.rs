@@ -11547,6 +11547,7 @@ async fn managed_project_real_browser_first_response() {
     });
     eprintln!("managed journey: resume browser after cold restart");
     let handoff = serde_json::json!({
+        "compositionCwd": managed_root,
         "managedFirst": std::path::Path::new(&managed_root).join(&first_exposure),
         "managedSecond": std::path::Path::new(&managed_root).join(&second_exposure),
     });
@@ -13757,11 +13758,12 @@ async fn supplied_project_browser_journey(two: bool) {
         .await
         .unwrap();
     });
+    let handoff = serde_json::json!({"workspaceCwd": destination});
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(b"continue\n")
+        .write_all(format!("{handoff}\n").as_bytes())
         .await
         .unwrap();
     let mut remaining = String::new();

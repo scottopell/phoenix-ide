@@ -3,6 +3,7 @@ import { renameSync, readFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
 import { randomUUID } from 'node:crypto';
+import { finderQualification, witnessFinder } from './project-finder-witness.mjs';
 import { verifyProjectFiles } from './project-files-witness.mjs';
 
 const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password, PHOENIX_PROJECT_GIT_ROOT: source, PHOENIX_PROJECT_ALTERNATE_ROOT: alternate, PHOENIX_PROJECT_ORDINARY_HOME: ordinaryHome } = process.env;
@@ -152,6 +153,9 @@ try {
   assert.equal(existsSync(`${source}/created`), false);
   assert.equal(readFileSync(`${firstCheckout}/created`, 'utf8'), 'new managed content');
   assert.equal(execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: source, encoding: 'utf8' }), '');
+  if (finderQualification) {
+    await witnessFinder(page, secondBody, secondCheckout, 'managed-single-checkout', { exclusions: true });
+  }
   console.log(JSON.stringify({ phase: 'single-cold-followup' }));
   await page.goto('/new');
   await panel.getByRole('combobox').selectOption(project.id);
