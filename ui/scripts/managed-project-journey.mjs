@@ -4,6 +4,7 @@ import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
 import { randomUUID } from 'node:crypto';
+import { finderQualification, witnessFinder } from './project-finder-witness.mjs';
 import { verifyProjectFiles } from './project-files-witness.mjs';
 
 const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password,
@@ -149,7 +150,7 @@ try {
   assert.equal(await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).count(), 1);
   console.log(JSON.stringify({ phase: 'managed-first-response', requestId: body.request_id, productId: body.product_conversation_id }));
   const handoff = await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
-  const { managedFirst, managedSecond } = JSON.parse(handoff.toString());
+  const { compositionCwd, managedFirst, managedSecond } = JSON.parse(handoff.toString());
   const status = cwd => execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd, encoding: 'utf8' });
   for (const root of [first, second, managedFirst, managedSecond]) assert.equal(status(root), '');
   assert.equal(readFileSync(join(shared, 'sentinel'), 'utf8'), 'shared sentinel');
@@ -172,6 +173,9 @@ try {
   await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor({ timeout: 120000 });
   await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).waitFor({ timeout: 120000 });
   assert.equal(await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).count(), 1);
+  if (finderQualification) {
+    await witnessFinder(page, body, compositionCwd, 'managed-composed');
+  }
   await page.locator('#message-input').fill('Read and edit in the named first and second checkouts.');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   try {

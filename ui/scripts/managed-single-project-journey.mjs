@@ -3,6 +3,7 @@ import { renameSync, readFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
 import { randomUUID } from 'node:crypto';
+import { finderQualification, witnessFinder } from './project-finder-witness.mjs';
 import { verifyProjectFiles } from './project-files-witness.mjs';
 
 const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password, PHOENIX_PROJECT_GIT_ROOT: source, PHOENIX_PROJECT_ALTERNATE_ROOT: alternate, PHOENIX_PROJECT_ORDINARY_HOME: ordinaryHome } = process.env;
@@ -113,13 +114,37 @@ try {
     });
     const details = page.getByRole('button', { name: 'Details', exact: true });
     if (await details.getAttribute('aria-expanded') === 'false') await details.click();
-    await page.route('**/api/files/reveal', route => route.fulfill({ status: 204 }));
+    const endpoint = new URL('/api/files/reveal', page.url()).href;
+    const isReveal = request => request.url() === endpoint && request.method() === 'POST';
+    const mockHeader = 'x-phoenix-fixture-reveal';
+    const mockId = randomUUID();
+    const intercepted = [];
+    const handleReveal = route => {
+      const request = route.request();
+      if (!isReveal(request)) return route.fallback();
+      const fulfilled = route.fulfill({ status: 204, headers: { [mockHeader]: mockId } });
+      intercepted.push({ request, fulfilled });
+      return fulfilled;
+    };
+    const button = page.getByRole('button', { name: /Show in (Finder|File Manager)/ });
+    await page.route(endpoint, handleReveal);
     try {
-      const reveal = page.waitForRequest(request => request.url().endsWith('/api/files/reveal') && request.method() === 'POST');
-      await page.getByRole('button', { name: /Show in (Finder|File Manager)/ }).click();
-      assert.deepEqual((await reveal).postDataJSON(), { path: checkout });
+      const [response] = await Promise.all([
+        page.waitForResponse(candidate => isReveal(candidate.request()), { timeout: 15000 }),
+        button.click({ timeout: 15000 }),
+      ]);
+      assert.equal(response.status(), 204);
+      assert.equal(await response.headerValue(mockHeader), mockId, 'reveal must be fulfilled by this mock');
+      assert.deepEqual(response.request().postDataJSON(), { path: checkout });
+      await button.and(page.locator(':enabled')).waitFor({ timeout: 15000 });
+      assert.equal(intercepted.length, 1, 'one reveal POST per mock click');
+      assert.equal(intercepted[0].request, response.request());
+      await intercepted[0].fulfilled;
+      assert.equal(intercepted.length, 1, 'no second reveal POST before removing the mock');
+      console.error(JSON.stringify({ witness: 'finder-mock-only', requestedDirectory: checkout,
+        matchingPosts: intercepted.length, status: response.status(), mockId }));
     } finally {
-      await page.unroute('**/api/files/reveal');
+      await page.unroute(endpoint, handleReveal);
     }
   }
   async function sendFollowup(prompt, result) {
@@ -152,6 +177,9 @@ try {
   assert.equal(existsSync(`${source}/created`), false);
   assert.equal(readFileSync(`${firstCheckout}/created`, 'utf8'), 'new managed content');
   assert.equal(execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: source, encoding: 'utf8' }), '');
+  if (finderQualification) {
+    await witnessFinder(page, secondBody, secondCheckout, 'managed-single-checkout', { exclusions: true });
+  }
   console.log(JSON.stringify({ phase: 'single-cold-followup' }));
   await page.goto('/new');
   await panel.getByRole('combobox').selectOption(project.id);

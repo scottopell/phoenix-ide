@@ -11547,6 +11547,7 @@ async fn managed_project_real_browser_first_response() {
     });
     eprintln!("managed journey: resume browser after cold restart");
     let handoff = serde_json::json!({
+        "compositionCwd": managed_root,
         "managedFirst": std::path::Path::new(&managed_root).join(&first_exposure),
         "managedSecond": std::path::Path::new(&managed_root).join(&second_exposure),
     });
@@ -11753,7 +11754,7 @@ async fn managed_project_real_browser_first_response() {
         "project": project_id,
         "roots": captured,
         "managed_root": managed_root,
-        "parent_entry_count": initial_parent_entries.len() + 2,
+        "initial_parent_entries": initial_parent_entries,
         "reordered_request": new_request,
         "reordered_workspace": new_workspace,
         "checkout": std::path::Path::new(&managed_root).join(&second_exposure),
@@ -12417,6 +12418,80 @@ async fn managed_single_project_real_browser() {
     server.abort();
 }
 
+#[cfg(target_os = "macos")]
+fn is_finder_store(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let mut header = [0; 8];
+    metadata.is_file()
+        && metadata.nlink() == 1
+        && file.read_exact(&mut header).is_ok()
+        && &header == b"\0\0\0\x01Bud1"
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_managed_recovery_parent(parent: &std::path::Path, mut expected: Vec<std::ffi::OsString>) {
+    let mut observed: Vec<_> = std::fs::read_dir(parent)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), entry.file_type().unwrap())
+        })
+        .collect();
+    observed.sort_by(|a, b| a.0.cmp(&b.0));
+    expected.sort();
+    #[cfg(target_os = "macos")]
+    let finder_opt_in = std::env::var("PHOENIX_PROJECT_FINDER_QUALIFY").as_deref() == Ok("1");
+    #[cfg(not(target_os = "macos"))]
+    let finder_opt_in = false;
+    #[cfg(target_os = "macos")]
+    let accepted_finder_metadata = finder_opt_in
+        && observed.iter().any(|(name, kind)| {
+            name == ".DS_Store"
+                && !expected.contains(name)
+                && kind.is_file()
+                && is_finder_store(&parent.join(name))
+        });
+    #[cfg(not(target_os = "macos"))]
+    let accepted_finder_metadata = false;
+    let actual: Vec<_> = observed
+        .iter()
+        .filter(|(name, _)| !(accepted_finder_metadata && name == ".DS_Store"))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let diagnostic: Vec<_> = observed
+        .iter()
+        .map(|(name, kind)| {
+            let label = if kind.is_symlink() {
+                "symlink"
+            } else if kind.is_dir() {
+                "directory"
+            } else if kind.is_file() {
+                "regular file"
+            } else {
+                "special file"
+            };
+            (name, label)
+        })
+        .collect();
+    eprintln!(
+        "managed recovery parent: path={parent:?} observed={diagnostic:?} expected={expected:?} \
+         finder_opt_in={finder_opt_in} accepted_finder_metadata={accepted_finder_metadata}"
+    );
+    assert_eq!(actual, expected, "unexpected entries under {parent:?}");
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_lines)]
 async fn managed_edit_journey_restart_recovery() {
@@ -12475,10 +12550,6 @@ async fn managed_edit_journey_restart_recovery() {
         .unwrap();
     assert_eq!(managed_root, marker["managed_root"].as_str().unwrap());
     let parent = std::path::Path::new(&managed_root).parent().unwrap();
-    assert_eq!(
-        std::fs::read_dir(parent).unwrap().count(),
-        usize::try_from(marker["parent_entry_count"].as_u64().unwrap()).unwrap()
-    );
     assert!(std::path::Path::new(&managed_root).is_dir());
     let reordered = db
         .verify_published_managed_project_workspace(marker["reordered_request"].as_str().unwrap())
@@ -12487,6 +12558,18 @@ async fn managed_edit_journey_restart_recovery() {
     assert_eq!(reordered, marker["reordered_workspace"].as_str().unwrap());
     assert_ne!(reordered, managed_root);
     assert!(std::path::Path::new(&reordered).is_dir());
+    let reordered_path = std::path::Path::new(&reordered);
+    assert_eq!(reordered_path.parent(), Some(parent));
+    let mut expected: Vec<std::ffi::OsString> =
+        serde_json::from_value(marker["initial_parent_entries"].clone()).unwrap();
+    expected.extend([
+        std::path::Path::new(&managed_root)
+            .file_name()
+            .unwrap()
+            .to_os_string(),
+        reordered_path.file_name().unwrap().to_os_string(),
+    ]);
+    assert_managed_recovery_parent(parent, expected);
     eprintln!("managed journey: fresh-process acceptance, captured roots and workspace verified");
     let provider = std::sync::Arc::new(ManagedJourneyLlm {
         expected_read: "second sentinel",
@@ -13757,11 +13840,12 @@ async fn supplied_project_browser_journey(two: bool) {
         .await
         .unwrap();
     });
+    let handoff = serde_json::json!({"workspaceCwd": destination});
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(b"continue\n")
+        .write_all(format!("{handoff}\n").as_bytes())
         .await
         .unwrap();
     let mut remaining = String::new();

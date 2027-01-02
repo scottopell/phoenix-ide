@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
+import { finderQualification, witnessFinder } from './project-finder-witness.mjs';
 import { verifyProjectFiles, verifyRestartedProjectFiles } from './project-files-witness.mjs';
 
 const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password, PHOENIX_PROJECT_GIT_ROOT: first, PHOENIX_PROJECT_GIT_ROOT_TWO: second, PHOENIX_PROJECT_SHARED_ROOT: shared } = process.env;
@@ -82,7 +83,7 @@ try {
     ordinaryPath: first,
   });
   console.log(JSON.stringify({ phase: 'supplied-first-response', requestId: body.request_id, productId: body.product_conversation_id, shape: roots.length }));
-  await waitForHarness();
+  const handoff = await waitForHarness();
   const restartedFiles = before.map(root => ({ name: 'original', text: root.original }));
   const restartedShared = 'live shared content written after restart';
   if (second) {
@@ -90,6 +91,11 @@ try {
     restartedFiles.push({ name: 'live', text: restartedShared });
   }
   await verifyRestartedProjectFiles(page, restartedFiles);
+  if (finderQualification) {
+    const { workspaceCwd } = JSON.parse(handoff.toString());
+    if (!second) assert.equal(workspaceCwd, first);
+    await witnessFinder(page, body, second ? workspaceCwd : first, second ? 'supplied-composed' : 'supplied-standalone');
+  }
   console.log(JSON.stringify({ phase: 'supplied-restarted-browser-files', shape: roots.length, liveShared: !!second }));
   await page.locator('#message-input').fill(second ? 'Read and edit in the named first and second checkouts.' : 'Read and create in the available checkout.');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
