@@ -151,9 +151,9 @@ type ManagedCheckout = (String, String, String, String);
 async fn managed_inspection_layout(
     manager: &RuntimeManager,
     request: &str,
-    managed: bool,
-) -> Result<(Vec<(String, String, String, String)>, bool), String> {
-    let settled_checkouts: Vec<ManagedCheckout> = if managed {
+    has_managed_workspace: bool,
+) -> Result<(Vec<ManagedCheckout>, bool), String> {
+    let settled_checkouts: Vec<ManagedCheckout> = if has_managed_workspace {
         sqlx::query_as(
             "SELECT r.resource_identity, e.checkout_identity, e.registration_identity, e.common_identity \
              FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r \
@@ -168,7 +168,7 @@ async fn managed_inspection_layout(
     } else {
         Vec::new()
     };
-    let checkout_is_root = if managed {
+    let checkout_is_root = if has_managed_workspace {
         manager
             .db()
             .parent_first_checkout_is_root(request)
