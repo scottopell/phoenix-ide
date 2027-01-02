@@ -99,6 +99,7 @@ describe('NewConversationPage', () => {
     });
     apiMock.listProductConversationCreations.mockResolvedValue({ product_creations: [] });
     creationStoreState.activeRequestId = null;
+    apiMock.creationRecoveryDestination.mockResolvedValue('ordinary');
     creationStoreState.records.clear();
     creationStoreMock.activeProductCreationRequestId.mockReset().mockImplementation(() => creationStoreState.activeRequestId);
     creationStoreMock.activateProductCreationRequest.mockReset().mockImplementation((requestId: string) => {
@@ -758,6 +759,47 @@ describe('NewConversationPage', () => {
       expect(!!screen.queryByText('Insert here')).toBe(action === 'edit-away-and-back');
       expect(apiMock.createProductConversation).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('retries managed Start over from the server list after marker storage fails and local cleanup succeeds', async () => {
+    const row = {
+      request_id: 'failed-managed', status: 'failed', cwd: '/old-project', objective: 'Original server objective',
+      model: 'claude-3-5-sonnet', effort: null, images: [{ media_type: 'image/png', data: 'b3JpZ2luYWw=' }],
+      llm_language: 'adhd', updated_at: '2026-01-01T00:00:00Z', last_error: 'failed', allowed_actions: ['start_over'],
+    };
+    localStorage.setItem('phoenix-new-conversation-draft', 'Unrelated ordinary edit');
+    creationStoreState.records.set(row.request_id, { version: 3, kind: 'accepted', requestId: row.request_id, productConversationId: 'old-product' });
+    apiMock.listProductConversationCreations.mockResolvedValue({ product_creations: [row] });
+    apiMock.creationRecoveryDestination.mockResolvedValue('managed');
+    const setItem = Storage.prototype.setItem;
+    const markerFailure = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (this === sessionStorage && key === 'phoenix-managed-recovery-draft') throw new Error('marker unavailable');
+      return setItem.call(this, key, value);
+    });
+
+    const page = renderPage();
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Start over' }))[0]!);
+    await screen.findAllByText(/Start over was not applied.*marker unavailable/);
+    expect(creationStoreState.records.has(row.request_id)).toBe(false);
+    expect(sessionStorage.getItem('phoenix-managed-recovery-draft')).toBeNull();
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Unrelated ordinary edit');
+    expect(apiMock.deleteProductConversationCreation).not.toHaveBeenCalled();
+    page.unmount();
+    markerFailure.mockRestore();
+
+    const readsBeforeReload = apiMock.listProductConversationCreations.mock.calls.length;
+    renderPage();
+    await waitFor(() => expect(apiMock.listProductConversationCreations.mock.calls.length).toBeGreaterThan(readsBeforeReload));
+    expect(screen.getAllByPlaceholderText(composerPlaceholder)[0]).toHaveValue('Unrelated ordinary edit');
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Start over' }))[0]!);
+    await waitFor(() => expect(screen.getAllByPlaceholderText(composerPlaceholder)[0]).toHaveValue(row.objective));
+    expect(screen.getAllByAltText('Attachment 1')[0]).toHaveAttribute('src', 'data:image/png;base64,b3JpZ2luYWw=');
+    expect(screen.getAllByText(/original Project selection is not restored/).length).toBeGreaterThan(0);
+    expect(localStorage.getItem('phoenix-new-conversation-draft')).toBe('Unrelated ordinary edit');
+    expect(localStorage.getItem('phoenix-create-llm-language')).toBe('adhd');
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    expect(apiMock.deleteProductConversationCreation).not.toHaveBeenCalled();
+    apiMock.creationRecoveryDestination.mockResolvedValue('ordinary');
   });
 
   it('start over prefills the composer from a recovery row', async () => {

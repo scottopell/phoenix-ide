@@ -1689,7 +1689,11 @@ describe('exact-request creation observation', () => {
     apiMock.creationRecoveryDestination.mockResolvedValue('managed');
     apiMock.getProductConversationCreation.mockResolvedValue(failed);
     const cleanup = deferred<void>();
-    creationStoreMock.clearProductCreationRequest.mockReturnValueOnce(cleanup.promise);
+    creationStoreMock.clearProductCreationRequest.mockImplementationOnce(async (requestId: string) => {
+      await cleanup.promise;
+      creationStoreState.records.delete(requestId);
+      if (creationStoreState.activeRequestId === requestId) creationStoreState.activeRequestId = null;
+    });
     let hook = mountCreation();
     await prepareCreation(hook);
     const original = { cwd: '/old', objective: 'Original', model: 'model-1', effort: null, images: [{ media_type: 'image/png', data: 'original-image' }], llm_language: null };
@@ -1699,6 +1703,7 @@ describe('exact-request creation observation', () => {
     expect(readManagedRecoveryDraft()).toBeNull();
     hook.unmount();
     await act(async () => { cleanup.resolve(); await cleanup.promise; });
+    expect(creationStoreState.records.has('request-1')).toBe(false);
     expect(readManagedRecoveryDraft()).toBeNull();
     hook = mountCreation();
     await act(async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); });
